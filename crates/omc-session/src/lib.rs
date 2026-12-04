@@ -47,7 +47,7 @@ pub use permissions::{
     FILE_VARIABLE as PERMISSIONS_FILE_VARIABLE, add_permission, permissions, remove_permission,
 };
 pub use providers::{
-    account, key_source, limits, limits_providers, providers, save_key, signed_in,
+    account, key_source, limits, limits_providers, providers, save_key, sign_out, signed_in,
 };
 pub use serve::serve;
 pub use session::{Options, run, run_with};

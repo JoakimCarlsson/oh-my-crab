@@ -105,6 +105,16 @@ pub fn save_key(id: &str, key: Option<&str>, home: Option<PathBuf>) -> Result<()
     omc_auth::save_key(id, key, home).map_err(|error| error.to_string())
 }
 
+/// Signs the provider `id` out of the logins in `home`, or of the harness's own folder when there is none: forgets whatever is kept for it there, a login or a saved key.
+///
+/// # Errors
+///
+/// Fails with the reason when the provider is unknown or the logins cannot be read or written.
+pub fn sign_out(id: &str, home: Option<PathBuf>) -> Result<(), String> {
+    Provider::from_id(id).ok_or_else(|| format!("no provider is called {id}"))?;
+    omc_auth::save_key(id, None, home).map_err(|error| error.to_string())
+}
+
 /// The ids of the providers whose subscription allowance [`limits`] can read, in the order of [`providers`].
 pub fn limits_providers() -> Vec<String> {
     Provider::all()
