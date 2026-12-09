@@ -749,7 +749,7 @@ async fn resume_goes_on_with_a_turn_killed_midway() {
             .unwrap();
     }
     let (journal, history) = Journal::open(&path, None).unwrap();
-    assert!(history.is_empty());
+    assert_eq!(history.len(), 3);
     assert!(journal.unfinished());
     session.journal = Some(journal);
     session.history = history;

@@ -612,11 +612,7 @@ impl Turn {
                     let text = error.to_string();
                     hooks.stop_failure(kind, &text, &text).await;
                 }
-                if error.keeps_history() {
-                    Ended::Unanswered(error.to_string(), self.history)
-                } else {
-                    Ended::Failed(error.to_string())
-                }
+                Ended::Unanswered(error.to_string(), self.history)
             }
         }
     }
@@ -1455,7 +1451,7 @@ mod tests {
                 mode: Arc::new(|| "default"),
             },
         )));
-        let Ended::Failed(reason) = turn
+        let Ended::Unanswered(reason, _) = turn
             .run_with(Arc::new(Limited), Job::Prompt("hello".into(), Vec::new()))
             .await
         else {

@@ -462,7 +462,10 @@ impl RemoteModel {
                 self.hold(&fresh);
                 fresh
             }
-            Err(_) => held,
+            Err(error) => {
+                eprintln!("renewing the login failed: {error}");
+                held
+            }
         }
     }
 
@@ -474,10 +477,13 @@ impl RemoteModel {
         }
         let def = self.provider.def();
         let renewal = omc_auth::credentials_after_refusal(def.id, &def.auth, refused);
-        let renewed = omc_auth::with_home(self.home.clone(), renewal)
-            .await
-            .ok()
-            .flatten()?;
+        let renewed = match omc_auth::with_home(self.home.clone(), renewal).await {
+            Ok(renewed) => renewed?,
+            Err(error) => {
+                eprintln!("renewing the refused login failed: {error}");
+                return None;
+            }
+        };
         self.hold(&renewed);
         Some(renewed)
     }

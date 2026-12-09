@@ -562,5 +562,5 @@ async fn a_failed_turn_clears_the_checkpoint() {
     .await;
     assert!(result.is_err());
     assert!(!checkpoint.active());
-    assert!(history.is_empty());
+    assert_eq!(history, [Message::User("go".into())]);
 }

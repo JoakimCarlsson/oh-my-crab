@@ -129,13 +129,6 @@ pub enum AgentError {
     OutputLimit,
 }
 
-impl AgentError {
-    /// Whether a turn that failed with this error keeps what it added to the history, its prompt first: so it does when a model request kept failing in a way that passes with time, such as a rate limit or an overloaded provider, until its retries were used up or the provider asked for a longer wait than is waited for. The prompt then stays in the conversation, unanswered, for the next turn, a retry or a resume to carry, rather than being dropped and having to be written again.
-    pub fn keeps_history(&self) -> bool {
-        matches!(self, AgentError::Provider(error) if error.is_transient())
-    }
-}
-
 /// The tools and system prompt to use for the next request, when they can change while a turn runs.
 pub struct Live {
     /// The tools the model may call.
@@ -253,11 +246,7 @@ fn rewind(history: &mut Vec<Message>, length: usize, report: &str, scribe: Optio
 /// model answers without calling a tool.
 ///
 /// Tools that need approval run only when `approvals` allows the call; a denied
-/// call is answered to the model with an error result. New messages are appended to `history`. When the turn fails, `history` is
-/// restored to what it was before the call, so it never holds a tool call
-/// without its result; unless the failure is one that passes with time, as
-/// [`AgentError::keeps_history`] says, when the prompt and the steps finished
-/// stay, so the prompt is not lost. Tool failures are not errors here: they are sent to the
+/// call is answered to the model with an error result. New messages are appended to `history`. When the turn fails, the prompt and every step it finished stay in `history`, so nothing is lost and the next turn, a retry or a resume carries on from them. Tool failures are not errors here: they are sent to the
 /// model as results. `events` observes streamed text and tool activity.
 ///
 /// A request that fails in a way that is likely to pass, such as an overloaded
@@ -299,7 +288,7 @@ pub async fn run_turn(
 
 /// Runs a turn like [`run_turn`], and appends what is added to `history` to `scribe`'s journal as it happens: the prompt, each model reply and each batch of tool results.
 ///
-/// When the turn fails, the journal is cut back to the history before the turn, or to the notes message when the turn started a fresh context window, and the turn is recorded as lost; a failure that [`AgentError::keeps_history`] cuts nothing back and loses nothing, so the prompt stays saved, unanswered. The checkpoint, when there is one, is forgotten when the turn ends. The journal is synced when the turn ends. A journal that cannot be written to is reported on standard error and does not stop the turn.
+/// When the turn fails, nothing is cut back: the prompt and every step the turn finished stay saved, unanswered. The checkpoint, when there is one, is forgotten when the turn ends. The journal is synced when the turn ends. A journal that cannot be written to is reported on standard error and does not stop the turn.
 ///
 /// # Errors
 ///
@@ -333,7 +322,6 @@ pub async fn run_turn_steered(
     steering: Option<&dyn Steering>,
 ) -> Result<(), AgentError> {
     let start = history.len();
-    let resets = context.notebook.map_or(0, Notebook::resets);
     history.push(Message::User(prompt));
     if !images.is_empty() {
         history.push(Message::Images(images));
@@ -341,12 +329,12 @@ pub async fn run_turn_steered(
     for message in &history[start..] {
         record(scribe, message);
     }
-    carry_on(context, history, start, resets, events, scribe, steering).await
+    carry_on(context, history, events, scribe, steering).await
 }
 
 /// Goes on with a turn that was interrupted, as [`crate::Journal::resume`] put it back: `history` already holds the turn as far as it got, ending with a prompt or with tool results for the model to answer, and the turn runs on from there like [`run_turn_steered`] without a new prompt.
 ///
-/// When the turn fails, `history` and the journal of `scribe` are cut back to what `history` held when it was resumed, so it can be resumed again.
+/// When the turn fails, what it finished stays in `history` and the journal of `scribe`, so it can be resumed again.
 ///
 /// # Errors
 ///
@@ -358,14 +346,12 @@ pub async fn resume_turn(
     scribe: Option<&Scribe>,
     steering: Option<&dyn Steering>,
 ) -> Result<(), AgentError> {
-    let start = history.len();
-    let resets = context.notebook.map_or(0, Notebook::resets);
-    carry_on(context, history, start, resets, events, scribe, steering).await
+    carry_on(context, history, events, scribe, steering).await
 }
 
-/// Drives a turn whose messages from `start` on are in `history` and saved already, until the model stops calling tools, then settles `history` and the journal of `scribe` as [`run_turn_steered`] describes; `resets` is how many times the notebook had started a fresh context window when the turn began.
+/// Drives a turn whose messages are in `history` and saved already, until the model stops calling tools, then settles `history` and the journal of `scribe` as [`run_turn_steered`] describes.
 ///
-/// A turn that fails with an error that [`AgentError::keeps_history`] is not cut back: its prompt and every step it finished stay in `history` and in the journal, and the turn is not recorded as lost.
+/// A turn that fails is not cut back: its prompt and every step it finished stay in `history` and in the journal.
 ///
 /// # Errors
 ///
@@ -373,8 +359,6 @@ pub async fn resume_turn(
 async fn carry_on(
     context: &Context<'_>,
     history: &mut Vec<Message>,
-    start: usize,
-    resets: u64,
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
     steering: Option<&dyn Steering>,
@@ -395,47 +379,16 @@ async fn carry_on(
         checkpoint.clear();
     }
     let result = match (result, settled) {
-        (Err(error), Some(length)) => {
-            keep_answer(history, length, &error, scribe);
+        (Err(error), Some(_)) => {
+            eprintln!("the turn ended with its answer; the request after it failed: {error}");
             Ok(())
         }
         (result, _) => result,
     };
-    if result.as_ref().is_err_and(|error| !error.keeps_history()) {
-        let keep = if context.notebook.map_or(0, Notebook::resets) == resets {
-            start
-        } else {
-            1
-        };
-        history.truncate(keep);
-        let reason = result
-            .as_ref()
-            .err()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        if let Some(Err(error)) = scribe.map(|scribe| scribe.cut_losing(keep, &reason)) {
-            eprintln!("history not saved: {error}");
-        }
-    }
     if let Some(Err(error)) = scribe.map(Scribe::sync) {
         eprintln!("history not saved: {error}");
     }
     result
-}
-
-/// Ends a turn that failed with `error` after its answer was kept: cuts `history` and the journal of `scribe` back to `length` messages, which end with that answer, and reports on standard error that what followed it failed.
-fn keep_answer(
-    history: &mut Vec<Message>,
-    length: usize,
-    error: &AgentError,
-    scribe: Option<&Scribe>,
-) {
-    history.truncate(length);
-    let reason = error.to_string();
-    eprintln!("the turn ended with its answer; the request after it failed: {reason}");
-    if let Some(Err(error)) = scribe.map(|scribe| scribe.cut_losing(length, &reason)) {
-        eprintln!("history not saved: {error}");
-    }
 }
 
 /// Appends `message` to the journal of `scribe`, when there is one, and reports a failure on standard error.
@@ -557,7 +510,7 @@ fn append_notice(results: &mut [ToolResult], notice: &str) {
 
 /// Repeats model request and tool execution until no tool is requested, recording each step with `scribe` and putting the messages waiting in `steering` into the history before each request that does not carry on a cut-off reply or follow up on a finished answer.
 ///
-/// `settled` is set to the length of the history once it ends with a finished answer that a notice follows up on, and cleared when a rewind or a fresh context window replaces that part of the history; a turn that fails after that is to be ended with the answer rather than undone.
+/// `settled` is set to the length of the history once it ends with a finished answer that a notice follows up on, and cleared when a rewind or a fresh context window replaces that part of the history; a turn that fails after that ends with the answer and every step after it kept, rather than failing.
 ///
 /// # Errors
 ///
@@ -2045,7 +1998,7 @@ mod tests {
     }
 
     /// A first answer with neither text nor tool calls fails the turn and
-    /// leaves the history as it was; an empty answer after tool calls ends the
+    /// keeps its prompt; an empty answer after tool calls ends the
     /// turn normally.
     #[tokio::test]
     async fn an_empty_first_answer_fails_the_turn() {
@@ -2060,13 +2013,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, AgentError::Empty), "{error}");
-        assert!(history.is_empty());
+        assert_eq!(history.len(), 1);
         let model = Scripted::new(vec![
             call_reply("t1", "read", json!({ "path": "a.txt" })),
             Reply::default(),
         ]);
         turn_of(&model, &dir, &mut history).await.unwrap();
-        assert_eq!(history.len(), 4);
+        assert_eq!(history.len(), 5);
     }
 
     /// Runs one turn in which the model calls `read` with `arguments` in `dir`,
@@ -2405,9 +2358,9 @@ mod tests {
         ));
     }
 
-    /// A failed turn is cut back in the file, and a later open continues from the history before it with the earlier turn in the request.
+    /// A failed turn keeps its prompt in the file, where a later open finds it as an unfinished turn, and the next turn carries it on.
     #[tokio::test]
-    async fn a_failed_turn_is_cut_back_in_the_file() {
+    async fn a_failed_turn_keeps_its_prompt_in_the_file() {
         let path = scratch("journal-failed").join("c.jsonl");
         let (journal, mut history) = Journal::open(&path, None).unwrap();
         let answer = Scripted::new(vec![Reply {
@@ -2422,13 +2375,14 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(history.len(), 2);
+        assert_eq!(history.len(), 3);
         drop(journal);
         let (journal, mut reopened) = Journal::open(&path, None).unwrap();
         assert_eq!(reopened, history);
+        assert!(journal.unfinished());
         recorded_turn(&answer, &mut reopened, &journal, "three")
             .await
             .unwrap();
-        assert_eq!(*answer.seen.lock().unwrap(), vec![1, 3]);
+        assert_eq!(*answer.seen.lock().unwrap(), vec![1, 4]);
     }
 }

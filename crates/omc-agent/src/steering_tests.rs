@@ -113,9 +113,9 @@ async fn a_queued_message_is_put_in_after_the_tool_round() {
     assert_eq!(reopened, history);
 }
 
-/// A turn that fails after a message was put in cuts that message back with the rest of the turn.
+/// A turn that fails after a message was put in keeps that message and the rest of the turn, also when the history is opened again.
 #[tokio::test]
-async fn a_failed_turn_cuts_back_what_was_put_in() {
+async fn a_failed_turn_keeps_what_was_put_in() {
     let path = scratch("steering-failed").join("c.jsonl");
     let (journal, mut history) = Journal::open(&path, None).unwrap();
     let steering = Arc::new(Waiting::default());
@@ -148,7 +148,7 @@ async fn a_failed_turn_cuts_back_what_was_put_in() {
     )
     .await;
     assert!(matches!(failed, Err(AgentError::Empty)));
-    assert_eq!(history.len(), 5);
+    assert_eq!(history.len(), 7);
     drop(journal);
     let (_, reopened) = Journal::open(&path, None).unwrap();
     assert_eq!(reopened, history);

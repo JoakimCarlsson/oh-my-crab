@@ -288,7 +288,7 @@ async fn an_overloaded_model_falls_back_on_the_main_backups() {
         })
     });
     let turn = turn_in(&dir, &shared, Vec::new());
-    let Ended::Failed(_) = turn
+    let Ended::Unanswered(..) = turn
         .run_with(refused, Job::Prompt("go".into(), Vec::new()))
         .await
     else {

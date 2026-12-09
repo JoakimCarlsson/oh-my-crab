@@ -185,18 +185,6 @@ const RUNNING_CALL: &str = "Interrupted: {ended} while this call was running, so
 const UNSTARTED_CALL: &str =
     "Not run: {ended} before this call started, so nothing it would have done happened.";
 
-/// A turn the harness stopped in the middle of, as the history was opened: what it had done, which was cut back, kept so that [`Journal::resume`] can put it back and the turn can go on.
-struct Unfinished {
-    /// The length of the history once the turn was cut back, where `tail` goes back in.
-    base: usize,
-    /// The messages of the turn that were cut back, in order.
-    tail: Vec<Message>,
-    /// The marks of the turns among `tail`, at their positions in the history.
-    marks: Vec<Marked>,
-    /// The id of the first turn recorded as lost because it was interrupted, which is forgotten again when the turn is resumed.
-    forget: Option<String>,
-}
-
 impl Saved {
     /// The value saved under `key`, read as a `T`, or what `T` is by default when nothing readable is saved there.
     pub fn fact<T: serde::de::DeserializeOwned + Default>(&self, key: &str) -> T {
@@ -315,8 +303,8 @@ struct State {
     branches: Vec<Branch>,
     /// The index in `branches` of the branch the conversation is on.
     current: usize,
-    /// The turn the harness stopped in the middle of, while it can still be resumed: until anything else changes the history.
-    unfinished: Option<Unfinished>,
+    /// Whether the history was opened at the end of a turn the harness stopped in the middle of, so that the turn can go on: until anything else changes the history.
+    unfinished: bool,
     /// The tool calls of the reply the history ends with that started running, by id, in the order they started, each with its result once it ended; emptied whenever a message is appended or the history is cut back, so that it only ever tells of the batch that is running. It is never written to the file.
     progress: Vec<(String, Option<omc_providers::ToolResult>)>,
 }
@@ -520,17 +508,6 @@ impl Journal {
                 None => lost.retain(|held| held.at <= history.len()),
             }
         }
-        let intended = history.len();
-        let tail = history.split_off(answered_length(&history));
-        let interrupted: Vec<Lost> = marks
-            .iter()
-            .filter(|(at, _)| *at >= history.len() && *at < intended)
-            .map(|(_, mark)| Lost {
-                at: history.len(),
-                mark: mark.clone(),
-                reason: INTERRUPTED.to_owned(),
-            })
-            .collect();
         let mut wrote = false;
         if let Some(id) = switched {
             write_record(&mut file, &Written::Switch(id)).map_err(io_error)?;
@@ -546,31 +523,23 @@ impl Journal {
         }
         if history.len() < saved {
             write_record(&mut file, &Written::Cut(history.len())).map_err(io_error)?;
-            for turn in &interrupted {
-                write_record(&mut file, &Written::Lost(turn)).map_err(io_error)?;
-            }
+            wrote = true;
+        }
+        if let Some(closed) = close_calls(history.last()) {
+            write_record(&mut file, &Written::Message(&closed)).map_err(io_error)?;
+            history.push(closed);
             wrote = true;
         }
         if wrote {
             file.sync_data().map_err(io_error)?;
         }
-        let unfinished = (intended == saved && target.is_none())
-            .then(|| Unfinished {
-                base: history.len(),
-                tail,
-                marks: marks
-                    .iter()
-                    .filter(|(at, _)| *at >= history.len())
-                    .cloned()
-                    .collect(),
-                forget: interrupted.first().map(|turn| turn.mark.id.clone()),
-            })
-            .filter(|turn| {
-                !turn.tail.is_empty()
-                    || (matches!(history.last(), Some(Message::ToolResults(_)))
-                        && !lost.iter().any(|held| held.at == history.len()))
-            });
-        lost.extend(interrupted);
+        let unfinished = history.len() >= saved
+            && target.is_none()
+            && matches!(
+                history.last(),
+                Some(Message::User(_) | Message::Images(_) | Message::ToolResults(_))
+            )
+            && !lost.iter().any(|held| held.at == history.len());
         marks.retain(|(at, _)| *at < history.len());
         let mut branches: Vec<Branch> = lines.into_iter().map(|line| line.branch).collect();
         branches[current] = Branch {
@@ -832,7 +801,7 @@ impl Journal {
         state.settle()?;
         write_record(&mut state.file, &Written::Turn(mark))?;
         state.marks.push((at, mark.clone()));
-        state.unfinished = None;
+        state.unfinished = false;
         Ok(())
     }
 
@@ -877,7 +846,7 @@ impl Journal {
         let mut state = self.lock();
         state.epoch += 1;
         state.pending = Some(length);
-        state.unfinished = None;
+        state.unfinished = false;
         state.progress.clear();
         state.marks.retain(|(at, _)| *at < length);
         state.settle()
@@ -956,45 +925,23 @@ impl Journal {
         Ok(history)
     }
 
-    /// Whether the history was opened in the middle of a turn the harness stopped, which [`Journal::resume`] can still put back to go on with.
+    /// Whether the history was opened at the end of a turn the harness stopped in the middle of, which [`Journal::resume`] can still go on with.
     pub fn unfinished(&self) -> bool {
-        self.lock().unfinished.is_some()
+        self.lock().unfinished
     }
 
-    /// Puts back the turn the harness stopped in the middle of, so that it can go on where it was: the steps it finished, which opening the history cut back, are written again with their marks, the turns recorded as lost because they were interrupted are forgotten, and tool calls that were running when it stopped are given [`INTERRUPTED_CALL`] as their failed results. Returns the messages to add to the history as it was opened, which end with a prompt or with tool results for the model to answer; nothing when there is no such turn, or when the history changed since it was opened.
+    /// Takes up the turn the harness stopped in the middle of, which the history as it was opened ends with, a prompt or tool results for the model to answer; tool calls that were running when it stopped were closed with [`INTERRUPTED_CALL`] as their failed results when the history was opened. Returns whether there is such a turn: not when the history changed since it was opened.
     ///
     /// # Errors
     ///
-    /// Returns the error of the write or the sync; the turn can no longer be resumed then.
-    pub fn resume(&self) -> io::Result<Option<Vec<Message>>> {
+    /// Returns the error of settling the history; the turn can no longer be resumed then.
+    pub fn resume(&self) -> io::Result<bool> {
         let mut state = self.lock();
-        let Some(Unfinished {
-            base,
-            tail,
-            marks,
-            forget,
-        }) = state.unfinished.take()
-        else {
-            return Ok(None);
-        };
+        if !std::mem::take(&mut state.unfinished) {
+            return Ok(false);
+        }
         state.settle()?;
-        if let Some(id) = &forget {
-            write_record(&mut state.file, &Written::Forget(id))?;
-            if let Some(index) = state.lost.iter().position(|held| held.mark.id == *id) {
-                state.lost.truncate(index);
-            }
-        }
-        let mut added = tail;
-        added.extend(close_calls(added.last()));
-        for (offset, message) in added.iter().enumerate() {
-            for (at, mark) in marks.iter().filter(|(at, _)| *at == base + offset) {
-                write_record(&mut state.file, &Written::Turn(mark))?;
-                state.marks.push((*at, mark.clone()));
-            }
-            write_record(&mut state.file, &Written::Message(message))?;
-        }
-        state.file.sync_data()?;
-        Ok(Some(added))
+        Ok(true)
     }
 
     /// Takes the state, whatever a panicking writer left.
@@ -1020,7 +967,7 @@ impl Scribe {
             return Ok(());
         }
         state.settle()?;
-        state.unfinished = None;
+        state.unfinished = false;
         state.progress.clear();
         write_record(&mut state.file, &Written::Message(message))
     }
@@ -1057,7 +1004,7 @@ impl Scribe {
             return Ok(());
         }
         state.settle()?;
-        state.unfinished = None;
+        state.unfinished = false;
         state.progress.clear();
         write_record(&mut state.file, &Written::Cut(0))?;
         state.marks.clear();
@@ -1078,7 +1025,7 @@ impl Scribe {
             return Ok(());
         }
         state.settle()?;
-        state.unfinished = None;
+        state.unfinished = false;
         state.progress.clear();
         write_record(&mut state.file, &Written::Cut(keep))?;
         state.marks.retain(|(at, _)| *at < keep);
@@ -1398,18 +1345,6 @@ fn replay(path: &Path, bytes: &[u8], damage: Damage) -> Result<Replayed, Journal
         changes,
         facts,
     })
-}
-
-/// The length of `history` without the turn a crash left unanswered at its end: the prompts nothing answered and the replies whose tool calls have no results.
-fn answered_length(history: &[Message]) -> usize {
-    history
-        .iter()
-        .rposition(|message| match message {
-            Message::User(_) | Message::Images(_) => false,
-            Message::Assistant(reply) => reply.tool_calls.is_empty(),
-            _ => true,
-        })
-        .map_or(0, |index| index + 1)
 }
 
 /// The results that close the tool calls of `reply`, a reply whose turn was stopped before its batch ended, by the reader when `by_user` is set and by a failure otherwise: each says, from `progress`, whether its call finished, with its result, was running, or never started.
@@ -1831,9 +1766,9 @@ mod tests {
         assert_eq!(loaded.len(), 4);
     }
 
-    /// A history that stopped on a tool call, or on a prompt nothing answered, is cut back before it.
+    /// A history that stopped on a tool call keeps it, with the call closed as interrupted.
     #[test]
-    fn a_dangling_tool_call_is_dropped() {
+    fn a_dangling_tool_call_is_closed() {
         let path = scratch("dangling.jsonl");
         let (journal, _) = Journal::open(&path, None).unwrap();
         append_all(
@@ -1852,7 +1787,11 @@ mod tests {
         );
         drop(journal);
         let (_, loaded) = Journal::open(&path, None).unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded.len(), 3);
+        assert!(matches!(
+            &loaded[2],
+            Message::ToolResults(results) if results[0].call_id == "c" && results[0].text == INTERRUPTED_CALL
+        ));
     }
 
     /// A file that is not a history fails to open and is left as it was.
@@ -2092,9 +2031,9 @@ mod tests {
         assert!(saved.lost.is_empty());
     }
 
-    /// A turn a crash left unanswered is kept as interrupted when the history is opened again.
+    /// A turn a crash left unanswered is kept whole when the history is opened again, ready to resume.
     #[test]
-    fn an_unanswered_turn_is_kept_as_interrupted() {
+    fn an_unanswered_turn_is_kept() {
         let path = scratch("interrupted.jsonl");
         let (journal, _) = Journal::open(&path, None).unwrap();
         let scribe = journal.scribe();
@@ -2112,13 +2051,12 @@ mod tests {
         drop(scribe);
         drop(journal);
         let (journal, history) = Journal::open(&path, None).unwrap();
-        assert!(history.is_empty());
-        assert_eq!(journal.lost()[0].reason, INTERRUPTED);
-        drop(journal);
-        assert_eq!(Journal::read(&path).unwrap().lost.len(), 1);
+        assert_eq!(history, [Message::User("asked".into())]);
+        assert!(journal.lost().is_empty());
+        assert!(journal.unfinished());
     }
 
-    /// A turn a crash stopped while a tool call ran is set aside when the history is opened, and resuming puts its steps back with the call closed as interrupted, forgets it as lost, and saves all of it.
+    /// A turn a crash stopped while a tool call ran keeps every step when the history is opened, the call closed as interrupted and saved, and can be resumed once.
     #[test]
     fn an_interrupted_turn_can_be_resumed() {
         let path = scratch("resumed.jsonl");
@@ -2143,14 +2081,10 @@ mod tests {
         append_all(&journal, &[Message::User("go".into()), call.clone()]);
         drop(journal);
         let (journal, history) = Journal::open(&path, None).unwrap();
-        assert_eq!(history.len(), at);
-        assert!(journal.unfinished());
-        assert_eq!(journal.lost()[0].reason, INTERRUPTED);
-        let added = journal.resume().unwrap().unwrap();
-        assert_eq!(added.len(), 3);
-        assert_eq!(added[1], call);
+        assert_eq!(history.len(), at + 3);
+        assert_eq!(history[at + 1], call);
         assert!(matches!(
-            &added[2],
+            &history[at + 2],
             Message::ToolResults(results)
                 if results.len() == 1 && results[0].call_id == "c" && results[0].is_error && results[0].text == INTERRUPTED_CALL
         ));
@@ -2161,18 +2095,18 @@ mod tests {
                 .iter()
                 .any(|(held, kept)| *held == at && *kept == mark)
         );
+        assert!(journal.unfinished());
+        assert!(journal.resume().unwrap());
         assert!(!journal.unfinished());
-        assert!(journal.resume().unwrap().is_none());
+        assert!(!journal.resume().unwrap());
         drop(journal);
-        let saved = Journal::read(&path).unwrap();
-        assert_eq!(saved.history.len(), at + 3);
-        assert!(saved.lost.is_empty());
+        assert_eq!(Journal::read(&path).unwrap().history.len(), at + 3);
         let (journal, reopened) = Journal::open(&path, None).unwrap();
         assert_eq!(reopened.len(), at + 3);
         assert!(journal.unfinished());
     }
 
-    /// A turn set aside when the history was opened can no longer be resumed once another turn starts.
+    /// A turn left unanswered when the history was opened can no longer be resumed once another turn starts, and stays in the history.
     #[test]
     fn a_new_turn_drops_the_interrupted_one() {
         let path = scratch("superseded.jsonl");
@@ -2180,11 +2114,11 @@ mod tests {
         append_all(&journal, &[Message::User("first".into())]);
         drop(journal);
         let (journal, history) = Journal::open(&path, None).unwrap();
-        assert!(history.is_empty());
+        assert_eq!(history, [Message::User("first".into())]);
         assert!(journal.unfinished());
         journal
             .mark(
-                0,
+                1,
                 &Mark {
                     id: "2".into(),
                     text: "second".into(),
@@ -2193,7 +2127,7 @@ mod tests {
             )
             .unwrap();
         assert!(!journal.unfinished());
-        assert!(journal.resume().unwrap().is_none());
+        assert!(!journal.resume().unwrap());
     }
 
     /// The files a tool call changed and the facts the harness saved come back when the file is read, a fact keeps only its latest value, and saving the same value again writes nothing.

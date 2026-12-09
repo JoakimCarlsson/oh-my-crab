@@ -251,7 +251,7 @@ async fn an_overflow_is_compacted_and_retried() {
     assert!(matches!(history.last(), Some(Message::Assistant(reply)) if reply.text == "answered"));
 }
 
-/// A second overflow in the same turn fails it, and the history goes back to what it was before the turn.
+/// A second overflow in the same turn fails it, and the history keeps the prompt after what it was before the turn.
 #[tokio::test]
 async fn a_second_overflow_fails_the_turn() {
     let model = Script::new(vec![too_long(), too_long()], Vec::new());
@@ -268,7 +268,8 @@ async fn a_second_overflow_fails_the_turn() {
     .await
     .unwrap_err();
     assert!(matches!(error, AgentError::Provider(_)));
-    assert_eq!(history, before);
+    assert_eq!(history[..before.len()], before[..]);
+    assert_eq!(history[before.len()], Message::User("next".into()));
 }
 
 /// A summary that cannot be made when the provider refused the request fails the turn with both reasons.
@@ -290,7 +291,7 @@ async fn a_failed_summary_fails_an_overflowed_turn() {
         panic!("not a compaction failure: {error}");
     };
     assert!(reason.contains("no models") && reason.contains("prompt is too long"));
-    assert_eq!(history.len(), 4);
+    assert_eq!(history.len(), 5);
 }
 
 /// A summary that cannot be made at the threshold is shown, not tried again, and the turn goes on without it.

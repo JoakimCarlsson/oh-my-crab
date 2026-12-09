@@ -201,13 +201,13 @@ async fn the_wait_asked_for_is_kept_to() {
     assert_eq!(started.elapsed(), Duration::from_secs(7));
 }
 
-/// A refusal that waiting does not cure fails the turn at once.
+/// A refusal that waiting does not cure fails the turn at once, and a refused login keeps the prompt in the history so signing in again carries on from it.
 #[tokio::test(start_paused = true)]
 async fn a_lasting_refusal_is_not_retried() {
     let model = Outcomes::new(vec![Err(failure("401 Unauthorized", "invalid key", None))]);
     let (ended, history, _) = turn(&model, &scratch("retry-auth")).await;
-    assert!(matches!(ended, Err(AgentError::Provider(_))));
-    assert!(history.is_empty());
+    assert!(matches!(&ended, Err(AgentError::Provider(_))));
+    assert_eq!(history, [Message::User("go".into())]);
     assert_eq!(model.requests().len(), 1);
 }
 
@@ -217,7 +217,7 @@ async fn retries_are_limited() {
     let outcomes = (0..=MAX_RETRIES + 1).map(|_| overloaded()).collect();
     let model = Outcomes::new(outcomes);
     let (ended, history, _) = turn(&model, &scratch("retry-limit")).await;
-    assert!(matches!(&ended, Err(error @ AgentError::Provider(_)) if error.keeps_history()));
+    assert!(matches!(&ended, Err(AgentError::Provider(_))));
     assert_eq!(history, [Message::User("go".into())]);
     assert_eq!(model.requests().len(), MAX_RETRIES as usize + 1);
 }
@@ -231,7 +231,7 @@ async fn a_long_rate_limit_keeps_the_prompt() {
         Some(Duration::from_secs(3600)),
     ))]);
     let (ended, history, _) = turn(&model, &scratch("retry-long-limit")).await;
-    assert!(matches!(&ended, Err(error) if error.keeps_history()));
+    assert!(matches!(&ended, Err(AgentError::Provider(_))));
     assert_eq!(history, [Message::User("go".into())]);
     assert_eq!(model.requests().len(), 1);
 }
@@ -282,7 +282,7 @@ async fn nudges_are_limited() {
     let model = Outcomes::new(outcomes);
     let (ended, history, _) = turn(&model, &scratch("nudge-limit")).await;
     assert!(matches!(ended, Err(AgentError::Empty)));
-    assert!(history.is_empty());
+    assert_eq!(history, [Message::User("go".into())]);
     assert_eq!(model.requests().len(), MAX_RECOVERIES as usize + 1);
 }
 
@@ -344,7 +344,8 @@ async fn calls_that_keep_being_cut_off_fail_the_turn() {
     let model = Outcomes::new(outcomes);
     let (ended, history, _) = turn(&model, &scratch("nudge-length-limit")).await;
     assert!(matches!(ended, Err(AgentError::OutputLimit)));
-    assert!(history.is_empty());
+    assert_eq!(history[0], Message::User("go".into()));
+    assert!(matches!(history.last(), Some(Message::ToolResults(_))));
 }
 
 /// A call whose arguments are not valid JSON is not run, and the model is told what is wrong with them.

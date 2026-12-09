@@ -118,7 +118,7 @@ impl Session {
         }
     }
 
-    /// Goes on with the turn the harness stopped in the middle of when the conversation was last open: the steps it finished are put back, tool calls it left running are closed as interrupted, the client is told the turns with [`Event::Resumed`], and a turn runs on from there without a new prompt. Whatever stands in the way is told with [`Event::Failed`]: no open conversation, a turn running, or no stopped turn to go on with, which is so once anything else has changed the conversation.
+    /// Goes on with the turn the harness stopped in the middle of when the conversation was last open, which the conversation ends with: the client is told the turns with [`Event::Resumed`], and a turn runs on from there without a new prompt. Whatever stands in the way is told with [`Event::Failed`]: no open conversation, a turn running, or no stopped turn to go on with, which is so once anything else has changed the conversation.
     pub(super) fn resume(&mut self) {
         if self.open.is_none() {
             return self.say(Event::Failed("the conversation is not open".to_owned()));
@@ -128,20 +128,19 @@ impl Session {
                 "a turn is running already; resume when it has finished".to_owned(),
             ));
         }
-        let resumed = match self.journal.as_ref().map(|journal| journal.resume()) {
-            Some(Ok(Some(added))) => added,
+        match self.journal.as_ref().map(|journal| journal.resume()) {
+            Some(Ok(true)) => {}
             Some(Err(error)) => {
                 return self.say(Event::Failed(format!(
                     "cannot save the conversation: {error}"
                 )));
             }
-            Some(Ok(None)) | None => {
+            Some(Ok(false)) | None => {
                 return self.say(Event::Failed(
                     "the conversation has no interrupted turn to resume".to_owned(),
                 ));
             }
-        };
-        self.history.extend(resumed);
+        }
         self.shared.warmer.stop();
         self.say_history();
         self.start(Job::Resume, None);
