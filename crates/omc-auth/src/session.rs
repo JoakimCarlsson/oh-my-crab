@@ -457,7 +457,8 @@ mod tests {
                     .unwrap_or_default();
                 let turn = count.fetch_add(1, Ordering::SeqCst) + 1;
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                let json = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+                let json =
+                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
                 let answer = if spent.insert(offered) {
                     tiny_http::Response::from_string(format!(
                         r#"{{"access_token":"access-{turn}","refresh_token":"refresh-{turn}","token_type":"Bearer","expires_in":3600}}"#
