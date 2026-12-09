@@ -1,5 +1,8 @@
 //! High-level login and credential retrieval used by the UI.
 
+use std::fs::{File, OpenOptions, TryLockError};
+use std::time::{Duration, Instant};
+
 use crate::store::{self, AuthFile};
 use crate::{Auth, AuthError, Credentials, Device, LoginPrompt, Spec, device, flow};
 
@@ -176,7 +179,37 @@ fn renewed_elsewhere(id: &str, stale: &Credentials) -> Option<Credentials> {
         .filter(|found| found.is_login() && found.access != stale.access && !found.is_expired())
 }
 
-/// Renews `stored`, the login of the provider `id`, the way `renewal` says and saves the result; when the provider refuses because another process renewed the login first, what that process saved is used.
+/// How long a renewal waits for another renewal of the same logins to end before it goes ahead without its turn.
+const RENEWAL_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a renewal waits between two looks at whether its turn has come.
+const RENEWAL_PAUSE: Duration = Duration::from_millis(50);
+
+/// Waits for the turn to renew the logins kept in the folder in use, and returns the locked file that holds the turn until it is dropped.
+///
+/// Renewing a login makes the refresh token it had worthless, so two renewals of one login must not run at once, whether they are conversations of one process or of several: the second would send the token the first one just spent, be refused, and leave its conversation signed out. The turn is a lock on `auth.json.lock` beside the logins, which every process sees. Returns nothing when the file cannot be made or locked, or the turn does not come within [`RENEWAL_WAIT`]; the renewal then goes ahead as it would without turns.
+async fn renewal_turn() -> Option<File> {
+    let path = store::path().ok()?.with_extension("json.lock");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .ok()?;
+    let deadline = Instant::now() + RENEWAL_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(RENEWAL_PAUSE).await;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Renews `stored`, the login of the provider `id`, the way `renewal` says and saves the result; one renewal of the logins in a folder runs at a time, and a renewal that waited for another uses what that one saved instead of asking the provider again. When the provider refuses because another process renewed the login first, what that process saved is used.
 ///
 /// # Errors
 ///
@@ -186,6 +219,15 @@ async fn renew(
     renewal: &Renewal,
     stored: &Credentials,
 ) -> Result<Credentials, AuthError> {
+    let _turn = renewal_turn().await;
+    if let Some(found) = renewed_elsewhere(id, stored) {
+        return Ok(found);
+    }
+    let latest = store::load()?
+        .credentials
+        .remove(id)
+        .filter(Credentials::is_login);
+    let stored = latest.as_ref().unwrap_or(stored);
     let renewed = match renewal.run(stored).await {
         Ok(renewed) => renewed,
         Err(error) => return renewed_elsewhere(id, stored).ok_or(error),
@@ -394,6 +436,67 @@ mod tests {
         .await
         .unwrap();
         assert!(none.is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Serves a token endpoint on a port of its own that spends a refresh token on first use: each refresh token is taken once and answered with the next one, and a token offered again is refused. Returns the endpoint's address and the count of requests it has taken.
+    fn rotating_endpoint() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/token", server.server_addr());
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&taken);
+        std::thread::spawn(move || {
+            let mut spent = std::collections::HashSet::new();
+            for mut request in server.incoming_requests() {
+                let mut body = String::new();
+                let _ = std::io::Read::read_to_string(request.as_reader(), &mut body);
+                let offered = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|sent| sent["refresh_token"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let turn = count.fetch_add(1, Ordering::SeqCst) + 1;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let json = tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap();
+                let answer = if spent.insert(offered) {
+                    tiny_http::Response::from_string(format!(
+                        r#"{{"access_token":"access-{turn}","refresh_token":"refresh-{turn}","token_type":"Bearer","expires_in":3600}}"#
+                    ))
+                } else {
+                    tiny_http::Response::from_string(r#"{"error":"invalid_grant"}"#)
+                        .with_status_code(400)
+                };
+                let _ = request.respond(answer.with_header(json));
+            }
+        });
+        (address, taken)
+    }
+
+    /// Conversations whose shared login ran out at the same moment renew it once between them: the provider is asked once, none of them is refused, and all carry on with the token that one renewal saved.
+    #[tokio::test]
+    async fn a_login_that_ran_out_is_renewed_once_for_all_who_hold_it() {
+        let home = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-auth/renewed-once");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let (address, taken) = rotating_endpoint();
+        let spec: &'static Spec = Box::leak(Box::new(Spec {
+            token_url: Box::leak(address.into_boxed_str()),
+            ..BROWSER
+        }));
+        let auth: &'static Auth = Box::leak(Box::new(Auth::OAuth(spec)));
+        let mut ran_out = login_with("old");
+        ran_out.expires_at_ms = 0;
+        let mut file = AuthFile::default();
+        file.credentials.insert("claude".to_owned(), ran_out);
+        store::save_in(Some(home.clone()), &file).unwrap();
+        let holder = || crate::with_home(Some(home.clone()), credentials_for("claude", auth));
+        let (first, second, third) = tokio::join!(holder(), holder(), holder());
+        let first = first.unwrap();
+        assert_eq!(first.access, "access-1");
+        assert_eq!(second.unwrap().access, first.access);
+        assert_eq!(third.unwrap().access, first.access);
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::remove_dir_all(home).unwrap();
     }
 }
