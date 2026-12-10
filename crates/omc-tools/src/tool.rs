@@ -138,6 +138,11 @@ pub trait Tool: Send + Sync {
         }
     }
 
+    /// Whether the result of a call with `args` depends only on the files its [`Tool::subject`] names, so that the agent may hand back an earlier result of the same call in the same turn while those files are unchanged; false by default.
+    fn cacheable(&self, _args: &Value) -> bool {
+        false
+    }
+
     /// Whether the tool checks its arguments against its schema itself, so that the [`crate::Registry`] only puts them right before a call and leaves turning them away to the tool.
     fn checks_arguments(&self) -> bool {
         false

@@ -125,6 +125,12 @@ impl Tool for Read {
         true
     }
 
+    /// A read of the disk gives the same result while the file is unchanged; a read of the web or GitHub may not.
+    fn cacheable(&self, args: &Value) -> bool {
+        let path = args["path"].as_str().unwrap_or_default();
+        self.github(path).is_none() && !web::is_url(path)
+    }
+
     /// Fetching a URL reaches the network, so the user approves it, per origin:
     /// allowing one site always never allows another. Every GitHub path counts
     /// as github.com, however it is written. Reading files does not ask.

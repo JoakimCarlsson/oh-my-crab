@@ -1,0 +1,1 @@
+cargo build --offline -q 2>/dev/null && grep -q 'pub fn area(rect: &Rect) -> u32' src/shapes.rs && git diff --quiet HEAD -- Cargo.toml

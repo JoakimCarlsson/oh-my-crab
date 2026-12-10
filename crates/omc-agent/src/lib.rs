@@ -5,6 +5,7 @@ mod approval;
 mod aside;
 mod backend;
 mod board;
+mod cache;
 mod compaction;
 mod cow;
 mod crew;

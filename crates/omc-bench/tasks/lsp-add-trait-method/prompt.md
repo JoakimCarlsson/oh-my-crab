@@ -1,0 +1,1 @@
+Add a required method `fn sides(&self) -> u32;` to the trait `Shape` in `src/shape.rs`, and implement it for every type that implements `Shape` under `src/`: a `Circle` has 0 sides, a `Triangle` 3, a `Square` 4, a `Pentagon` 5 and a `Hexagon` 6. You cannot run commands; the crate must build with `cargo build` when you are done. Change nothing else.

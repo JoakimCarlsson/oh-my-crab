@@ -1,0 +1,1 @@
+Change `area` in `src/shapes.rs` to `pub fn area(rect: &Rect) -> u32`, returning `rect.w * rect.h`, and update every use of it under `src/` so the crate builds again. You cannot run commands; the crate must build with `cargo build` when you are done. Change nothing else.

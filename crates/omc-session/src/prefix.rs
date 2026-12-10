@@ -333,6 +333,11 @@ impl Tool for Gated {
             .map_or(Concurrency::Shared, |tool| tool.concurrency(args))
     }
 
+    /// Whether the tool of the mode on now may hand back an earlier result of a call with `args`; a refused call may not.
+    fn cacheable(&self, args: &Value) -> bool {
+        self.current().is_ok_and(|tool| tool.cacheable(args))
+    }
+
     /// Whether the tool of the mode on now checks its own arguments; a refused tool is said to, so that the call is refused with the reason rather than for its arguments.
     fn checks_arguments(&self) -> bool {
         self.current().map_or(true, |tool| tool.checks_arguments())

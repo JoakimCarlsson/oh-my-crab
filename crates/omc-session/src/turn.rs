@@ -400,6 +400,11 @@ impl Turn {
             self.disabled.clone(),
             self.base.clone(),
         )));
+        links.push(Arc::new(crate::touched::Touched::new(
+            self.base.clone(),
+            self.shared.languages.clone(),
+            self.locations.directory.clone(),
+        )));
         let checks = Chained::of(links);
         let layers = self.shared.slot_layers();
         let picker = Arc::new(SessionPicker {

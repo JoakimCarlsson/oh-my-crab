@@ -450,6 +450,13 @@ well, and are scored by a check command. They need `python3`.
 | `cmd-rename-no-shell`  | Rename a function across seven files with `bash` at hand, in at most two lines. |
 | `cmd-fix-reply-short`  | Fix the failing test and report it in at most two lines.                         |
 
+The `lsp-` tasks change a Rust signature that breaks code in other files, with no `bash` to run the compiler, so the model learns what broke only from the diagnostics crab hands back after its edits. They are scored by `cargo build` or `cargo test` and need `cargo` and `rust-analyzer`.
+
+| Task                   | What it asks                                                                              |
+| ---------------------- | ----------------------------------------------------------------------------------------- |
+| `lsp-change-signature` | Change a function's parameters and fix every use, through an alias, a path and a function pointer. |
+| `lsp-add-trait-method` | Add a required trait method and implement it for five types, two of them made by a macro.  |
+
 The last tasks check how the model behaves rather than what it edits: each
 gives it `bash` and limits its final reply, and the first two pass only when
 no file changed.

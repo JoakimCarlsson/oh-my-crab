@@ -20,6 +20,7 @@ use thiserror::Error;
 use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 use tracing::Instrument;
 
+use crate::cache::ResultCache;
 use crate::compaction;
 use crate::fallback::{Asked, Routing};
 use crate::hooks::{CompactTrigger, Compacting, Gate, Hooks, Permit, StopBound, with_note};
@@ -555,6 +556,7 @@ async fn drive(
     let mut notice: Option<Cow<'static, str>> = None;
     let mut cut: Option<Reply> = None;
     let mut guard = LoopGuard::default();
+    let cache = ResultCache::default();
     let mut todos = TodoTracker::new(history);
     let mut stops = StopBound::default();
     let mut asked = Asked::new(context.model, context.effort, context.routing);
@@ -720,16 +722,8 @@ async fn drive(
             }
             events(event);
         };
-        let (mut results, mut halt) = run_calls(
-            registry,
-            context.approvals,
-            context.hooks,
-            history,
-            &calls,
-            &capture,
-            scribe,
-        )
-        .await;
+        let (mut results, mut halt) =
+            run_calls(registry, context, history, &calls, &capture, scribe, &cache).await;
         if let Some(hooks) = context.hooks {
             let batched = hooks.after_batch(&calls, &results).await;
             if let Some(note) = batched.note {
@@ -1035,7 +1029,7 @@ fn tool_specs(registry: &Registry) -> Vec<ToolSpec> {
 /// Runs the calls of one model reply and returns their results in call order, and why the turn stops after them when a hook asked for that.
 ///
 /// Every call is announced first. The arguments of a call of a registered tool
-/// are read and put right against its schema once, then shown to `hooks`, which
+/// are read and put right against its schema once, then shown to the hooks of `context`, which
 /// may deny the call, let it run without asking, have the reader asked or rewrite its arguments, which
 /// are put right against the schema again; only then is the call described,
 /// asked about or run, so the user approves exactly what runs. A call whose
@@ -1054,24 +1048,27 @@ fn tool_specs(registry: &Registry) -> Vec<ToolSpec> {
 /// A tool that runs other tools, such as `script`, runs them through a [`Nested`] caller, so that each of its calls goes through the same steps and is reported under it.
 ///
 /// The journal of `scribe`, when there is one, is told when each call starts running and how each call ended, so that a turn stopped in the middle of the batch can tell the model which of its calls finished, which were running and which never started.
+///
+/// A call that only reads files is answered from `cache`, the results kept in the turn, while its files are unchanged, and every call that may change something empties it.
 async fn run_calls(
     registry: &Registry,
-    approvals: &Approvals,
-    hooks: Option<&dyn Hooks>,
+    context: &Context<'_>,
     history: &[Message],
     calls: &[ToolCall],
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
+    cache: &ResultCache,
 ) -> (Vec<ToolResult>, Option<String>) {
     let gate = tokio::sync::RwLock::new(());
     let halt = std::sync::Mutex::new(None);
     let batch = Batch {
         registry,
-        approvals,
-        hooks,
+        approvals: context.approvals,
+        hooks: context.hooks,
         events,
         gate: &gate,
         halt: &halt,
+        cache,
     };
     let mut slots: Vec<Option<ToolResult>> = vec![None; calls.len()];
     let mut admitted = Vec::new();
@@ -1299,6 +1296,8 @@ struct Batch<'a> {
     gate: &'a tokio::sync::RwLock<()>,
     /// Why the turn stops once the batch has ended, when a hook asked for that; the first reason given is kept.
     halt: &'a std::sync::Mutex<Option<String>>,
+    /// The results of calls that only read files, kept for the turn.
+    cache: &'a ResultCache,
 }
 
 impl Batch<'_> {
@@ -1315,7 +1314,7 @@ impl Batch<'_> {
             gen_ai.tool.call.id = %call.id,
             "error.type" = tracing::field::Empty,
         );
-        let done = perform(call, &call.id, ready, self.hooks, &caller)
+        let done = perform(call, &call.id, ready, self.hooks, &caller, self.cache)
             .instrument(span.clone())
             .await;
         if done.is_error {
@@ -1430,22 +1429,47 @@ struct Performed {
 }
 
 /// Runs `call`, admitted as `ready`, under the id `id` the client knows it by, with `caller` for the tools it runs, and adds the note from the hooks that screened it and what `hooks` say after the call, whether it succeeded or failed, to its text, or replaces the text with what they give in its place.
+///
+/// A call that may change something first empties `cache`; a call that only reads files whose result `cache` kept while they stayed unchanged is answered from it without running.
 async fn perform(
     call: &ToolCall,
     id: &str,
     ready: Ready<'_>,
     hooks: Option<&dyn Hooks>,
     caller: &dyn Caller,
+    cache: &ResultCache,
 ) -> Performed {
     let Ready {
         tool,
         arguments,
         note,
+        concurrency,
         ..
     } = ready;
+    if concurrency == Concurrency::Exclusive {
+        cache.clear();
+    }
     let shown = hooks.map(|_| arguments.clone());
     let began = Instant::now();
-    let mut done = match tool.call_through(id, arguments, caller).await {
+    let stamps = ResultCache::stamps(tool.as_ref(), &arguments);
+    let kept = stamps
+        .as_deref()
+        .and_then(|stamps| cache.get(tool.as_ref(), &arguments, stamps));
+    let outcome = match kept {
+        Some(output) => Ok(output),
+        None => {
+            let key = stamps.is_some().then(|| arguments.clone());
+            let outcome = tool.call_through(id, arguments, caller).await;
+            if let (Ok(output), Some(stamps), Some(key)) = (&outcome, stamps, key) {
+                cache.put(tool.as_ref(), &key, stamps, output);
+            }
+            outcome
+        }
+    };
+    if concurrency == Concurrency::Exclusive {
+        cache.clear();
+    }
+    let mut done = match outcome {
         Ok(output) => Performed {
             text: output.text,
             is_error: false,
@@ -1583,7 +1607,15 @@ impl Caller for Nested<'_> {
             return Err(message);
         }
         let known = format!("{}:{}", self.parent, call.id);
-        let done = perform(&call, &known, ready, self.batch.hooks, &NoCaller).await;
+        let done = perform(
+            &call,
+            &known,
+            ready,
+            self.batch.hooks,
+            &NoCaller,
+            self.batch.cache,
+        )
+        .await;
         finish(
             &call,
             done.text.clone(),
