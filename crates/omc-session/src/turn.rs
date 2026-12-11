@@ -400,6 +400,9 @@ impl Turn {
             self.disabled.clone(),
             self.base.clone(),
         )));
+        links.push(Arc::new(crate::watching::Watching::new(
+            self.shared.jobs.clone(),
+        )));
         links.push(Arc::new(crate::touched::Touched::new(
             self.base.clone(),
             self.shared.languages.clone(),

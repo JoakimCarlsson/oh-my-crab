@@ -285,6 +285,17 @@ still going. The client sees it start with
 [`Continued`](wire-protocol.md#continued), under a turn id starting with
 `wake-`.
 
+A background `bash` command can be watched: `watch` takes a regular
+expression, such as `error|panic|listening on`, and every line of the
+command's output it matches is reported while the command still runs. `wait`
+returns as soon as such lines come in, reported as `bg-1 is still running,
+printed lines its watch pattern matched` with the lines, before the run ends.
+During a turn, lines nobody waited for are added after the results of the
+next batch of calls in a `<watched-output>` block, and when no turn runs they
+wake the conversation like an ending run, under the same `background_wake`
+setting. At most 200 unreported lines are kept per run, each cut to 500
+bytes.
+
 Background runs belong to the conversation, not to the turn: cancelling a
 turn leaves them running, and they are stopped when another conversation is
 opened or the process ends. Debugging sessions are kept the same way.

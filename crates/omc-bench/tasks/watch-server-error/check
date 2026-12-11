@@ -1,0 +1,1 @@
+git diff --quiet HEAD -- server.py && python3 -c 'import json,sys; c=json.load(open("config.json")); sys.exit(0 if c.get("retry_budget") == 3 and c.get("port") == 8080 else 1)'

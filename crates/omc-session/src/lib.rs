@@ -37,6 +37,7 @@ mod translate;
 mod turn;
 mod wake;
 mod warmer;
+mod watching;
 
 pub use hooks::{hooks, trust};
 pub use languages::{lsp_daemon, share_language_servers};

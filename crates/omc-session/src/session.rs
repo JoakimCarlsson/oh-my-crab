@@ -1191,7 +1191,7 @@ impl Session {
         }
     }
 
-    /// Starts a turn of crab's own telling the agent which background runs ended unreported, how, and the end of their output, when no turn runs, the conversation is open with a model, and the setting lets runs wake it; the runs it tells of are no longer reported by `wait`. Runs the reader stopped with `Cancel`, runs collected with `wait` and runs that ended while waking was off are not told of.
+    /// Starts a turn of crab's own telling the agent which background runs ended unreported, how, and the end of their output, and what watched commands printed that their patterns matched, when no turn runs, the conversation is open with a model, and the setting lets runs wake it; the runs it tells of are no longer reported by `wait`. Runs the reader stopped with `Cancel`, runs collected with `wait` and runs that ended while waking was off are not told of.
     ///
     /// The client sees the turn start with [`Event::Continued`] under an id starting with [`wake::TURN_PREFIX`], and its events follow as for a prompt it sent.
     fn wake(&mut self) {
@@ -1199,10 +1199,15 @@ impl Session {
             return;
         }
         let ended = self.shared.jobs.take_wakes();
-        if ended.is_empty() {
+        let watched = if self.shared.jobs.waking() {
+            self.shared.jobs.take_watched()
+        } else {
+            Vec::new()
+        };
+        if ended.is_empty() && watched.is_empty() {
             return;
         }
-        let prompt = wake::notice(&ended);
+        let prompt = wake::notice(&ended, &watched);
         let id = wake::turn_id();
         self.say(Event::Continued {
             prompt: prompt.clone(),

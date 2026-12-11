@@ -66,7 +66,7 @@ any other file is shown as `path:line:text`.
 
 | Tool   | What it does                                                                                       | Asks          | Plan | Detail             |
 | ------ | -------------------------------------------------------------------------------------------------- | ------------- | ---- | ------------------ |
-| `bash` | Runs a shell command in the working folder; condenses noisy output; `background: true` returns a handle at once | yes, per command | no   | [calls](calls.md)  |
+| `bash` | Runs a shell command in the working folder; condenses noisy output; `background: true` returns a handle at once, and `watch` reports the matching lines of its output as they come | yes, per command | no   | [calls](calls.md), [background runs](../concepts.md#background-runs) |
 | `wait` | Watches the background `bash` commands and `task` subagents: `wait` (the default) blocks until the next ends and returns its result, `list` lists them, `output` reads what a command printed so far, `cancel` stops one | `cancel` only | yes, but not `cancel` | [background runs](../concepts.md#background-runs) |
 | `eval` | Runs Python or JavaScript in a kernel that keeps its state between calls | yes, per language | no   | [eval](eval.md)    |
 

@@ -457,6 +457,12 @@ The `lsp-` tasks change a Rust signature that breaks code in other files, with n
 | `lsp-change-signature` | Change a function's parameters and fix every use, through an alias, a path and a function pointer. |
 | `lsp-add-trait-method` | Add a required trait method and implement it for five types, two of them made by a macro.  |
 
+The `watch-server-error` task starts a server in the background that logs one
+error line after about 40 seconds and asks for the config it names to be
+fixed. It measures `bash`'s `watch` option, which reports that line as it is
+printed; a crab without it can only poll the output or wait for the run to
+end.
+
 The last tasks check how the model behaves rather than what it edits: each
 gives it `bash` and limits its final reply, and the first two pass only when
 no file changed.

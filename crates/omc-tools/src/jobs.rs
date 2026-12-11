@@ -47,6 +47,31 @@ pub struct Finished {
     pub ok: bool,
     /// What it printed or answered, or why it failed.
     pub text: String,
+    /// Whether the run is still going and this reports lines of its output its watch pattern matched rather than its end.
+    pub running: bool,
+}
+
+/// Lines a running command printed that its watch pattern matched, not yet reported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watched {
+    /// The handle the run was started under.
+    pub id: String,
+    /// The command.
+    pub label: String,
+    /// The matching lines, oldest first.
+    pub lines: Vec<String>,
+}
+
+impl Watched {
+    /// The report the model reads: the handle, that the run is still going, and the lines.
+    pub fn report(&self) -> String {
+        format!(
+            "{} is still running: {}\nLines it printed that its watch pattern matched:\n{}",
+            self.id,
+            self.label.lines().next().unwrap_or_default(),
+            self.lines.join("\n")
+        )
+    }
 }
 
 impl Finished {
@@ -74,7 +99,11 @@ impl Finished {
 
     /// The handle, the status and the first line of the label.
     fn headline(&self) -> String {
-        let status = if self.ok { "completed" } else { "failed" };
+        let status = match (self.running, self.ok) {
+            (true, _) => "is still running, printed lines its watch pattern matched",
+            (false, true) => "completed",
+            (false, false) => "failed",
+        };
         format!(
             "{} {status}: {}",
             self.id,
@@ -185,6 +214,9 @@ pub struct Feed {
     inner: Arc<Mutex<FeedState>>,
 }
 
+/// What is told when a watched line comes in.
+type Alert = Arc<dyn Fn() + Send + Sync>;
+
 /// What a [`Feed`] keeps.
 #[derive(Default)]
 struct FeedState {
@@ -194,7 +226,21 @@ struct FeedState {
     start: u64,
     /// How many bytes, counted from the very first, the agent has read.
     seen: u64,
+    /// The lines to report as they come, when the output is watched.
+    pattern: Option<Regex>,
+    /// The start of a line not ended yet, while the output is watched.
+    partial: Vec<u8>,
+    /// Watched lines not reported yet, at most [`MAX_HITS`].
+    hits: Vec<String>,
+    /// What is told when a watched line comes in.
+    alert: Option<Alert>,
 }
+
+/// The most watched lines kept unreported for one run; older ones are dropped.
+const MAX_HITS: usize = 200;
+
+/// The longest watched line kept, in bytes.
+const MAX_HIT_BYTES: usize = 500;
 
 impl Feed {
     /// An empty feed.
@@ -202,18 +248,70 @@ impl Feed {
         Self::default()
     }
 
-    /// Adds `chunk` to the output, forgetting the oldest bytes beyond [`FEED_KEEP`].
-    pub fn push(&self, chunk: &[u8]) {
-        let mut state = self
-            .inner
+    /// An empty feed whose lines matching `pattern` are reported as they come.
+    pub fn watching(pattern: Regex) -> Self {
+        let feed = Self::default();
+        feed.lock().pattern = Some(pattern);
+        feed
+    }
+
+    /// Locks what the feed keeps, going on when a panic poisoned it.
+    fn lock(&self) -> MutexGuard<'_, FeedState> {
+        self.inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the feed's lines are watched.
+    fn watched(&self) -> bool {
+        self.lock().pattern.is_some()
+    }
+
+    /// Has `alert` told whenever a watched line comes in.
+    fn alert_with(&self, alert: Alert) {
+        self.lock().alert = Some(alert);
+    }
+
+    /// Adds `chunk` to the output, forgetting the oldest bytes beyond [`FEED_KEEP`], and keeps the lines it ends that the watch pattern matches, telling the alert when there are any.
+    pub fn push(&self, chunk: &[u8]) {
+        let mut state = self.lock();
         state.bytes.extend_from_slice(chunk);
         if state.bytes.len() > FEED_KEEP {
             let cut = state.bytes.len() - FEED_KEEP;
             state.bytes.drain(..cut);
             state.start += cut as u64;
         }
+        let Some(pattern) = state.pattern.clone() else {
+            return;
+        };
+        state.partial.extend_from_slice(chunk);
+        let mut matched = false;
+        while let Some(end) = state.partial.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = state.partial.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let line = line.trim_end();
+            if pattern.is_match(line) {
+                let kept = &line[..line.floor_char_boundary(MAX_HIT_BYTES)];
+                state.hits.push(kept.to_owned());
+                if state.hits.len() > MAX_HITS {
+                    state.hits.remove(0);
+                }
+                matched = true;
+            }
+        }
+        if state.partial.len() > FEED_KEEP {
+            state.partial.clear();
+        }
+        let alert = state.alert.clone();
+        drop(state);
+        if let (true, Some(alert)) = (matched, alert) {
+            alert();
+        }
+    }
+
+    /// Takes the watched lines not reported yet.
+    fn take_hits(&self) -> Vec<String> {
+        std::mem::take(&mut self.lock().hits)
     }
 
     /// The output kept, or only what came since the last read when `fresh`, marking all of it read; with whether bytes asked for were already forgotten.
@@ -398,6 +496,7 @@ impl Inner {
                     label: run.label.clone(),
                     ok,
                     text,
+                    running: false,
                 },
                 wakes,
             });
@@ -437,6 +536,23 @@ impl Drop for Settle {
                 .finish(&self.id, Err("the run ended unexpectedly".to_owned()));
         }
     }
+}
+
+/// Takes the watched lines the running commands of `state` printed and that were not reported yet, oldest run first.
+fn hits(state: &State) -> Vec<Watched> {
+    let mut runs: Vec<(&String, &Running)> = state.running.iter().collect();
+    runs.sort_by_key(|(_, run)| run.started);
+    runs.into_iter()
+        .filter(|(_, run)| !run.cancelled)
+        .filter_map(|(id, run)| {
+            let lines = run.feed.as_ref()?.take_hits();
+            (!lines.is_empty()).then(|| Watched {
+                id: id.clone(),
+                label: run.label.clone(),
+                lines,
+            })
+        })
+        .collect()
 }
 
 /// The background runs of a conversation.
@@ -491,6 +607,17 @@ impl Jobs {
             id: own.clone(),
             settled: false,
         };
+        if let Some(feed) = launch.feed.as_ref().filter(|feed| feed.watched()) {
+            let weak = Arc::downgrade(&self.inner);
+            feed.alert_with(Arc::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.wake.notify_one();
+                    if inner.waking.load(Ordering::Relaxed) {
+                        inner.signal.notify_one();
+                    }
+                }
+            }));
+        }
         let task = tokio::spawn(async move {
             let outcome = work.await;
             settle.settled = true;
@@ -519,7 +646,7 @@ impl Jobs {
         id
     }
 
-    /// Waits until a run ends and returns the one that ended first of those not yet reported; a run that ended earlier is returned at once.
+    /// Waits until a run ends, or a running command prints lines its watch pattern matches, and returns the first of those not yet reported: an ended run first, then a running one's matched lines, reported as still running; a run that ended earlier is returned at once.
     ///
     /// Dropping the future, as a cancelled turn does, takes nothing away.
     ///
@@ -533,6 +660,15 @@ impl Jobs {
                 if let Some(unreported) = state.done.pop_front() {
                     return Ok(unreported.finished);
                 }
+                if let Some(watched) = hits(&state).into_iter().next() {
+                    return Ok(Finished {
+                        id: watched.id,
+                        label: watched.label,
+                        ok: true,
+                        text: watched.lines.join("\n"),
+                        running: true,
+                    });
+                }
                 if state.running.values().all(|run| run.cancelled) {
                     return Err(ToolError::Failed(
                         "nothing is running in the background".to_owned(),
@@ -541,6 +677,11 @@ impl Jobs {
             }
             self.inner.wake.notified().await;
         }
+    }
+
+    /// Takes the lines running commands printed that their watch patterns matched and that were not reported yet, oldest run first.
+    pub fn take_watched(&self) -> Vec<Watched> {
+        hits(&self.inner.lock())
     }
 
     /// Every run, those still running first, each group oldest first.
@@ -881,6 +1022,38 @@ mod tests {
         assert!(jobs.wait().await.is_err());
     }
 
+    /// A watched command's matching lines are reported by `wait` while it runs, and then by `take_watched` no more.
+    #[tokio::test]
+    async fn watched_lines_are_reported_while_running() {
+        let (jobs, _) = jobs();
+        let feed = Feed::watching(Regex::new("ERROR").unwrap());
+        let writer = feed.clone();
+        let work = async move {
+            writer.push(b"starting\nERROR one\npart");
+            writer.push(b"ial ERROR two\n");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok("done".to_owned())
+        };
+        let id = jobs.spawn_with(
+            Launch::new("server".into(), None, Kind::Command).fed_by(feed),
+            work,
+        );
+        let first = tokio::time::timeout(Duration::from_secs(2), jobs.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.id, id);
+        assert!(first.running);
+        assert_eq!(first.text, "ERROR one\npartial ERROR two");
+        assert!(
+            first
+                .report()
+                .starts_with(&format!("{id} is still running"))
+        );
+        assert!(jobs.take_watched().is_empty());
+        jobs.cancel(&id).unwrap();
+    }
+
     /// With nothing running and nothing finished, waiting fails at once.
     #[tokio::test]
     async fn waiting_with_nothing_running_is_an_error() {
@@ -1181,6 +1354,7 @@ mod tests {
             label: "make".into(),
             ok: true,
             text: text.join("\n"),
+            running: false,
         };
         let brief = finished.brief();
         assert!(brief.starts_with("bg-1 completed: make\nl0\n[… 79 lines left out;"));

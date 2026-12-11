@@ -196,6 +196,8 @@ struct Args {
     /// Whether to start the command in the background and return a handle.
     #[serde(default)]
     background: bool,
+    /// A regular expression; the lines of a background command's output it matches are reported as they come.
+    watch: Option<String>,
 }
 
 #[async_trait]
@@ -224,6 +226,10 @@ impl Tool for Bash {
             schema["properties"]["background"] = json!({
                 "type": "boolean",
                 "description": "Start the command in the background and return a handle at once; `wait` returns its result."
+            });
+            schema["properties"]["watch"] = json!({
+                "type": "string",
+                "description": "With background: a regular expression, such as `error|panic|listening on`. Each output line it matches is reported to you as it is printed: `wait` returns as soon as one comes, and between tool calls they are shown to you, so you need not poll a dev server, a watch build or a log."
             });
         }
         schema
@@ -284,6 +290,11 @@ impl Tool for Bash {
                 "the shell is read-only for this agent: background runs are not allowed".to_owned(),
             ));
         }
+        if args.watch.is_some() && !args.background {
+            return Err(ToolError::InvalidArguments(
+                "watch applies to background commands; set background to true".to_owned(),
+            ));
+        }
         let tip = self.screen(&args.command)?;
         let rules = self.rules(&args.command);
         if !args.background {
@@ -318,7 +329,14 @@ impl Tool for Bash {
             .chars()
             .take(120)
             .collect();
-        let feed = Feed::new();
+        let feed = match args.watch.as_deref() {
+            Some(pattern) => Feed::watching(regex::Regex::new(pattern).map_err(|error| {
+                ToolError::InvalidArguments(format!(
+                    "watch is not a valid regular expression: {error}"
+                ))
+            })?),
+            None => Feed::new(),
+        };
         let work = {
             let command = command.clone();
             let feed = feed.clone();
@@ -334,8 +352,13 @@ impl Tool for Bash {
             Launch::new(label, call, JobKind::Command).fed_by(feed),
             work,
         );
+        let watching = if args.watch.is_some() {
+            " Lines matching the watch pattern are reported as they are printed: `wait` returns at the first one."
+        } else {
+            ""
+        };
         Ok(ToolOutput::new(format!(
-            "Started in the background as {handle}. Call `wait` to get its result when it ends; `wait` with `action` `output` shows what it printed so far, and `cancel` stops it."
+            "Started in the background as {handle}. Call `wait` to get its result when it ends; `wait` with `action` `output` shows what it printed so far, and `cancel` stops it.{watching}"
         )))
     }
 }

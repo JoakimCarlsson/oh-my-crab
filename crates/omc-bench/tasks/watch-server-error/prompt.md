@@ -1,0 +1,1 @@
+Start `python3 server.py` in the background; it keeps running. Within the next minute or so it prints one line starting with `ERROR` that names a key missing from `config.json`. As soon as it does, add that key to `config.json` with the value 3, then stop the server. Change no other file.
