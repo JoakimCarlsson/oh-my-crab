@@ -185,7 +185,7 @@ pub enum Event {
         /// Why the server could not be asked, or nothing when it was.
         error: Option<String>,
     },
-    /// The model slots, the job slots first, then the built-in categories, then custom ones by name, in answer to [`crate::Command::Slots`], [`crate::Command::SetSlot`], [`crate::Command::ClearSlot`], [`crate::Command::DescribeSlot`] and [`crate::Command::ApplyPreset`].
+    /// The model slots, the job slots first, then the ones the files set by name, in answer to [`crate::Command::Slots`], [`crate::Command::SetSlot`], [`crate::Command::ClearSlot`] and [`crate::Command::ApplyPreset`].
     Slots(Vec<SlotInfo>),
     /// The presets kept, by name, in answer to [`crate::Command::Presets`], [`crate::Command::SavePreset`] and [`crate::Command::DeletePreset`].
     Presets(Vec<PresetInfo>),
@@ -199,6 +199,13 @@ pub enum Event {
         to: String,
         /// Why the request failed, as the provider said.
         reason: String,
+    },
+    /// A prompt was rated before its turn started, because the `routine` slot sets a model: `routine` prompts are answered by that slot's model, the others by the conversation's own.
+    Routed {
+        /// Whether the prompt was rated routine.
+        routine: bool,
+        /// The model that answers the prompt.
+        model: String,
     },
 }
 

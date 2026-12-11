@@ -464,7 +464,6 @@ mod tests {
             false,
         ));
         let task = omc_agent::Task::new(omc_agent::TaskSettings {
-            categories: Vec::new(),
             model: priced,
             models: omc_agent::Models::default(),
             registry: Arc::new(omc_tools::Registry::builtin(&dir).unwrap()),

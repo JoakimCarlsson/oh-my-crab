@@ -246,8 +246,8 @@ or only whitespace is used, cut at 64 KiB.
   has. What crab builds for the conversation is never dropped: the skills and
   tool inventory (`{{runtime}}`), the request to name an unnamed conversation
   (`{{unnamed}}`), the project part (`{{project}}`), `APPEND_SYSTEM.md`
-  (`{{append}}`), orchestrator mode (`{{orchestrator}}`) and plan mode
-  (`{{plan}}`) go where their tag is, or at the end when the file leaves it out.
+  (`{{append}}`) and plan mode (`{{plan}}`) go where their tag is, or at the
+  end when the file leaves it out.
 - `APPEND_SYSTEM.md` is added after the project part, built-in instructions
   or `SYSTEM.md` alike, before the rules of plan mode.
 

@@ -38,7 +38,7 @@ pub use agent::{
     run_turn_steered,
 };
 pub use approval::{ApprovalRequest, Approvals, Decision, Keeper, Place, Prompter, Standing};
-pub use aside::{answer_aside, write_handoff};
+pub use aside::{answer_aside, ask as ask_once, write_handoff};
 pub use backend::{Backend, ISOLATION_VARIABLE, isolation_backend};
 pub use compaction::{COMPACT, context, replayed};
 pub use crew::{CREW_MOST, Crew, crew_tools};
@@ -53,7 +53,7 @@ pub use journal::{
 };
 pub use meter::charge;
 pub use nesting::{DEFAULT_DEPTH, DEPTH_VARIABLE, MOST_DEPTH, Nesting, Throttle, max_depth};
-pub use picker::{Category, ModelPicker, Models, Picked};
+pub use picker::{ModelPicker, Models, Picked};
 pub use plans::approved_plan;
 pub use recall::{RECALL, spec as recall_spec};
 pub use review::{Verdict, completion_refused, plan_returned, review_completion, review_plan};
@@ -62,8 +62,6 @@ pub use steering::Steering;
 pub use task::{EventSink, MAX_CONCURRENT, MAX_TASKS, PromptBuilder, Task, TaskSettings};
 pub use worktree::{Isolation, LOCK_REASON, Merge, ToolsFor, prune as prune_worktrees};
 
-#[cfg(test)]
-mod category_tests;
 #[cfg(test)]
 mod compaction_tests;
 #[cfg(test)]

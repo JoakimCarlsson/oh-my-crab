@@ -30,11 +30,11 @@ pub(crate) const ON: &str = "on";
 /// The value of the checkpoints setting that withholds the tools.
 pub(crate) const OFF: &str = "off";
 
-/// The id of the setting that turns orchestrator mode, in which the agent hands work to subagents by work category, on or off; it takes [`ON`] and [`OFF`].
-pub(crate) const ORCHESTRATOR: &str = "orchestrator";
-
 /// The id of the setting that turns reviews by the `review` slot's model, of plans and of goal completions, on or off; it takes [`ON`] and [`OFF`].
 pub(crate) const REVIEW: &str = "review";
+
+/// The id of the setting that turns routing on or off: each prompt rated and answered by the `routine` slot's model when rated routine; it takes [`ON`] and [`OFF`].
+pub(crate) const ROUTING: &str = "routing";
 
 /// The id of the setting that picks how long the provider keeps the prompt cache.
 pub(crate) const CACHE: &str = "cache";
@@ -148,8 +148,6 @@ pub(crate) struct Offer<'a> {
     pub(crate) effort: Option<Effort>,
     /// Whether the agent has the checkpoint and rewind tools.
     pub(crate) checkpoints: bool,
-    /// Whether orchestrator mode is on.
-    pub(crate) orchestrator: bool,
     /// Whether a second model reviews plans and goal completions.
     pub(crate) review: bool,
     /// The most US dollars one subagent run may spend; none for no limit.
@@ -158,6 +156,8 @@ pub(crate) struct Offer<'a> {
     pub(crate) snapshots: bool,
     /// Whether background runs that end while the conversation waits start a turn that reports them.
     pub(crate) background_wake: bool,
+    /// Whether prompts are routed to the `routine` slot's model, when that slot resolves to a model for the conversation's provider; nothing leaves the setting out.
+    pub(crate) routing: Option<bool>,
     /// The prompt cache lifetime in use, when the provider offers a choice.
     pub(crate) retention: Option<Retention>,
     /// Whether the prompt cache is kept warm, when the provider can be warmed.
@@ -371,6 +371,22 @@ pub(crate) fn offered(offer: &Offer<'_>) -> Vec<Setting> {
         current,
         picks: budgets,
     });
+    if let Some(routing) = offer.routing {
+        settings.push(Setting {
+            id: ROUTING.to_owned(),
+            category: ROUTING.to_owned(),
+            name: "Routing".to_owned(),
+            current: if routing { ON } else { OFF }.to_owned(),
+            picks: vec![
+                pick(
+                    ON,
+                    "On",
+                    "Each prompt is rated first, and one rated routine is answered by the routine slot's cheaper model",
+                ),
+                pick(OFF, "Off", "Every prompt is answered by the conversation's own model"),
+            ],
+        });
+    }
     settings.push(Setting {
         id: REVIEW.to_owned(),
         category: REVIEW.to_owned(),
@@ -383,24 +399,6 @@ pub(crate) fn offered(offer: &Offer<'_>) -> Vec<Setting> {
                 "A second model, the review slot's, checks each plan before you see it and each goal before it ends, sending it back once when it finds problems",
             ),
             pick(OFF, "Off", "Plans and goal completions are not reviewed"),
-        ],
-    });
-    settings.push(Setting {
-        id: ORCHESTRATOR.to_owned(),
-        category: ORCHESTRATOR.to_owned(),
-        name: "Orchestrator mode".to_owned(),
-        current: if offer.orchestrator { ON } else { OFF }.to_owned(),
-        picks: vec![
-            pick(
-                OFF,
-                "Off",
-                "The agent does the work itself and names models for the subagents it starts",
-            ),
-            pick(
-                ON,
-                "On",
-                "The agent leads: it hands work to subagents by work category, each category a model slot, and reviews what comes back",
-            ),
         ],
     });
     settings.push(Setting {
@@ -454,8 +452,8 @@ mod tests {
             efforts,
             effort,
             checkpoints: false,
-            orchestrator: false,
             review: true,
+            routing: None,
             subagent_budget: None,
             snapshots: true,
             background_wake: true,
@@ -489,7 +487,6 @@ mod tests {
                 "background_wake",
                 "subagent_budget",
                 "review",
-                "orchestrator",
                 "checkpoints"
             ]
         );
@@ -517,7 +514,7 @@ mod tests {
     /// Effort is hidden when the model takes none, and otherwise falls back to medium.
     #[test]
     fn effort_follows_the_model() {
-        assert_eq!(offered(&offer(&[], &[], None)).len(), 10);
+        assert_eq!(offered(&offer(&[], &[], None)).len(), 9);
         let settings = offered(&offer(&[], &Effort::ALL, None));
         let effort = &settings[2];
         assert_eq!(
@@ -574,35 +571,34 @@ mod tests {
         assert_eq!(offered(&offer).last().unwrap().current, "on");
     }
 
-    /// Orchestrator mode is offered just before the checkpoints, off unless it was turned on.
+    /// Reviews are offered just before the checkpoints and show how they stand.
     #[test]
-    fn orchestrator_mode_is_off_by_default() {
+    fn review_is_offered_before_the_checkpoints() {
         let models = [];
         let mut offer = offer(&models, &[], None);
         let find = |settings: Vec<Setting>| {
             let at = settings.len() - 2;
             (settings[at].id.clone(), settings[at].current.clone())
         };
-        assert_eq!(
-            find(offered(&offer)),
-            (ORCHESTRATOR.to_owned(), OFF.to_owned())
-        );
-        offer.orchestrator = true;
-        assert_eq!(find(offered(&offer)).1, ON);
-    }
-
-    /// Reviews are offered just before orchestrator mode and show how they stand.
-    #[test]
-    fn review_is_offered_before_orchestrator_mode() {
-        let models = [];
-        let mut offer = offer(&models, &[], None);
-        let find = |settings: Vec<Setting>| {
-            let at = settings.len() - 3;
-            (settings[at].id.clone(), settings[at].current.clone())
-        };
         assert_eq!(find(offered(&offer)), (REVIEW.to_owned(), ON.to_owned()));
         offer.review = false;
         assert_eq!(find(offered(&offer)).1, OFF);
+    }
+
+    /// Routing is offered only when the offer carries it, which it does when the `routine` slot has a model, just before the reviews, showing how it stands.
+    #[test]
+    fn routing_is_offered_only_with_a_routine_model() {
+        let models = [];
+        let mut offer = offer(&models, &[], None);
+        assert!(offered(&offer).iter().all(|setting| setting.id != ROUTING));
+        offer.routing = Some(true);
+        let settings = offered(&offer);
+        let at = settings.len() - 3;
+        assert_eq!(settings[at].id, ROUTING);
+        assert_eq!(settings[at].current, ON);
+        offer.routing = Some(false);
+        let settings = offered(&offer);
+        assert_eq!(settings[settings.len() - 3].current, OFF);
     }
 
     /// Modes round-trip through their values.

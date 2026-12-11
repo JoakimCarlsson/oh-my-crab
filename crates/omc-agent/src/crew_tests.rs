@@ -55,7 +55,6 @@ fn tools_in(
     let sink = log.clone();
     let events: Arc<EventSink> = Arc::new(move |event| sink.lock().unwrap().push(event));
     let task = Arc::new(Task::new(TaskSettings {
-        categories: Vec::new(),
         model,
         models: crate::Models::default(),
         registry: Arc::new(Registry::builtin(&dir).unwrap()),
@@ -378,7 +377,6 @@ async fn one_off_subagents_get_no_crew_tools() {
     });
     let model = Router::new(|_| say("done"));
     let task = Task::new(TaskSettings {
-        categories: Vec::new(),
         model: model.clone(),
         models: crate::Models::default(),
         registry: Arc::new(registry),

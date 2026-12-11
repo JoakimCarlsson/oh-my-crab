@@ -39,8 +39,6 @@ struct State {
     effort: Option<Effort>,
     /// Whether the agent has the checkpoint and rewind tools.
     checkpoints: bool,
-    /// Whether orchestrator mode is on, in which the agent hands work to subagents by work category.
-    orchestrator: bool,
     /// Whether the files are kept before and after each turn.
     snapshots: bool,
     /// How long the provider is asked to keep the prompt cache entries requests write.
@@ -107,6 +105,8 @@ pub(crate) struct Shared {
     pub(crate) goals: crate::goal::Goals,
     /// Whether a second model reviews plans and goal completions, and where the plan stands in its round of review.
     pub(crate) reviews: crate::review::Reviews,
+    /// Whether prompts are routed to the `routine` slot's model; on until the reader turns it off.
+    routing: std::sync::atomic::AtomicBool,
     /// What the conversation cost so far.
     pub(crate) ledger: crate::spend::Ledger,
     /// Where the model slots are kept: the user's file, and the project's once a trusted project is open.
@@ -186,7 +186,6 @@ impl Shared {
                 resume: Mode::Asking,
                 effort: None,
                 checkpoints: false,
-                orchestrator: false,
                 snapshots: true,
                 retention: Retention::Short,
                 warming: true,
@@ -198,6 +197,7 @@ impl Shared {
             warmer: Arc::new(Warmer::default()),
             goals: crate::goal::Goals::default(),
             reviews: crate::review::Reviews::default(),
+            routing: std::sync::atomic::AtomicBool::new(true),
             ledger: crate::spend::Ledger::default(),
             slot_files: Mutex::new(if cfg!(test) {
                 crate::slots::SlotFiles::default()
@@ -396,11 +396,17 @@ impl Shared {
         self.plans.set_approved(None);
         self.plans.set_autosave(false);
         self.jobs.set_waking(true);
+        self.set_routing(true);
         self.approvals.set_yolo(mode == Mode::Yolo);
     }
 
     /// Tells the client what can be set and how it stands, once the conversation is open.
     pub(crate) fn announce(&self) {
+        let routes = self.model().is_some()
+            && matches!(
+                self.slot_layers().model_of(crate::slots::ROUTINE),
+                Ok(Some(_))
+            );
         let settings = self.state(|state| {
             let provider = state.provider.filter(|_| state.opened)?;
             let efforts = omc_providers::efforts(provider, &state.model);
@@ -413,8 +419,8 @@ impl Shared {
                 efforts: &efforts,
                 effort: state.effort,
                 checkpoints: state.checkpoints,
-                orchestrator: state.orchestrator,
                 review: self.reviews.enabled(),
+                routing: routes.then(|| self.routing_on()),
                 subagent_budget: self.roster.budget(),
                 snapshots: state.snapshots,
                 background_wake: self.jobs.waking(),
@@ -584,19 +590,6 @@ impl Shared {
         self.checkpoint.clear();
     }
 
-    /// Whether orchestrator mode is on.
-    pub(crate) fn orchestrator(&self) -> bool {
-        self.state(|state| state.orchestrator)
-    }
-
-    /// Turns orchestrator mode on or off for the turns that start from now on; turning it either way stops warming the last request, whose system prompt and tool list the next turn no longer sends.
-    pub(crate) fn set_orchestrator(&self, enabled: bool) {
-        let was = self.state(|state| std::mem::replace(&mut state.orchestrator, enabled));
-        if was != enabled {
-            self.warmer.stop();
-        }
-    }
-
     /// Whether the files are kept before and after each turn.
     pub(crate) fn snapshots(&self) -> bool {
         self.state(|state| state.snapshots)
@@ -652,6 +645,17 @@ impl Shared {
         if !enabled {
             self.warmer.stop();
         }
+    }
+
+    /// Whether prompts are routed to the `routine` slot's model when it sets one.
+    pub(crate) fn routing_on(&self) -> bool {
+        self.routing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turns routing prompts to the `routine` slot's model on or off, from the next prompt.
+    pub(crate) fn set_routing(&self, enabled: bool) {
+        self.routing
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The effort the next turn thinks at; nothing when the model takes none.
@@ -787,27 +791,6 @@ mod tests {
         shared.announce();
         let settings = announced(&mut events);
         let setting = settings.iter().find(|s| s.id == "checkpoints").unwrap();
-        assert_eq!(setting.current, "on");
-    }
-
-    /// Orchestrator mode is off until the setting turns it on, and turning it either way stops warming the last request.
-    #[tokio::test]
-    async fn orchestrator_mode_is_a_setting() {
-        let (shared, mut events) = opened();
-        assert!(!shared.orchestrator());
-        shared.announce();
-        let settings = announced(&mut events);
-        let setting = settings.iter().find(|s| s.id == "orchestrator").unwrap();
-        assert_eq!(setting.current, "off");
-        shared.warmer.arm();
-        shared.set_orchestrator(false);
-        assert!(shared.warmer.armed());
-        shared.set_orchestrator(true);
-        assert!(!shared.warmer.armed());
-        assert!(shared.orchestrator());
-        shared.announce();
-        let settings = announced(&mut events);
-        let setting = settings.iter().find(|s| s.id == "orchestrator").unwrap();
         assert_eq!(setting.current, "on");
     }
 
@@ -1000,5 +983,62 @@ mod tests {
         }
         .show(exhibit.clone());
         assert_eq!(events.try_recv().ok(), Some(Event::Show(exhibit)));
+    }
+
+    /// Gives `shared` a user slots file of its own, in a scratch folder named `name`, whose `routine` slot sets a model for Claude.
+    fn with_routine(shared: &Shared, name: &str) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/routing")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = crate::slots::SlotFiles {
+            user: Some(dir.join("slots.json")),
+            project: None,
+        };
+        files
+            .set_slot(
+                omc_wire::SlotScope::User,
+                crate::slots::ROUTINE,
+                Some("claude"),
+                Some("claude/claude-sonnet-5-5".into()),
+                Vec::new(),
+            )
+            .unwrap();
+        shared.set_slot_files(files);
+    }
+
+    /// The routing setting is offered only once the `routine` slot sets a model, and it starts on.
+    #[test]
+    fn routing_is_offered_only_with_a_routine_model_and_starts_on() {
+        let (shared, mut events) = opened();
+        shared.announce();
+        assert!(
+            announced(&mut events)
+                .iter()
+                .all(|setting| setting.id != "routing")
+        );
+        with_routine(&shared, "offered");
+        shared.announce();
+        let settings = announced(&mut events);
+        let routing = settings.iter().find(|setting| setting.id == "routing");
+        assert_eq!(routing.map(|setting| setting.current.as_str()), Some("on"));
+        shared.set_routing(false);
+        shared.announce();
+        let settings = announced(&mut events);
+        let routing = settings.iter().find(|setting| setting.id == "routing");
+        assert_eq!(routing.map(|setting| setting.current.as_str()), Some("off"));
+    }
+
+    /// With routing off, a prompt is not rated even though the `routine` slot sets a model: no model is chosen and no `Routed` event is sent.
+    #[tokio::test]
+    async fn routing_off_skips_the_rating() {
+        let (shared, mut events) = opened();
+        with_routine(&shared, "off");
+        shared.set_routing(false);
+        let routed = crate::router::route(&shared, Provider::Claude, "m", "add a flag").await;
+        assert!(routed.is_none());
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, Event::Routed { .. }));
+        }
     }
 }

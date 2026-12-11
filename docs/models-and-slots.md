@@ -15,6 +15,7 @@ the model it asks, with backups for when that model keeps failing.
 | `subagent` | Subagents started by `task` and `agent_spawn` whose call and kind name no model.                                     |
 | `review`   | Reviews: a plan before the reader sees it, and a goal's completion before it ends, while the `review` setting is on. |
 | `vision`   | Reserved for describing images to a model that cannot read them; crab does not do that yet.                          |
+| `routine`  | Turns whose requests are rated routine, when it sets a model; see [routing](#routing).                               |
 
 A slot holds an assignment for each provider, such as `claude` or `codex`,
 and one for any provider. A conversation uses the assignment of its own
@@ -27,7 +28,7 @@ not name conversations with a model, so no slot is used for titles.
 
 Users may add slots of their own, named with letters, digits, `-` and `_`,
 and use them anywhere a model is named, such as in an agent definition. Every
-slot other than the six above is a [category](#categories).
+slot other than the seven above is one of the user's own, named as `@name`.
 
 ## Selectors
 
@@ -39,6 +40,31 @@ is one (`low`, `medium`, `high`, `xhigh`, `max`), so ids such as
 are (see [Subagents](tools/subagents.md#models)): an id of the provider's
 list, an alias such as `haiku`, or a model of another provider the reader is
 signed in to, after its id and a `/`.
+
+## Routing
+
+When the `routine` slot sets a model, such as
+`OMC_MODEL_ROUTINE=claude/claude-sonnet-5-5` under a conversation on
+`claude-opus-5-5`, each prompt is first rated `routine` or `hard` by the
+`fast` slot's model, or by the routine model when `fast` sets none, in one
+short request without tools. A prompt rated routine is answered by the routine
+model, one rated hard by the conversation's own; each prompt is rated on its
+own, so a conversation moves between the two as its requests do. A switch of
+model makes the provider read the conversation again without its prompt
+cache, which the cheaper model usually makes up for. A rating that cannot be
+had counts as hard. Each rating is reported with a `Routed` event naming the
+model that answers, and its request is counted in the conversation's spending
+like any other.
+
+Routing can be switched off per conversation with the `routing` setting,
+offered only while the `routine` slot sets a model and `on` by default. With
+it `off` no prompt is rated, no `Routed` event is sent, and the conversation's
+own model answers every prompt.
+
+On eight tasks of the [benchmark](benchmark.md), two runs each, with Opus 5.5
+as the conversation's model, Sonnet 5.5 as `routine` and Haiku 5.5 as `fast`,
+every run passed with and without routing, and routing cut the cost at list
+prices from $1.42 to $0.78 (45%).
 
 ## `@name`
 
@@ -99,71 +125,10 @@ written before slots had providers read as they are. `providers` holds the
 assignment of each provider by id.
 
 A `main` model in a file is the model a conversation opened without one
-starts with. A client changes the files with the `SetSlot`, `ClearSlot` and
-`DescribeSlot` commands, giving a `provider` to change one provider's
-assignment, and reads
+starts with. A client changes the files with the `SetSlot` and `ClearSlot`
+commands, giving a `provider` to change one provider's assignment, and reads
 every slot, each provider's assignment, the model it resolves to and where
 that comes from with `Slots`.
-
-## Categories
-
-A **category** is a kind of work: every slot other than the six job slots
-above. It holds a model like any slot, and two things more:
-
-- `description`: what kind of work it is for, in a sentence or two;
-- `prompt`: text added to the system prompt of a subagent started in it,
-  under a heading naming the category.
-
-Crab comes with five categories. None sets a model, so each asks the
-conversation's model until a file gives it one:
-
-| Category     | What it is for                                                                      |
-| ------------ | ----------------------------------------------------------------------------------- |
-| `quick`      | Small, well-specified changes: single-file edits, renames, typo and config fixes.   |
-| `deep`       | Multi-step implementation and debugging that needs careful reasoning across files.  |
-| `ultrabrain` | The hardest problems: architecture decisions, subtle bugs, correctness arguments.   |
-| `visual`     | User interface, layout, styling and other design-sensitive work.                    |
-| `writing`    | Documentation, prose, comments and release notes.                                   |
-
-They are always there, in `Slots` and as `@quick` and the like, whether or
-not a file names them. An entry of the same name in `slots.json` gives one a
-model, another description or a prompt, each on its own: what the entry
-leaves out stays as it was. A slot of any other name is a category of the
-user's own.
-
-```json
-{
-  "slots": {
-    "quick": { "model": "claude/haiku:low", "backups": ["openai/gpt-5-mini"] },
-    "ultrabrain": {
-      "model": "claude/opus:max",
-      "prompt": "State your assumptions and argue why the result is correct."
-    },
-    "migrations": {
-      "model": "claude/sonnet",
-      "description": "Database schema changes and data migrations.",
-      "prompt": "Every migration needs a way back."
-    }
-  }
-}
-```
-
-`description` and `prompt` belong to the slot, not to one provider's
-assignment. The project's file wins over the user's for each of the two on
-its own. The `DescribeSlot` command sets both in one file, clearing the one
-it leaves out; `SetSlot` and `ClearSlot` leave them alone, and presets keep
-and apply them with the rest of the slot.
-
-The agent is offered the categories only in **orchestrator mode**, the
-`orchestrator` setting, which is off by default. With it on, the main agent
-leads: it plans, hands the work to subagents by naming a `category` in `task`
-and `agent_spawn` instead of a model, checks what comes back, and answers.
-The `task` tool lists every category with its description, the built-in ones
-first and then the user's by name, and names no models; crab runs the
-subagent on the category's model, with the category's backups and prompt.
-See [Subagents](tools/subagents.md#categories). With the setting off nothing
-about a conversation changes, and `@name` still names a category's model
-anywhere a model is named, as for any slot.
 
 ## Backups
 
@@ -177,8 +142,7 @@ turn starts with the slot's own model again. Sign-in failures, refused or
 malformed requests and context overflows never move to a backup.
 
 Backups are tried for the conversation's turns, under `main`, or `plan` while
-the plan model plans, for subagents whose model came from `subagent`, and
-for subagents started in a category, under the category's name.
+the plan model plans, and for subagents whose model came from `subagent`.
 
 ## Presets
 

@@ -23,6 +23,7 @@ mod prompt;
 mod providers;
 mod queue;
 mod review;
+mod router;
 mod rules;
 mod serve;
 mod session;
