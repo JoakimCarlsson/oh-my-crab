@@ -142,6 +142,7 @@ fn turn_in(dir: &std::path::Path, shared: &Arc<Shared>, history: Vec<Message>) -
         scribe: None,
         isolation: None,
         hooks: None,
+        leg: crate::turn::Leg::default(),
     }
 }
 

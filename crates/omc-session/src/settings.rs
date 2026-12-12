@@ -33,8 +33,8 @@ pub(crate) const OFF: &str = "off";
 /// The id of the setting that turns reviews by the `review` slot's model, of plans and of goal completions, on or off; it takes [`ON`] and [`OFF`].
 pub(crate) const REVIEW: &str = "review";
 
-/// The id of the setting that turns routing on or off: each prompt rated and answered by the `routine` slot's model when rated routine; it takes [`ON`] and [`OFF`].
-pub(crate) const ROUTING: &str = "routing";
+/// The id of the setting that picks how far each prompt is planned across several models: [`crate::fusion::Level`]'s values.
+pub(crate) const FUSION: &str = "fusion";
 
 /// The id of the setting that picks how long the provider keeps the prompt cache.
 pub(crate) const CACHE: &str = "cache";
@@ -156,8 +156,8 @@ pub(crate) struct Offer<'a> {
     pub(crate) snapshots: bool,
     /// Whether background runs that end while the conversation waits start a turn that reports them.
     pub(crate) background_wake: bool,
-    /// Whether prompts are routed to the `routine` slot's model, when that slot resolves to a model for the conversation's provider; nothing leaves the setting out.
-    pub(crate) routing: Option<bool>,
+    /// How far each prompt is planned across several models.
+    pub(crate) fusion: crate::fusion::Level,
     /// The prompt cache lifetime in use, when the provider offers a choice.
     pub(crate) retention: Option<Retention>,
     /// Whether the prompt cache is kept warm, when the provider can be warmed.
@@ -371,22 +371,16 @@ pub(crate) fn offered(offer: &Offer<'_>) -> Vec<Setting> {
         current,
         picks: budgets,
     });
-    if let Some(routing) = offer.routing {
-        settings.push(Setting {
-            id: ROUTING.to_owned(),
-            category: ROUTING.to_owned(),
-            name: "Routing".to_owned(),
-            current: if routing { ON } else { OFF }.to_owned(),
-            picks: vec![
-                pick(
-                    ON,
-                    "On",
-                    "Each prompt is rated first, and one rated routine is answered by the routine slot's cheaper model",
-                ),
-                pick(OFF, "Off", "Every prompt is answered by the conversation's own model"),
-            ],
-        });
-    }
+    settings.push(Setting {
+        id: FUSION.to_owned(),
+        category: FUSION.to_owned(),
+        name: "Fusion".to_owned(),
+        current: offer.fusion.value().to_owned(),
+        picks: crate::fusion::Level::ALL
+            .iter()
+            .map(|level| pick(level.value(), &title(level.value()), level.description()))
+            .collect(),
+    });
     settings.push(Setting {
         id: REVIEW.to_owned(),
         category: REVIEW.to_owned(),
@@ -453,7 +447,7 @@ mod tests {
             effort,
             checkpoints: false,
             review: true,
-            routing: None,
+            fusion: crate::fusion::Level::Off,
             subagent_budget: None,
             snapshots: true,
             background_wake: true,
@@ -486,6 +480,7 @@ mod tests {
                 "snapshots",
                 "background_wake",
                 "subagent_budget",
+                "fusion",
                 "review",
                 "checkpoints"
             ]
@@ -514,7 +509,7 @@ mod tests {
     /// Effort is hidden when the model takes none, and otherwise falls back to medium.
     #[test]
     fn effort_follows_the_model() {
-        assert_eq!(offered(&offer(&[], &[], None)).len(), 9);
+        assert_eq!(offered(&offer(&[], &[], None)).len(), 10);
         let settings = offered(&offer(&[], &Effort::ALL, None));
         let effort = &settings[2];
         assert_eq!(
@@ -585,20 +580,22 @@ mod tests {
         assert_eq!(find(offered(&offer)).1, OFF);
     }
 
-    /// Routing is offered only when the offer carries it, which it does when the `routine` slot has a model, just before the reviews, showing how it stands.
+    /// Fusion is always offered, just before the reviews, showing the level in use, and its values parse back.
     #[test]
-    fn routing_is_offered_only_with_a_routine_model() {
+    fn fusion_is_offered_before_the_reviews() {
         let models = [];
         let mut offer = offer(&models, &[], None);
-        assert!(offered(&offer).iter().all(|setting| setting.id != ROUTING));
-        offer.routing = Some(true);
         let settings = offered(&offer);
         let at = settings.len() - 3;
-        assert_eq!(settings[at].id, ROUTING);
-        assert_eq!(settings[at].current, ON);
-        offer.routing = Some(false);
+        assert_eq!(settings[at].id, FUSION);
+        assert_eq!(settings[at].current, "off");
+        assert_eq!(settings[at].picks.len(), 4);
+        offer.fusion = crate::fusion::Level::High;
         let settings = offered(&offer);
-        assert_eq!(settings[settings.len() - 3].current, OFF);
+        assert_eq!(settings[settings.len() - 3].current, "high");
+        for pick in &settings[settings.len() - 3].picks {
+            assert!(crate::fusion::Level::parse(&pick.value).is_some());
+        }
     }
 
     /// Modes round-trip through their values.

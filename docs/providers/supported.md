@@ -206,8 +206,10 @@ Completions model it does not know is given a 128,000-token window.
   no effort.
 - Prices are the catalog's base prices; prices for long prompts are not
   modelled. Claude's hour-long cache writes cost twice the input price.
-- `codex` keeps its own windows and prices: the ChatGPT backend serves smaller
-  windows than the OpenAI API the catalog describes.
+- `codex` keeps its own windows: the ChatGPT backend serves smaller windows
+  than the OpenAI API the catalog describes. Its prices are the list prices
+  the catalog gives the same model id under OpenAI, else those of the
+  published generation its id suggests; a model neither knows stays unpriced.
 
 ## Wires
 

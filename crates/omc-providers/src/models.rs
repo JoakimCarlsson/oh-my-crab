@@ -414,12 +414,16 @@ fn catalog_pricing(cost: Cost, anthropic: bool) -> Pricing {
 /// What `model` of `provider` charges, when it is known.
 ///
 /// The catalog's base prices win; prices for long prompts are not modelled.
-/// Codex is priced as its id suggests, being paid by subscription.
+/// A model on the Responses wire, such as Codex's, takes the list prices the
+/// catalog gives it as OpenAI serves it, and otherwise is priced as its id
+/// suggests, Codex being paid by subscription.
 pub fn pricing(provider: Provider, model: &str) -> Option<Pricing> {
     let anthropic = provider.wire().is_anthropic();
-    if provider.wire() != Wire::OpenAiResponses
-        && let Some(cost) = entry(provider, model).and_then(|entry| entry.cost)
-    {
+    let listed = match provider.wire() {
+        Wire::OpenAiResponses => entry(provider, model).or_else(|| catalog::openai(model)),
+        _ => entry(provider, model),
+    };
+    if let Some(cost) = listed.and_then(|entry| entry.cost) {
         return Some(catalog_pricing(cost, anthropic));
     }
     match provider.wire() {
@@ -648,14 +652,17 @@ mod tests {
         assert!(!warmable(Provider::Codex, "gpt-5.5", None));
     }
 
-    /// Codex prices are known for the published generations only.
+    /// Codex models take the list prices the catalog gives them as OpenAI serves them, fall back to the prices of the published generations their ids suggest, and stay unpriced when neither knows them.
     #[test]
     fn codex_prices() {
         let input = |id| pricing(Provider::Codex, id).map(|price| price.input);
         assert_eq!(input("gpt-5.1-codex"), Some(1.25));
         assert_eq!(input("gpt-5.1-codex-mini"), Some(0.25));
         assert_eq!(input("gpt-5.2"), Some(1.75));
-        assert_eq!(input("gpt-5.5"), None);
+        assert_eq!(input("gpt-5.5"), Some(5.0));
+        let sol = pricing(Provider::Codex, "gpt-6.1-sol").unwrap();
+        assert_eq!((sol.input, sol.output, sol.cache_read), (2.0, 10.0, 0.1));
+        assert_eq!(input("gpt-9.9-unlisted"), None);
         let price = pricing(Provider::Codex, "gpt-5").unwrap();
         assert_eq!(price.cache_write_for(Retention::Long), price.input);
     }

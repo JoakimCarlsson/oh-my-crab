@@ -475,3 +475,121 @@ no file changed.
 To add a task, add a folder in one of those shapes. A test fails when a task
 scored on files adds or removes files, changes nothing, or has a patch that
 does not apply.
+
+## Terminal-Bench
+
+[Terminal-Bench](https://www.tbench.ai) gives an agent a task in a Docker
+container, such as building a program, recovering data or fixing a service, and
+checks the result with the task's own tests. Its tasks are long, take many
+steps and are verifiable, and they are hard enough that Opus alone fails some.
+That makes it the place to see whether [fusion](models-and-slots.md#fusion)
+resolves more tasks, or the same tasks for less, than one model on its own.
+
+The setup lives in
+[`crates/omc-bench/terminal-bench`](../crates/omc-bench/terminal-bench):
+
+| File            | What it does |
+| --------------- | ------------ |
+| `crab_agent.py` | A Harbor agent that copies a static crab into the task's container, drives one `crab serve` turn with Opus 5.5 at the chosen `fusion` level, and records cost per model and the Fusion plan. |
+| `pick.py`       | Picks the fixed, seeded task list into `tasks.txt`. |
+| `tasks.txt`     | The 25 tasks every contender runs. |
+| `launch.sh`     | Starts one Harbor job per contender. |
+| `analyze.py`    | Gathers every trial into `trials.json` and prints a Markdown report. |
+
+Jobs, the login refresh lock and `results/trials.json` go to a working folder,
+`~/.cache/crab-tbench` unless `CRAB_TBENCH_DIR` names another.
+
+### Prerequisites
+
+- Docker, with room for the task images.
+- Harbor: `uv tool install harbor`. Run the Python scripts with its Python,
+  `~/.local/share/uv/tools/harbor/bin/python`, since `crab_agent.py` imports it.
+- A static crab, since it runs in task images of any Linux distribution. Build
+  it with musl in a container, from the repository:
+
+  ```sh
+  docker run --rm -u "$(id -u):$(id -g)" -v "$PWD":/src -w /src \
+    -v "$HOME/.cache/cargo-musl":/usr/local/cargo/registry \
+    -e CARGO_TARGET_DIR=/src/build/musl rust:alpine \
+    cargo build --release --locked -p omc
+  ```
+
+  This leaves `build/musl/release/crab`, which the agent uses unless
+  `CRAB_TBENCH_BINARY` names another binary.
+- crab signed in to `claude` and `codex` on the host. Each trial gets a copy of
+  those two logins; when one expires within 100 minutes the agent refreshes it
+  on the host first, so containers never rotate the refresh tokens.
+- The Fusion slots, written into every container for the `standard`, `high`
+  and `max` contenders: `routine` is `claude/claude-sonnet-5-5`, `fast` is
+  `claude/claude-haiku-5-5` and `review` is `codex/gpt-6.2-sol`. The `off`
+  contender runs with no slots.
+
+### Running it
+
+Pick the tasks once; the list is committed, so only redo this to change it:
+
+```sh
+harbor datasets download terminal-bench/terminal-bench-2-1 -o ~/.cache/crab-tbench/ds
+~/.local/share/uv/tools/harbor/bin/python crates/omc-bench/terminal-bench/pick.py
+```
+
+It keeps the medium and hard tasks that need at most 4 GB of memory and give
+the agent at most 30 minutes, and samples 25 with seed 20261211.
+
+Launch a pass of the four contenders, `off`, `standard`, `high` and `max`, side
+by side with one trial at a time each:
+
+```sh
+crates/omc-bench/terminal-bench/launch.sh 1
+```
+
+The jobs are named `<contender>-p<pass>`, and each logs to
+`jobs/<name>.out`. A trial that fails for the setup rather than the agent (a
+Harbor or container error, a provider limit, a login that cannot be refreshed)
+is listed by `analyze.py` as an infrastructure failure and not counted. Re-run
+those tasks as a job whose pass carries a letter, with `CRAB_TBENCH_TASKS`
+naming a file that lists just them; for failed `standard` trials of pass 2:
+
+```sh
+CRAB_TBENCH_TASKS=rerun.txt crates/omc-bench/terminal-bench/launch.sh 2b standard
+```
+
+`analyze.py` counts `standard-p2b` as pass 2, beside the counted trials of
+`standard-p2`.
+
+Then report:
+
+```sh
+~/.local/share/uv/tools/harbor/bin/python crates/omc-bench/terminal-bench/analyze.py
+```
+
+It reads `jobs` in the working folder, or the folder given as its argument.
+
+### How long and how much
+
+A pass of 25 tasks takes about 47 to 67 minutes per contender with one trial at
+a time, and the four contenders run side by side. In the run below a pass cost
+about $4.85 with fusion `off`, $3.33 at `standard`, $4.61 at `high` and $4.31
+at `max`, in API prices of the tokens spent.
+
+### Results, 11 December 2026
+
+Two passes over the 25 tasks; the full report is in
+[`results-2026-12-11.md`](../crates/omc-bench/terminal-bench/results-2026-12-11.md).
+
+| Fusion   | Trials | Resolved | Pass rate | Total cost | Cost / trial |
+| -------- | -----: | -------: | --------: | ---------: | -----------: |
+| off      |     50 |       40 |       80% |      $9.69 |        $0.19 |
+| standard |     50 |       40 |       80% |      $6.66 |        $0.13 |
+| high     |     50 |       39 |       78% |      $9.21 |        $0.18 |
+| max      |     50 |       39 |       78% |      $8.62 |        $0.17 |
+
+- `standard` matched Opus alone for about two thirds of the cost. It resolved
+  `feal-linear-cryptanalysis` and `protein-assembly` where Opus alone did not,
+  and lost `extract-moves-from-video` and `gcode-to-text`.
+- A turn the model declined to answer counts as a failure: 30 trials, from
+  `dna-assembly`, `feal-linear-cryptanalysis`, `protein-assembly` and
+  `vulnerable-secret`. The contenders differ by a task or two, so read the
+  pass rates as a tie.
+- Five `standard` pass-2 trials failed before crab ran, on a login refresh;
+  they were re-run as `standard-p2b` and are not counted.

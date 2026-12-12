@@ -1,0 +1,26 @@
+# seed 20261211, sampled from 62 medium/hard tasks (mem<=4096MB, agent timeout<=1800s)
+cancel-async-tasks
+code-from-image
+constraints-scheduling
+count-dataset-tokens
+dna-assembly
+extract-moves-from-video
+feal-linear-cryptanalysis
+financial-document-processor
+gcode-to-text
+git-leak-recovery
+hf-model-inference
+kv-store-grpc
+large-scale-text-editing
+log-summary-date-ranges
+mailman
+multi-source-data-merger
+openssl-selfsigned-cert
+password-recovery
+path-tracing-reverse
+protein-assembly
+pypi-server
+qemu-alpine-ssh
+sqlite-with-gcov
+vulnerable-secret
+write-compressor

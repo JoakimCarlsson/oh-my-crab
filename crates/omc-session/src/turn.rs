@@ -130,9 +130,21 @@ pub(crate) enum Job {
     Resume,
     /// Write the prompt that hands the conversation over to a new one, toward this goal when it is given.
     Handoff(Option<String>),
+    /// Go on with the turn the history ends with, told this message, as a later leg of a fusion plan does; no hooks or notices are run for it.
+    Follow(String),
+}
+
+/// What a turn is given when it runs as one leg of a fusion plan.
+#[derive(Clone, Default)]
+pub(crate) struct Leg {
+    /// Where the files were kept before the turn started, and the turn's id there, so that its changes can be told; nothing when they were not kept.
+    pub(crate) changes: Option<(crate::snapshots::Snapshots, String)>,
+    /// The effort the turn thinks at instead of the conversation's, when the leg asks for one.
+    pub(crate) effort: Option<Effort>,
 }
 
 /// Everything one turn needs.
+#[derive(Clone)]
 pub(crate) struct Turn {
     /// The provider that serves the model.
     pub(crate) provider: Provider,
@@ -158,18 +170,18 @@ pub(crate) struct Turn {
     pub(crate) isolation: Option<Arc<omc_agent::Isolation>>,
     /// The hooks that run, when there are any.
     pub(crate) hooks: Option<Arc<Engine>>,
+    /// What it is given as a leg of a fusion plan.
+    pub(crate) leg: Leg,
 }
 
 impl Turn {
-    /// Does `job` with the hosted model and says how it ended; a prompt the routing rates routine goes to the `routine` slot's model instead.
-    pub(crate) async fn run(mut self, job: Job) -> Ended {
-        if let Job::Prompt(prompt, _) = &job
-            && let Some((provider, id, _)) =
-                crate::router::route(&self.shared, self.provider, &self.model, prompt).await
-        {
-            self.provider = provider;
-            self.model = id;
-        }
+    /// Does `job` with the hosted model and says how it ended; a prompt is answered as the `fusion` setting plans it when that is on.
+    pub(crate) async fn run(self, job: Job) -> Ended {
+        crate::fusion::answer(self, job).await
+    }
+
+    /// Does `job` with the turn's own model alone and says how it ended.
+    pub(crate) async fn run_alone(self, job: Job) -> Ended {
         let model = match connect(&self.shared, self.provider, &self.model).await {
             Ok(model) => model,
             Err(ended) => return ended,
@@ -334,7 +346,7 @@ impl Turn {
             }),
             None => helper,
         };
-        let effort = self.shared.effort_now();
+        let effort = self.leg.effort.or_else(|| self.shared.effort_now());
         let out = self.shared.out.clone();
         let lifecycle = self.shared.lifecycle.clone();
         let named = self.model.clone();
@@ -593,6 +605,18 @@ impl Turn {
                     .await
                     .map(|prompt| handed = Some(prompt))
             }
+            Job::Follow(text) => {
+                run_turn_steered(
+                    &context,
+                    &mut self.history,
+                    text,
+                    Vec::new(),
+                    events.as_ref(),
+                    self.scribe.as_ref(),
+                    Some(self.shared.as_ref()),
+                )
+                .await
+            }
         };
         if let Some(extensions) = &extensions {
             let failed = result.as_ref().err().map(ToString::to_string);
@@ -700,7 +724,7 @@ impl Turn {
     }
 }
 
-/// The model `provider` serves as `model`, signed in with the conversation's credentials; in tests, the model the conversation was given instead, when it was given one.
+/// The model `provider` serves as `model`, signed in with the conversation's credentials; in tests, the model given for that id, else the model the conversation was given instead, when one was given.
 ///
 /// # Errors
 ///
@@ -710,6 +734,16 @@ pub(crate) async fn connect(
     provider: Provider,
     model: &str,
 ) -> Result<Arc<dyn ChatModel>, Ended> {
+    #[cfg(test)]
+    if let Some(given) = shared
+        .named_models
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(model)
+        .cloned()
+    {
+        return Ok(given);
+    }
     #[cfg(test)]
     if let Some(given) = shared
         .model_override
@@ -865,6 +899,7 @@ mod tests {
             scribe: None,
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         }
     }
 
@@ -2107,6 +2142,7 @@ mod tests {
             scribe: None,
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         };
         let Ended::Done(compacted) = turn
             .run_with(Arc::new(Summarizer), Job::Compact(Some("names".into())))
@@ -2216,6 +2252,7 @@ mod tests {
             scribe: Some(journal.scribe()),
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         };
         let model = Arc::new(Interrupted {
             shared: shared.clone(),
@@ -2299,6 +2336,7 @@ mod tests {
             scribe: None,
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         };
         let model = Arc::new(Editor {
             step: Mutex::new(0),

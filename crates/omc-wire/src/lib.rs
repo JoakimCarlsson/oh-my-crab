@@ -32,7 +32,7 @@ mod usage;
 pub use branch::{Branch, BranchTurn};
 pub use change::TurnChange;
 pub use command::{Command, Opening};
-pub use event::{Conversation, Event, Part, PastTurn};
+pub use event::{Conversation, Event, FusionLeg, Part, PastTurn};
 pub use exhibit::{Exhibit, ExhibitKind};
 pub use frame::{decode, encode};
 pub use goal::{Goal, GoalState};

@@ -105,8 +105,8 @@ pub(crate) struct Shared {
     pub(crate) goals: crate::goal::Goals,
     /// Whether a second model reviews plans and goal completions, and where the plan stands in its round of review.
     pub(crate) reviews: crate::review::Reviews,
-    /// Whether prompts are routed to the `routine` slot's model; on until the reader turns it off.
-    routing: std::sync::atomic::AtomicBool,
+    /// How far each prompt is planned across several models; off until the reader picks a level.
+    fusion: Mutex<crate::fusion::Level>,
     /// What the conversation cost so far.
     pub(crate) ledger: crate::spend::Ledger,
     /// Where the model slots are kept: the user's file, and the project's once a trusted project is open.
@@ -197,7 +197,7 @@ impl Shared {
             warmer: Arc::new(Warmer::default()),
             goals: crate::goal::Goals::default(),
             reviews: crate::review::Reviews::default(),
-            routing: std::sync::atomic::AtomicBool::new(true),
+            fusion: Mutex::new(crate::fusion::Level::Off),
             ledger: crate::spend::Ledger::default(),
             slot_files: Mutex::new(if cfg!(test) {
                 crate::slots::SlotFiles::default()
@@ -396,17 +396,12 @@ impl Shared {
         self.plans.set_approved(None);
         self.plans.set_autosave(false);
         self.jobs.set_waking(true);
-        self.set_routing(true);
+        self.set_fusion(crate::fusion::Level::Off);
         self.approvals.set_yolo(mode == Mode::Yolo);
     }
 
     /// Tells the client what can be set and how it stands, once the conversation is open.
     pub(crate) fn announce(&self) {
-        let routes = self.model().is_some()
-            && matches!(
-                self.slot_layers().model_of(crate::slots::ROUTINE),
-                Ok(Some(_))
-            );
         let settings = self.state(|state| {
             let provider = state.provider.filter(|_| state.opened)?;
             let efforts = omc_providers::efforts(provider, &state.model);
@@ -420,7 +415,7 @@ impl Shared {
                 effort: state.effort,
                 checkpoints: state.checkpoints,
                 review: self.reviews.enabled(),
-                routing: routes.then(|| self.routing_on()),
+                fusion: self.fusion(),
                 subagent_budget: self.roster.budget(),
                 snapshots: state.snapshots,
                 background_wake: self.jobs.waking(),
@@ -647,15 +642,14 @@ impl Shared {
         }
     }
 
-    /// Whether prompts are routed to the `routine` slot's model when it sets one.
-    pub(crate) fn routing_on(&self) -> bool {
-        self.routing.load(std::sync::atomic::Ordering::Relaxed)
+    /// How far each prompt is planned across several models.
+    pub(crate) fn fusion(&self) -> crate::fusion::Level {
+        *self.fusion.lock().unwrap_or_else(|held| held.into_inner())
     }
 
-    /// Turns routing prompts to the `routine` slot's model on or off, from the next prompt.
-    pub(crate) fn set_routing(&self, enabled: bool) {
-        self.routing
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    /// Sets how far prompts are planned across several models, from the next prompt.
+    pub(crate) fn set_fusion(&self, level: crate::fusion::Level) {
+        *self.fusion.lock().unwrap_or_else(|held| held.into_inner()) = level;
     }
 
     /// The effort the next turn thinks at; nothing when the model takes none.
@@ -985,60 +979,18 @@ mod tests {
         assert_eq!(events.try_recv().ok(), Some(Event::Show(exhibit)));
     }
 
-    /// Gives `shared` a user slots file of its own, in a scratch folder named `name`, whose `routine` slot sets a model for Claude.
-    fn with_routine(shared: &Shared, name: &str) {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../build/tests/omc-session/routing")
-            .join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        let files = crate::slots::SlotFiles {
-            user: Some(dir.join("slots.json")),
-            project: None,
-        };
-        files
-            .set_slot(
-                omc_wire::SlotScope::User,
-                crate::slots::ROUTINE,
-                Some("claude"),
-                Some("claude/claude-sonnet-5-5".into()),
-                Vec::new(),
-            )
-            .unwrap();
-        shared.set_slot_files(files);
-    }
-
-    /// The routing setting is offered only once the `routine` slot sets a model, and it starts on.
+    /// The fusion setting is offered once the conversation is open, starts off, and shows the level picked.
     #[test]
-    fn routing_is_offered_only_with_a_routine_model_and_starts_on() {
+    fn fusion_is_offered_and_starts_off() {
         let (shared, mut events) = opened();
         shared.announce();
-        assert!(
-            announced(&mut events)
-                .iter()
-                .all(|setting| setting.id != "routing")
-        );
-        with_routine(&shared, "offered");
+        let settings = announced(&mut events);
+        let fusion = settings.iter().find(|setting| setting.id == "fusion");
+        assert_eq!(fusion.map(|setting| setting.current.as_str()), Some("off"));
+        shared.set_fusion(crate::fusion::Level::Max);
         shared.announce();
         let settings = announced(&mut events);
-        let routing = settings.iter().find(|setting| setting.id == "routing");
-        assert_eq!(routing.map(|setting| setting.current.as_str()), Some("on"));
-        shared.set_routing(false);
-        shared.announce();
-        let settings = announced(&mut events);
-        let routing = settings.iter().find(|setting| setting.id == "routing");
-        assert_eq!(routing.map(|setting| setting.current.as_str()), Some("off"));
-    }
-
-    /// With routing off, a prompt is not rated even though the `routine` slot sets a model: no model is chosen and no `Routed` event is sent.
-    #[tokio::test]
-    async fn routing_off_skips_the_rating() {
-        let (shared, mut events) = opened();
-        with_routine(&shared, "off");
-        shared.set_routing(false);
-        let routed = crate::router::route(&shared, Provider::Claude, "m", "add a flag").await;
-        assert!(routed.is_none());
-        while let Ok(event) = events.try_recv() {
-            assert!(!matches!(event, Event::Routed { .. }));
-        }
+        let fusion = settings.iter().find(|setting| setting.id == "fusion");
+        assert_eq!(fusion.map(|setting| setting.current.as_str()), Some("max"));
     }
 }

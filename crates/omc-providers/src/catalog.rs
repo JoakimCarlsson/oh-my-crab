@@ -257,6 +257,11 @@ pub(crate) fn claude(id: &str) -> Option<Entry> {
     find_in(catalog, "anthropic", id).or_else(|| find_in(catalog, "anthropic", claude_id(id)))
 }
 
+/// The catalog's entry for `id` as OpenAI itself serves it, which is how Codex serves the same models.
+pub(crate) fn openai(id: &str) -> Option<Entry> {
+    find_in(loaded(), "openai", id)
+}
+
 /// The ids the catalog lists for the provider `source`, in the catalog's order.
 pub(crate) fn listed(source: &str) -> Vec<String> {
     loaded()

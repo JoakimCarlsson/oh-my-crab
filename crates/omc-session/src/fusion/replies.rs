@@ -1,0 +1,130 @@
+//! What the planner, the judge and the critics are told, and how their replies are read.
+//!
+//! Each is asked for a small JSON object. Models wrap such objects in prose or code fences, write numbers as strings or fractions, and sometimes answer with something else entirely, so the object is looked for anywhere in the reply and read leniently; a reply that still cannot be read gives nothing, and the caller falls back.
+
+use serde_json::Value;
+
+use super::policy::{HIGHEST, LOWEST, Need, Scores};
+
+/// What the planner is told it does.
+pub(crate) const PLANNER: &str = "You plan how a coding agent answers a request. Rate how much \
+the request needs of each capability, from 1 (hardly at all) to 5 (it is the heart of the task): \
+reasoning (design, tradeoffs, proofs, thinking a hard problem through), code_generation (writing \
+or changing code), debugging (finding why something fails), tool_use (many searches, commands and \
+edits across the project). A question about the code needs little code_generation; a one-line \
+fix needs little of anything. Reply with only a JSON object and nothing else, for example \
+{\"reasoning\":2,\"code_generation\":4,\"debugging\":1,\"tool_use\":3}.";
+
+/// What the judge of a cascade is told it does.
+pub(crate) const JUDGE: &str = "You judge the work a coding agent did in one turn against what \
+the user asked. You are given the request, the diff of the files the turn changed and the agent's \
+final answer. Score it: 5 complete and correct; 4 correct with trivial gaps; 3 acceptable, minor \
+issues only; 2 a real bug, a missing part of the request or broken behaviour; 1 wrong or not \
+done. Ignore style and naming. Reply with only a JSON object and nothing else: \
+{\"score\":<1-5>,\"reasons\":[\"short reason\", ...]}.";
+
+/// What a critic of a critique is told it does.
+pub(crate) const CRITIC: &str = "You review the work a coding agent did in one turn, read-only. \
+You are given the user's request, the diff of the files the turn changed and the agent's final \
+answer. Report only real issues: blocking ones (a bug, wrong behaviour, a missing part of the \
+request, a broken test or build, a security hole, an answer that is wrong) and non-blocking ones \
+(minor but real correctness or robustness concerns). Never report style, naming, formatting, \
+comments or taste. Reply with only a JSON object and nothing else: \
+{\"blocking\":[\"issue\", ...],\"non_blocking\":[\"issue\", ...]}; use empty lists when there is \
+nothing to report.";
+
+/// The judge's verdict on a draft.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Judged {
+    /// The score, from [`LOWEST`] to [`HIGHEST`].
+    pub(crate) score: u8,
+    /// Why, in short.
+    pub(crate) reasons: Vec<String>,
+}
+
+/// A critic's findings on a draft.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Critique {
+    /// The issues that must be fixed.
+    pub(crate) blocking: Vec<String>,
+    /// The issues worth knowing that need not hold the answer back.
+    pub(crate) non_blocking: Vec<String>,
+}
+
+/// The first JSON object in `text` that parses, looked for from each `{` to each later `}`, widest first.
+fn object(text: &str) -> Option<serde_json::Map<String, Value>> {
+    let opens = text.match_indices('{').map(|(at, _)| at);
+    let closes: Vec<usize> = text.match_indices('}').map(|(at, _)| at).collect();
+    for open in opens {
+        for close in closes.iter().rev().filter(|close| **close > open) {
+            if let Ok(Value::Object(found)) = serde_json::from_str(&text[open..=*close]) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// The score `value` holds, as a number or a string of one, rounded and held between [`LOWEST`] and [`HIGHEST`]; nothing when it holds no number.
+fn score(value: &Value) -> Option<u8> {
+    let number = match value {
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => text.trim().split('/').next()?.trim().parse().ok()?,
+        _ => return None,
+    };
+    if !number.is_finite() {
+        return None;
+    }
+    let rounded = number.round().clamp(f64::from(LOWEST), f64::from(HIGHEST));
+    u8::try_from(rounded as i64).ok()
+}
+
+/// The texts `value` lists, or the one text it is; empty for anything else.
+fn texts(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.trim().to_owned()),
+                Value::Null => None,
+                other => Some(other.to_string()),
+            })
+            .filter(|text| !text.is_empty())
+            .collect(),
+        Some(Value::String(text)) if !text.trim().is_empty() => vec![text.trim().to_owned()],
+        _ => Vec::new(),
+    }
+}
+
+/// The scores the planner's reply `text` gives every need; nothing when one is missing or the reply holds no object.
+pub(crate) fn planned(text: &str) -> Option<Scores> {
+    let found = object(text)?;
+    let of = |need: Need| found.get(need.key()).and_then(score);
+    Some(Scores {
+        reasoning: of(Need::Reasoning)?,
+        code_generation: of(Need::CodeGeneration)?,
+        debugging: of(Need::Debugging)?,
+        tool_use: of(Need::ToolUse)?,
+    })
+}
+
+/// The verdict the judge's reply `text` gives; nothing when it holds no score.
+pub(crate) fn judged(text: &str) -> Option<Judged> {
+    let found = object(text)?;
+    Some(Judged {
+        score: found.get("score").and_then(score)?,
+        reasons: texts(found.get("reasons").or_else(|| found.get("reason"))),
+    })
+}
+
+/// The findings a critic's reply `text` gives; nothing when it holds no object naming either list.
+pub(crate) fn critiqued(text: &str) -> Option<Critique> {
+    let found = object(text)?;
+    if !found.contains_key("blocking") && !found.contains_key("non_blocking") {
+        return None;
+    }
+    Some(Critique {
+        blocking: texts(found.get("blocking")),
+        non_blocking: texts(found.get("non_blocking")),
+    })
+}

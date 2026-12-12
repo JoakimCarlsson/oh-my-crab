@@ -13,9 +13,9 @@ the model it asks, with backups for when that model keeps failing.
 | `fast`     | Compaction summaries, questions on the side (`/btw`) and the prompt `/handoff` writes.                              |
 | `plan`     | Turns in plan mode, unless the `plan_model` setting names another model.                                            |
 | `subagent` | Subagents started by `task` and `agent_spawn` whose call and kind name no model.                                     |
-| `review`   | Reviews: a plan before the reader sees it, and a goal's completion before it ends, while the `review` setting is on. |
+| `review`   | Reviews: a plan before the reader sees it, and a goal's completion before it ends, while the `review` setting is on; the judge and critics of [fusion](#fusion). |
 | `vision`   | Reserved for describing images to a model that cannot read them; crab does not do that yet.                          |
-| `routine`  | Turns whose requests are rated routine, when it sets a model; see [routing](#routing).                               |
+| `routine`  | The cheap model of [fusion](#fusion), which drafts or answers simple work.                                           |
 
 A slot holds an assignment for each provider, such as `claude` or `codex`,
 and one for any provider. A conversation uses the assignment of its own
@@ -41,30 +41,90 @@ are (see [Subagents](tools/subagents.md#models)): an id of the provider's
 list, an alias such as `haiku`, or a model of another provider the reader is
 signed in to, after its id and a `/`.
 
-## Routing
+## Fusion
 
-When the `routine` slot sets a model, such as
-`OMC_MODEL_ROUTINE=claude/claude-sonnet-5-5` under a conversation on
-`claude-opus-5-5`, each prompt is first rated `routine` or `hard` by the
-`fast` slot's model, or by the routine model when `fast` sets none, in one
-short request without tools. A prompt rated routine is answered by the routine
-model, one rated hard by the conversation's own; each prompt is rated on its
-own, so a conversation moves between the two as its requests do. A switch of
-model makes the provider read the conversation again without its prompt
-cache, which the cheaper model usually makes up for. A rating that cannot be
-had counts as hard. Each rating is reported with a `Routed` event naming the
-model that answers, and its request is counted in the conversation's spending
-like any other.
+Fusion answers a prompt with several models working together inside one
+turn. It is set per conversation with the `fusion` setting: `off` (the
+default), `standard`, `high` or `max`. With it `off` nothing below happens:
+no prompt is rated, no `Fusion` event is sent, and the conversation's own
+model answers every prompt.
 
-Routing can be switched off per conversation with the `routing` setting,
-offered only while the `routine` slot sets a model and `on` by default. With
-it `off` no prompt is rated, no `Routed` event is sent, and the conversation's
-own model answers every prompt.
+### The planner
 
-On eight tasks of the [benchmark](benchmark.md), two runs each, with Opus 5.5
-as the conversation's model, Sonnet 5.5 as `routine` and Haiku 5.5 as `fast`,
-every run passed with and without routing, and routing cut the cost at list
-prices from $1.42 to $0.78 (45%).
+With fusion on, each prompt is first rated by the `fast` slot's model, or by
+the conversation's own when `fast` sets none, in one short request without
+tools at low effort. It scores what the request needs of a model, each from 1
+to 5: `reasoning`, `code_generation`, `debugging` and `tool_use`, replying
+with a small JSON object. A rating that cannot be had or read, or takes longer
+than a minute, plans the conversation's model alone.
+
+The level's decision table, shipped with crab and checked by its tests, turns
+the scores into a plan: the first rule whose bounds the scores meet names a
+pattern and the role of each model. In short:
+
+| Level      | Plans                                                                                                                                 |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `standard` | Code-heavy work is cascaded; hard reasoning or debugging goes to the conversation's model alone; the rest to the cheap model alone.     |
+| `high`     | Hard reasoning or debugging is critiqued by one critic; code work is cascaded; heavy tool use goes to the conversation's model; the rest to the cheap model. |
+| `max`      | Reasoning or debugging of any weight is critiqued by up to two critics; most code work is cascaded; trivial work goes to the cheap model, the rest to the conversation's model. |
+
+### Patterns
+
+- **Single**: one model, the `solver`, runs the turn with its tools as
+  usual.
+- **Cascade**: the cheap model, the `drafter`, runs the turn with its tools.
+  Then the `judge`, without tools, is shown the request, the diff of the
+  files the turn changed so far and the final answer, and scores it from 1
+  to 5 with short reasons. A score of 3 or more keeps the draft. Below 3, the
+  conversation's model, the `repairer`, goes on in the same turn, told the
+  judge's findings and asked to repair and finish.
+- **Critique**: the `drafter`, the conversation's model, runs the turn. Then
+  one or two `critic`s, side by side and read-only, are shown the same request,
+  diff and answer and report blocking and non-blocking issues, never style.
+  When any reports a blocking issue, the drafter goes on in the same turn,
+  told the issues, and revises once; otherwise the draft stands.
+
+Everything a leg does is part of the turn and of the conversation's history:
+the follow-up message a repairer or reviser is given shows as the reader's
+message inside the turn, then its work. Drafts are written at medium effort,
+reviews and repairs at high effort, each within what the model takes. The
+judge and critics get at most five minutes; one that fails, is late, or
+replies with something that cannot be read keeps the draft, so a review never
+fails a turn. A leg that runs the turn gets at most an hour. Cancelling the
+turn stops whichever leg is running.
+
+### Roles and slots
+
+| Role               | Model                                                              |
+| ------------------ | ------------------------------------------------------------------ |
+| root               | The conversation's own model.                                      |
+| cheap              | The `routine` slot's model, else the root.                         |
+| judge, critic      | The `review` slot's model, else the root.                          |
+
+A critique at `max` asks the `review` slot's model and the root as critics,
+the one of another provider than the conversation's first, and each model
+once. Point `review` at another provider's model, such as
+`codex/gpt-6.2-sol` under a Claude conversation, to have work checked by a
+model that does not share the drafter's blind spots.
+
+### The prompt cache
+
+A model reads the conversation without its prompt cache the first time it is
+asked in it, and again after another model ran a turn, so switching the
+turn's model costs a full read. Fusion keeps the conversation's own model
+wherever the plan does not name another, and every switch is shown in the
+`Fusion` event. Every request of every leg, the planner's, judge's and
+critics' included, is counted in the conversation's spending under its own
+model.
+
+Each plan and every change of a leg is reported with a
+[`Fusion`](wire-protocol.md#fusion) event.
+
+On ten tasks of the [benchmark](benchmark.md), two runs each, with Opus 5.5
+as the conversation's model, Sonnet 5.5 as `routine`, Haiku 5.5 as `fast` and
+Codex `gpt-6.2-sol` as `review`, every run passed at every level. At list
+prices Opus alone cost $1.69, `standard` $0.93 and `high` $1.45; the median
+run took 10.0, 8.3 and 18.5 seconds.
 
 ## `@name`
 

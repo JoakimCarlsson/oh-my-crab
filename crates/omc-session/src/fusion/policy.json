@@ -1,0 +1,119 @@
+{
+  "standard": [
+    {
+      "at_least": {
+        "code_generation": 4
+      },
+      "pattern": "cascade",
+      "drafter": "cheap",
+      "judge": "judge",
+      "repairer": "root"
+    },
+    {
+      "at_least": {
+        "reasoning": 4
+      },
+      "pattern": "single",
+      "drafter": "root"
+    },
+    {
+      "at_least": {
+        "debugging": 4
+      },
+      "pattern": "single",
+      "drafter": "root"
+    },
+    {
+      "pattern": "single",
+      "drafter": "cheap"
+    }
+  ],
+  "high": [
+    {
+      "at_least": {
+        "reasoning": 4
+      },
+      "pattern": "critique",
+      "drafter": "root",
+      "critics": [
+        "critic"
+      ]
+    },
+    {
+      "at_least": {
+        "debugging": 4
+      },
+      "pattern": "critique",
+      "drafter": "root",
+      "critics": [
+        "critic"
+      ]
+    },
+    {
+      "at_least": {
+        "code_generation": 3
+      },
+      "pattern": "cascade",
+      "drafter": "cheap",
+      "judge": "judge",
+      "repairer": "root"
+    },
+    {
+      "at_least": {
+        "tool_use": 4
+      },
+      "pattern": "single",
+      "drafter": "root"
+    },
+    {
+      "pattern": "single",
+      "drafter": "cheap"
+    }
+  ],
+  "max": [
+    {
+      "at_least": {
+        "reasoning": 3
+      },
+      "pattern": "critique",
+      "drafter": "root",
+      "critics": [
+        "critic",
+        "root"
+      ]
+    },
+    {
+      "at_least": {
+        "debugging": 3
+      },
+      "pattern": "critique",
+      "drafter": "root",
+      "critics": [
+        "critic",
+        "root"
+      ]
+    },
+    {
+      "at_least": {
+        "code_generation": 2
+      },
+      "pattern": "cascade",
+      "drafter": "cheap",
+      "judge": "judge",
+      "repairer": "root"
+    },
+    {
+      "at_most": {
+        "reasoning": 1,
+        "code_generation": 1,
+        "debugging": 1
+      },
+      "pattern": "single",
+      "drafter": "cheap"
+    },
+    {
+      "pattern": "single",
+      "drafter": "root"
+    }
+  ]
+}

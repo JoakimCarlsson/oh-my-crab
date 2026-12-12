@@ -205,7 +205,7 @@ The settings crab offers today:
 | `plan_autosave` | `plan_autosave` | `on`, `off`                               | always                                     |
 | `snapshots`     | `snapshots`     | `on`, `off`                               | always                                     |
 | `background_wake` | `background_wake` | `on`, `off`                           | always                                     |
-| `routing`       | `routing`       | `on`, `off`                               | when the `routine` slot sets a model       |
+| `fusion`        | `fusion`        | `off`, `standard`, `high`, `max`          | always                                     |
 | `review`        | `review`        | `on`, `off`                               | always                                     |
 | `checkpoints`   | `checkpoints`   | `on`, `off`                               | always                                     |
 
@@ -2004,20 +2004,32 @@ whose model came from `subagent`.
 {"ModelFallback":{"slot":"main","from":"claude-opus-4-5","to":"openai/gpt-5","reason":"provider returned 529: overloaded"}}
 ```
 
-### `Routed`
+### `Fusion`
 
-A prompt was rated before its turn started, because the `routine` slot sets
-a model; see [routing](models-and-slots.md#routing). Sent once per prompt,
-before the turn's first request, and never when the slot sets no model. Added
-after the first release.
+The `fusion` setting planned how a prompt is answered, or one leg of that
+plan changed state; see [fusion](models-and-slots.md#fusion). Sent once when
+the plan is made, before the turn's first request, and again each time a leg
+starts or ends, always with every leg, so the last one received shows the
+whole plan as it stands. Never sent while the setting is `off`. Added after
+the first release.
 
-| Field     | Type   | Presence | Meaning                                                                       |
-| --------- | ------ | -------- | ----------------------------------------------------------------------------- |
-| `routine` | bool   | required | Whether the prompt was rated routine; a rating that failed counts as hard.     |
-| `model`   | string | required | The model that answers: the `routine` slot's, else the conversation's own.    |
+| Field     | Type                | Presence | Meaning                                                  |
+| --------- | ------------------- | -------- | -------------------------------------------------------- |
+| `pattern` | string              | required | `single`, `cascade` or `critique`.                       |
+| `legs`    | list of `FusionLeg` | required | The legs of the plan, in the order they run.             |
+
+A `FusionLeg` is one model's part:
+
+| Field   | Type   | Presence | Meaning                                                                                       |
+| ------- | ------ | -------- | --------------------------------------------------------------------------------------------- |
+| `role`  | string | required | `solver`, `drafter`, `judge`, `critic` or `repairer`.                                          |
+| `model` | string | required | The model that plays it, as `provider/model` when another provider than the conversation's serves it. |
+| `state` | string | required | `pending`, `running`, `done`, `skipped` or `failed`.                                         |
+| `note`  | string | optional | What came of it: the judge's score such as `score 2/5`, a critic's count of issues, or why it failed. |
 
 ```json
-{"Routed":{"routine":true,"model":"claude-sonnet-5-5"}}
+{"Fusion":{"pattern":"cascade","legs":[{"role":"drafter","model":"claude-sonnet-5-5","state":"done"},{"role":"judge","model":"codex/gpt-6.2-sol","state":"done","note":"score 2/5"},{"role":"repairer","model":"claude-opus-5-5","state":"running"}]}}
+{"Fusion":{"pattern":"critique","legs":[{"role":"drafter","model":"claude-opus-5-5","state":"done"},{"role":"critic","model":"codex/gpt-6.2-sol","state":"done","note":"0 blocking, 1 non-blocking"},{"role":"repairer","model":"claude-opus-5-5","state":"skipped"}]}}
 ```
 
 

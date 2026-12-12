@@ -25,8 +25,8 @@ use crate::lifecycle::IDLE_AFTER;
 use crate::permissions::{self, FileKeeper, PermissionsFile};
 use crate::prompt::compose;
 use crate::settings::{
-    BACKGROUND_WAKE, CACHE, CHECKPOINTS, EFFORT, MEMORY, MODE, MODEL, Mode, OFF, ON, PLAN_AUTOSAVE,
-    PLAN_MODEL, REVIEW, ROUTING, SNAPSHOTS, SUBAGENT_BUDGET, WARMING, parse_budget,
+    BACKGROUND_WAKE, CACHE, CHECKPOINTS, EFFORT, FUSION, MEMORY, MODE, MODEL, Mode, OFF, ON,
+    PLAN_AUTOSAVE, PLAN_MODEL, REVIEW, SNAPSHOTS, SUBAGENT_BUDGET, WARMING, parse_budget,
     parse_retention,
 };
 use crate::shared::Shared;
@@ -924,6 +924,10 @@ impl Session {
             scribe: self.journal.as_ref().map(Journal::scribe),
             isolation: open.isolation.clone(),
             hooks: open.hooks.clone(),
+            leg: crate::turn::Leg {
+                changes: self.snapshots.clone().zip(self.turn_id.clone()),
+                effort: None,
+            },
         };
         let ended = self.ended.clone();
         let task = tokio::spawn(async move {
@@ -1515,13 +1519,10 @@ impl Session {
                 self.shared.roster.set_budget(budget);
                 true
             }),
-            ROUTING => match value {
-                ON | OFF => {
-                    self.shared.set_routing(value == ON);
-                    true
-                }
-                _ => false,
-            },
+            FUSION => crate::fusion::Level::parse(value).is_some_and(|level| {
+                self.shared.set_fusion(level);
+                true
+            }),
             REVIEW => match value {
                 ON | OFF => {
                     self.shared.reviews.set_enabled(value == ON);
