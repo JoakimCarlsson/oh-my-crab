@@ -572,6 +572,28 @@ a time, and the four contenders run side by side. In the run below a pass cost
 about $4.85 with fusion `off`, $3.33 at `standard`, $4.61 at `high` and $4.31
 at `max`, in API prices of the tokens spent.
 
+### Results, 12 December 2026
+
+The same tasks after two Fusion changes: a leg the model declines to answer
+goes on with the `review` slot's model from another provider, and the judge
+and critics see the turn's last command results. The full report is in
+[`results-2026-12-12.md`](../crates/omc-bench/terminal-bench/results-2026-12-12.md);
+five `standard` trials had not finished when it was written.
+
+| Fusion   | Trials | Resolved | Pass rate | Total cost | Cost / trial |
+| -------- | -----: | -------: | --------: | ---------: | -----------: |
+| off      |     50 |       40 |       80% |     $10.48 |        $0.21 |
+| standard |     45 |       36 |       80% |      $7.13 |        $0.16 |
+| high     |     50 |       45 |       90% |     $10.31 |        $0.21 |
+| max      |     50 |       44 |       88% |     $10.51 |        $0.21 |
+
+- `high` and `max` resolved 8 to 10 points more than Opus alone at the same
+  cost: the fallback solved `dna-assembly` and `protein-assembly`, which Opus
+  declines in every trial, and `vulnerable-secret` once.
+- `standard` matched Opus alone for about two thirds of the cost.
+- Opus alone still won `extract-moves-from-video`, the one long task where the
+  extra legs ran out of time.
+
 ### Results, 11 December 2026
 
 Two passes over the 25 tasks; the full report is in

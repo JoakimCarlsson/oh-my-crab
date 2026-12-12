@@ -5,20 +5,22 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use omc_context::{Discovered, Locations};
-use omc_providers::{ChatModel, Message, Provider, ProviderError, Reply, Request, Sink};
+use omc_providers::{
+    ChatModel, Message, Provider, ProviderError, REFUSAL, Reply, Request, Sink, ToolCall,
+};
 use omc_tools::Registry;
 use omc_wire::{Event, FusionLeg, SlotScope};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::policy::{Pattern, Policy, Role, Scores, shipped};
-use super::replies::{Critique, critiqued, judged, planned};
+use super::replies::{CRITIC, Critique, JUDGE, critiqued, judged, planned};
 use super::{ACCEPTED, Level};
 use crate::settings::Mode;
 use crate::shared::Shared;
 use crate::slots::{self, SlotFiles};
 use crate::turn::{Ended, Job, Leg, Turn};
 
-/// A model that answers each request with the next of its scripted replies, or `done` once they run out, and keeps the system prompt and the last message of the reader's of every request.
+/// A model that answers each request with the next of its scripted replies, or `done` once they run out, and keeps the system prompt and the last message of the reader's of every request. A reply of [`REFUSE`] declines to answer, and one starting with [`BASH`] calls the `bash` tool with the rest as its command.
 struct Script {
     /// The replies still to give.
     replies: Mutex<VecDeque<String>>,
@@ -49,11 +51,21 @@ impl Script {
     fn asked(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
+
+    /// The system prompt of each request it was sent.
+    fn systems(&self) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(system, _)| system.clone())
+            .collect()
+    }
 }
 
 #[async_trait]
 impl ChatModel for Script {
-    /// Keeps what `request` carried and gives the next reply.
+    /// Keeps what `request` carried and gives the next reply: a refusal for [`REFUSE`], a `bash` call for a reply starting with [`BASH`], else the reply's text.
     async fn complete(
         &self,
         request: Request<'_>,
@@ -78,12 +90,31 @@ impl ChatModel for Script {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| "done".to_owned());
+        if text == REFUSE {
+            return Err(ProviderError::Stream(REFUSAL.to_owned()));
+        }
+        if let Some(command) = text.strip_prefix(BASH) {
+            return Ok(Reply {
+                tool_calls: vec![ToolCall {
+                    id: format!("call-{}", self.asked()),
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": command }),
+                }],
+                ..Reply::default()
+            });
+        }
         Ok(Reply {
             text,
             ..Reply::default()
         })
     }
 }
+
+/// The scripted reply that declines to answer, as a provider does when it refuses a request.
+const REFUSE: &str = "!refuse";
+
+/// What starts a scripted reply that runs the rest as a `bash` command.
+const BASH: &str = "!bash ";
 
 /// The scripted models of one test: the conversation's own `m`, the cheap `cheap`, the reviewer `judge` and the planner `fast`.
 struct Models {
@@ -102,6 +133,16 @@ fn conversation(
     name: &str,
     level: Level,
     models: &Models,
+) -> (Turn, Arc<Shared>, UnboundedReceiver<Event>) {
+    reviewed_by(name, level, models, "judge")
+}
+
+/// A conversation as [`conversation`] opens it, with the `review` slot set to `review`, such as `openai/judge` to have another provider serve the reviewer, which the model `judge` of `models` answers.
+fn reviewed_by(
+    name: &str,
+    level: Level,
+    models: &Models,
+    review: &str,
 ) -> (Turn, Arc<Shared>, UnboundedReceiver<Event>) {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../build/tests/omc-session/fusion")
@@ -124,7 +165,7 @@ fn conversation(
     };
     for (slot, model) in [
         (slots::ROUTINE, "cheap"),
-        (slots::REVIEW, "judge"),
+        (slots::REVIEW, review),
         (slots::FAST, "fast"),
     ] {
         files
@@ -461,4 +502,169 @@ async fn an_unreadable_plan_answers_with_the_root_model() {
     let (pattern, legs) = last_fusion(&mut events).unwrap();
     assert_eq!(pattern, "single");
     assert_eq!(states(&legs), [("solver", "m", "done")]);
+}
+
+/// Each leg of `legs` as its role, model, state and note.
+fn noted(legs: &[FusionLeg]) -> Vec<(&str, &str, &str, Option<&str>)> {
+    legs.iter()
+        .map(|leg| {
+            (
+                leg.role.as_str(),
+                leg.model.as_str(),
+                leg.state.as_str(),
+                leg.note.as_deref(),
+            )
+        })
+        .collect()
+}
+
+/// A solver whose model declines to answer is played again by the `review` slot's model of another provider, which goes on with the same turn, prompt included, and whose answer ends it; the client is told both legs.
+#[tokio::test]
+async fn a_refused_solver_falls_back_to_another_provider() {
+    let models = Models {
+        root: Script::new(&[REFUSE]),
+        cheap: Script::new(&[]),
+        judge: Script::new(&["rescued"]),
+        fast: Script::new(&["no idea"]),
+    };
+    let (turn, _shared, mut events) =
+        reviewed_by("refused-solver", Level::Max, &models, "openai/judge");
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("fix the parser".into(), Vec::new()))
+        .await
+    else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "rescued");
+    assert_eq!(models.root.asked(), 1);
+    assert!(models.judge.prompts()[0].contains("fix the parser"));
+    let (pattern, legs) = last_fusion(&mut events).unwrap();
+    assert_eq!(pattern, "single");
+    assert_eq!(
+        noted(&legs),
+        [
+            ("solver", "m", "failed", None),
+            (
+                "solver",
+                "openai/judge",
+                "done",
+                Some("fallback after refusal")
+            )
+        ]
+    );
+}
+
+/// A cascade whose repairer declines to answer is repaired by the `review` slot's model of another provider, which goes on after the judge's findings; the fallback leg follows the repairer's.
+#[tokio::test]
+async fn a_refused_repairer_falls_back_to_another_provider() {
+    let models = Models {
+        root: Script::new(&[REFUSE]),
+        cheap: Script::new(&["half done"]),
+        judge: Script::new(&[
+            "{\"score\":1,\"reasons\":[\"nothing was tested\"]}",
+            "repaired elsewhere",
+        ]),
+        fast: Script::new(&[CODE_HEAVY]),
+    };
+    let (turn, _shared, mut events) =
+        reviewed_by("refused-repairer", Level::Standard, &models, "openai/judge");
+    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "repaired elsewhere");
+    assert!(models.judge.prompts()[1].contains("nothing was tested"));
+    let (_, legs) = last_fusion(&mut events).unwrap();
+    assert_eq!(
+        noted(&legs),
+        [
+            ("drafter", "cheap", "done", None),
+            ("judge", "openai/judge", "done", Some("score 1/5")),
+            ("repairer", "m", "failed", None),
+            (
+                "repairer",
+                "openai/judge",
+                "done",
+                Some("fallback after refusal")
+            )
+        ]
+    );
+}
+
+/// Without a `review` model of another provider a refusal ends the turn as it would without fusion, keeping its prompt, and no fallback leg is told.
+#[tokio::test]
+async fn a_refusal_without_another_provider_ends_the_turn() {
+    let models = Models {
+        root: Script::new(&[REFUSE]),
+        cheap: Script::new(&[]),
+        judge: Script::new(&[]),
+        fast: Script::new(&["no idea"]),
+    };
+    let (turn, _shared, mut events) = conversation("refused-alone", Level::Max, &models);
+    let Ended::Unanswered(reason, history) =
+        turn.run(Job::Prompt("fix it".into(), Vec::new())).await
+    else {
+        panic!("the refusal did not end the turn unanswered");
+    };
+    assert!(reason.contains(REFUSAL), "{reason}");
+    assert!(matches!(history.last(), Some(Message::User(text)) if text.ends_with("fix it")));
+    assert_eq!(models.judge.asked(), 0);
+    let (_, legs) = last_fusion(&mut events).unwrap();
+    assert_eq!(states(&legs), [("solver", "m", "failed")]);
+}
+
+/// The judge of a cascade is told to weigh the commands the turn ran and is shown the last of them with their output, never more than three.
+#[tokio::test]
+async fn the_judge_is_shown_the_commands_the_turn_ran() {
+    let models = Models {
+        root: Script::new(&[]),
+        cheap: Script::new(&[
+            "!bash echo first-check",
+            "!bash echo second-check",
+            "!bash echo third-check",
+            "!bash echo fourth-check && exit 3",
+            "added the flag",
+        ]),
+        judge: Script::new(&["{\"score\":4,\"reasons\":[]}"]),
+        fast: Script::new(&[CODE_HEAVY]),
+    };
+    let (turn, _shared, _events) = conversation("judge-commands", Level::Standard, &models);
+    let Ended::Done(_) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(models.judge.systems(), [JUDGE]);
+    assert!(JUDGE.contains("commands") && JUDGE.contains("was not"));
+    let shown = &models.judge.prompts()[0];
+    assert!(shown.contains("<commands>"), "{shown}");
+    assert!(!shown.contains("first-check"), "{shown}");
+    for seen in [
+        "$ echo second-check",
+        "third-check",
+        "$ echo fourth-check && exit 3",
+    ] {
+        assert!(shown.contains(seen), "{seen} missing from {shown}");
+    }
+}
+
+/// A critic is told failing checks may block and is shown the commands the turn ran; a turn that ran none is shown so.
+#[tokio::test]
+async fn critics_are_shown_the_commands_the_turn_ran() {
+    let models = Models {
+        root: Script::new(&["!bash echo critic-evidence", "drafted"]),
+        cheap: Script::new(&[]),
+        judge: Script::new(&["{\"blocking\":[],\"non_blocking\":[]}"]),
+        fast: Script::new(&[HARD_THINKING]),
+    };
+    let (turn, _shared, _events) = conversation("critic-commands", Level::High, &models);
+    let Ended::Done(_) = turn.run(Job::Prompt("design it".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(models.judge.systems(), [CRITIC]);
+    assert!(CRITIC.contains("failed and was left failing"));
+    let shown = &models.judge.prompts()[0];
+    assert!(
+        shown.contains("$ echo critic-evidence\nexit code: 0")
+            && shown.contains("\ncritic-evidence\n"),
+        "{shown}"
+    );
+    assert_eq!(super::commands(&[]), "(no commands were run in this turn)");
 }

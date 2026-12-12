@@ -15,8 +15,8 @@ use crate::models::{
     claude_thinking_mode, parse_claude,
 };
 use crate::{
-    Effort, Message, Part, Provider, ProviderError, Reply, Request, Retention, Sink, Stop, Tokens,
-    ToolCall, ToolSpec, Wire, sse,
+    Effort, Message, Part, Provider, ProviderError, REFUSAL, Reply, Request, Retention, Sink, Stop,
+    Tokens, ToolCall, ToolSpec, Wire, sse,
 };
 
 /// The Messages API version Anthropic's own host is asked for.
@@ -77,9 +77,6 @@ impl Host {
         }
     }
 }
-
-/// What the reader is told when the model declined to answer.
-const REFUSAL: &str = "the model declined to answer this request";
 
 /// Output tokens kept free for the visible answer when a thinking budget is set.
 const ANSWER_RESERVE: u64 = 4_000;

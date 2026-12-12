@@ -17,19 +17,25 @@ fix needs little of anything. Reply with only a JSON object and nothing else, fo
 
 /// What the judge of a cascade is told it does.
 pub(crate) const JUDGE: &str = "You judge the work a coding agent did in one turn against what \
-the user asked. You are given the request, the diff of the files the turn changed and the agent's \
-final answer. Score it: 5 complete and correct; 4 correct with trivial gaps; 3 acceptable, minor \
-issues only; 2 a real bug, a missing part of the request or broken behaviour; 1 wrong or not \
-done. Ignore style and naming. Reply with only a JSON object and nothing else: \
-{\"score\":<1-5>,\"reasons\":[\"short reason\", ...]}.";
+the user asked. You are given the request, the diff of the files the turn changed, the last \
+commands the agent ran with the end of their output, and the agent's final answer. Score it: 5 \
+complete and correct; 4 correct with trivial gaps; 3 acceptable, minor issues only; 2 a real \
+bug, a missing part of the request or broken behaviour; 1 wrong or not done. Weigh the \
+commands as evidence: when the work could have been checked (built, tested or run) and was not, \
+score one lower than you otherwise would; when a check failed and the answer neither fixes nor \
+explains it, score at most 2; when the checks that matter pass and the diff does what was \
+asked, accept it with 3 or more. Ignore style and naming. Reply with only a JSON object and \
+nothing else: {\"score\":<1-5>,\"reasons\":[\"short reason\", ...]}.";
 
 /// What a critic of a critique is told it does.
 pub(crate) const CRITIC: &str = "You review the work a coding agent did in one turn, read-only. \
-You are given the user's request, the diff of the files the turn changed and the agent's final \
-answer. Report only real issues: blocking ones (a bug, wrong behaviour, a missing part of the \
-request, a broken test or build, a security hole, an answer that is wrong) and non-blocking ones \
-(minor but real correctness or robustness concerns). Never report style, naming, formatting, \
-comments or taste. Reply with only a JSON object and nothing else: \
+You are given the user's request, the diff of the files the turn changed, the last commands the \
+agent ran with the end of their output, and the agent's final answer. Report only real issues: \
+blocking ones (a bug, wrong behaviour, a missing part of the request, a broken test or build, a \
+check among the commands that failed and was left failing, a security hole, an answer that is \
+wrong) and non-blocking ones (minor but real correctness or robustness concerns, such as work \
+that was never checked). Cite the failing command when you report one. Never report style, \
+naming, formatting, comments or taste. Reply with only a JSON object and nothing else: \
 {\"blocking\":[\"issue\", ...],\"non_blocking\":[\"issue\", ...]}; use empty lists when there is \
 nothing to report.";
 

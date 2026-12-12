@@ -157,12 +157,22 @@ impl SessionPicker {
         self.locate(&format!("@{slot}")).await.map(Some)
     }
 
-    /// The id `rest` names among the models of `provider`, another provider than the conversation's, which are listed for it.
+    /// The id `rest` names among the models of `provider`, another provider than the conversation's, which are listed for it; in tests, `rest` itself when a model was given for that id.
     ///
     /// # Errors
     ///
     /// Fails, saying why, when the reader is not signed in to `provider`, its models cannot be listed, or none matches.
     async fn resolve_with(&self, provider: Provider, rest: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if self
+            .shared
+            .named_models
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(rest)
+        {
+            return Ok(rest.to_owned());
+        }
         let credentials = self
             .shared
             .with_home(omc_providers::credentials_for(provider))

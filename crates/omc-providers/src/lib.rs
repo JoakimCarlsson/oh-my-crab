@@ -21,7 +21,7 @@ pub use chat::{
     Pruning, RemoteModel, Reply, Request, Sink, Stop, Tokens, ToolCall, ToolResult, ToolSpec,
 };
 pub use custom::{Custom, custom_providers_path, find_models, remove_server, save_server, servers};
-pub use error::ProviderError;
+pub use error::{ProviderError, REFUSAL};
 pub use limits::{fetch as fetch_limits, supported as limits_supported};
 pub use models::{
     ModelInfo, Pricing, Retention, cache_ttl, catalog_models, context_window, efforts, model_info,

@@ -74,15 +74,20 @@ pattern and the role of each model. In short:
   usual.
 - **Cascade**: the cheap model, the `drafter`, runs the turn with its tools.
   Then the `judge`, without tools, is shown the request, the diff of the
-  files the turn changed so far and the final answer, and scores it from 1
-  to 5 with short reasons. A score of 3 or more keeps the draft. Below 3, the
-  conversation's model, the `repairer`, goes on in the same turn, told the
-  judge's findings and asked to repair and finish.
+  files the turn changed so far, the last three commands the turn ran
+  (`bash` and `eval`) with the end of their output, and the final answer,
+  and scores it from 1 to 5 with short reasons. Work that could have been
+  checked and was not scores lower, a check that failed and was left failing
+  scores at most 2, and work whose checks pass is accepted. A score of 3 or
+  more keeps the draft. Below 3, the conversation's model, the `repairer`,
+  goes on in the same turn, told the judge's findings and asked to repair
+  and finish.
 - **Critique**: the `drafter`, the conversation's model, runs the turn. Then
   one or two `critic`s, side by side and read-only, are shown the same request,
-  diff and answer and report blocking and non-blocking issues, never style.
-  When any reports a blocking issue, the drafter goes on in the same turn,
-  told the issues, and revises once; otherwise the draft stands.
+  diff, commands and answer and report blocking and non-blocking issues,
+  never style; a check among the commands that failed and was left failing
+  is blocking. When any reports a blocking issue, the drafter goes on in the
+  same turn, told the issues, and revises once; otherwise the draft stands.
 
 Everything a leg does is part of the turn and of the conversation's history:
 the follow-up message a repairer or reviser is given shows as the reader's
@@ -92,6 +97,17 @@ judge and critics get at most five minutes; one that fails, is late, or
 replies with something that cannot be read keeps the draft, so a review never
 fails a turn. A leg that runs the turn gets at most an hour. Cancelling the
 turn stops whichever leg is running.
+
+When the model of a leg that runs the turn (solver, drafter, repairer or
+reviser) declines to answer, the leg is played again by the `review` slot's
+model when another provider serves it. That model goes on with the same
+turn from where it stood: the prompt, or the repairer's or reviser's
+message, and every step finished before the refusal stay in the history,
+and the refused request leaves nothing behind. The `Fusion` event shows it
+as one more leg of the same role, right after the refused one, with that
+model and the note `fallback after refusal`. Without a `review` model of
+another provider the refusal ends the turn as it does without fusion, and
+`/retry` asks again.
 
 ### Roles and slots
 
