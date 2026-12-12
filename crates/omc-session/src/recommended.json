@@ -1,0 +1,49 @@
+{
+  "roles": {
+    "fast": "Summaries, side questions, hand-off prompts and the Fusion planner that rates each prompt: quick and cheap.",
+    "review": "Reviews of plans and finished goals, Fusion's judges and critics, and the fallback when the conversation's model refuses: the strongest model of the conversation's provider.",
+    "vision": "Describing images for a model that cannot read them; left to the conversation's model where it reads images.",
+    "routine": "Fusion's cheap model, which drafts and answers the work rated routine: cheaper than the conversation's model but able to code."
+  },
+  "providers": {
+    "claude": {
+      "fast": [
+        "claude/claude-haiku-5-5"
+      ],
+      "review": [
+        "claude/claude-opus-5-5"
+      ],
+      "routine": [
+        "claude/claude-sonnet-5-5"
+      ]
+    },
+    "codex": {
+      "fast": [
+        "codex/gpt-6-luna",
+        "codex/gpt-5.6-luna"
+      ],
+      "review": [
+        "codex/gpt-6.2-sol",
+        "codex/gpt-6.1-sol"
+      ],
+      "routine": [
+        "codex/gpt-6.1-terra",
+        "codex/gpt-5.6-terra"
+      ]
+    },
+    "copilot": {
+      "fast": [
+        "copilot/claude-haiku-5.5",
+        "copilot/gpt-6-luna"
+      ],
+      "review": [
+        "copilot/gpt-6.1-sol",
+        "copilot/claude-opus-5.5"
+      ],
+      "routine": [
+        "copilot/claude-sonnet-5.5",
+        "copilot/gpt-6.1-terra"
+      ]
+    }
+  }
+}

@@ -23,6 +23,7 @@ mod prefix;
 mod prompt;
 mod providers;
 mod queue;
+mod recommended;
 mod review;
 mod rules;
 mod serve;

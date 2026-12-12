@@ -120,14 +120,19 @@ prices are not known never count toward the budget.
 
 ## Models
 
-A subagent asks the model of the agent that starts it, unless its definition
-names a `model` or the call gives one, for the single assignment or for an
-item of `tasks`; the call's wins, and a call or a definition saying `inherit`
-keeps the model of the agent starting it. When neither names one, the
-`subagent` slot's model is asked when the slot is set, and its backups take
-over when that model keeps failing (see
-[models and slots](../models-and-slots.md)). `@name` names the model of the
-slot `name`, and `:effort` after a name, as `haiku:low`, the effort it thinks
+The main agent chooses the model of every subagent it starts. A call must
+name a `model`, for the single assignment or for an item of `tasks`, unless
+the kind's definition names one; the call's wins, and a call or a definition
+saying `inherit` keeps the model of the agent starting it. A call where
+neither names one fails with an error telling the agent to pick one. The
+tool's description lists the models to choose from (the `fast` and `routine`
+slots' when set, and the agent's own as `inherit`) and asks for the cheapest
+that can do the job: a fast one for searching, reading, summarising and
+mechanical edits, a mid one for ordinary coding, and the agent's own only for
+the hardest reasoning. Where no other model can be picked, subagents ask the
+model of the agent that starts them. `@name` names the model of the
+slot `name` (see [models and slots](../models-and-slots.md)), and `:effort`
+after a name, as `haiku:low`, the effort it thinks
 at. A name is looked up among the models the conversation's provider listed
 when it opened:
 
@@ -148,8 +153,7 @@ its model's default: medium when it offers that, else its lightest.
 A subagent's system prompt names the model it asks. Its own model requests do
 not count towards the conversation's context use: its `Used` events are not
 sent, whichever model it asks. In plan mode, a subagent that would ask the
-main agent's model asks the plan model instead, when `plan_model` or the
-`plan` slot sets one.
+main agent's model asks the plan model instead, when `plan_model` sets one.
 
 ## The approved plan
 

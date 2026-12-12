@@ -413,7 +413,7 @@ async fn slot_commands_round_trip() {
     };
     session
         .handle(Command::SetSlot {
-            name: "plan".into(),
+            name: "vision".into(),
             scope: omc_wire::SlotScope::Project,
             model: Some("claude/fast-1:low".into()),
             backups: vec!["claude/m".into()],
@@ -421,7 +421,7 @@ async fn slot_commands_round_trip() {
         })
         .await;
     let slots = slots_of(drain(&mut events));
-    let plan = slots.iter().find(|slot| slot.name == "plan").unwrap();
+    let plan = slots.iter().find(|slot| slot.name == "vision").unwrap();
     assert_eq!(plan.source, omc_wire::SlotSource::Project);
     assert!(!plan.inherited);
     assert_eq!(plan.backups, ["claude/m"]);
@@ -445,7 +445,7 @@ async fn slot_commands_round_trip() {
     assert_eq!(presets[0].slots.len(), 2);
     session
         .handle(Command::ClearSlot {
-            name: "plan".into(),
+            name: "vision".into(),
             scope: omc_wire::SlotScope::Project,
             provider: None,
         })
@@ -454,7 +454,7 @@ async fn slot_commands_round_trip() {
     assert!(
         slots
             .iter()
-            .find(|slot| slot.name == "plan")
+            .find(|slot| slot.name == "vision")
             .unwrap()
             .inherited
     );
@@ -468,7 +468,7 @@ async fn slot_commands_round_trip() {
     assert_eq!(
         slots
             .iter()
-            .find(|slot| slot.name == "plan")
+            .find(|slot| slot.name == "vision")
             .unwrap()
             .source,
         omc_wire::SlotSource::User

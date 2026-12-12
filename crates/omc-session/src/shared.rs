@@ -523,9 +523,17 @@ impl Shared {
             .unwrap_or_else(|held| held.into_inner()) = files;
     }
 
-    /// The model slots as their files and the environment set them now, resolved for the conversation's provider when one is open; a file that cannot be read is reported on standard error and sets nothing.
+    /// The model slots as their files and the environment set them now, resolved for the conversation's provider when one is open, with the models crab recommends for the providers the reader can use under them; a file that cannot be read is reported on standard error and sets nothing.
     pub(crate) fn slot_layers(&self) -> crate::slots::Layers {
         let provider = self.model().map(|(provider, _)| provider.def().id);
+        let accounts = crate::slots::Accounts {
+            signed_in: self
+                .usable_providers()
+                .into_iter()
+                .map(|provider| provider.def().id.to_owned())
+                .collect(),
+            listed: self.models_listed(),
+        };
         self.slot_files()
             .load()
             .unwrap_or_else(|reason| {
@@ -533,6 +541,20 @@ impl Shared {
                 crate::slots::Layers::with_env(Default::default(), None)
             })
             .for_provider(provider)
+            .with_accounts(accounts)
+    }
+
+    /// The providers the reader can use: those signed in to, or with an API key, with the logins of the conversation's home.
+    pub(crate) fn usable_providers(&self) -> Vec<omc_providers::Provider> {
+        let home = self.home();
+        omc_providers::Provider::all()
+            .into_iter()
+            .filter(|provider| {
+                let id = provider.def().id;
+                crate::providers::signed_in(id, home.clone())
+                    || crate::providers::key_source(id, home.clone()).is_some()
+            })
+            .collect()
     }
 
     /// The models the provider listed when the conversation was opened, best first.

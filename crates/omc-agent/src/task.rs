@@ -22,7 +22,6 @@ use omc_tools::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::fallback::{Fallback, Routing};
 use crate::meter::{self, Meter, Tally};
 use crate::nesting::{Nesting, Seat};
 use crate::picker::Models;
@@ -472,8 +471,6 @@ pub(crate) struct Run {
     structured: Option<Structured>,
     /// The kind of subagent it is.
     definition: AgentDefinition,
-    /// The backups of its slot, when its model came from one that has some.
-    routing: Option<Routing>,
     /// Whether it is to work in a git worktree of its own.
     isolated: bool,
     /// Why it works in the main agent's working tree although it asked to be isolated, when no copy could be made of a folder that is in no git repository.
@@ -693,7 +690,7 @@ impl Run {
             window: None,
             checkpoint: None,
             hooks: self.hooks.as_deref(),
-            routing: self.routing.as_ref(),
+            routing: None,
         };
         run_turn_steered(
             &context,
@@ -1132,6 +1129,7 @@ impl Task {
                 ("most", MAX_TASKS.to_string().as_str()),
                 ("parallel", MAX_CONCURRENT.to_string().as_str()),
                 ("nesting", nesting_note(&settings.nesting).as_str()),
+                ("models", models_note(&settings.models).as_str()),
             ],
         );
         Self {
@@ -1190,11 +1188,11 @@ impl Task {
             })
     }
 
-    /// The model a subagent of the kind `agent` asks, what it is called and how hard it thinks: the one `wanted` by the call names, else the one its definition names, else the one [`Models::fallback`] names, else the one of the agent starting it; `inherit` named by the call or the definition picks the one of the agent starting it.
+    /// The model a subagent of the kind `agent` asks, what it is called and how hard it thinks: the one `wanted` by the call names, else the one its definition names; `inherit` named by the call or the definition picks the one of the agent starting it, as does naming none where no other model can be picked.
     ///
     /// # Errors
     ///
-    /// Returns [`ToolError::Failed`], saying who named it and why it cannot be used, when the model named is not one there is, or no other model can be picked here.
+    /// Returns [`ToolError::Failed`], saying who named it and why it cannot be used, when the model named is not one there is or no other model can be picked here, and, telling the agent to pick one, when other models can be picked but neither the call nor the definition names one.
     async fn model_for(
         &self,
         agent: &AgentDefinition,
@@ -1205,16 +1203,6 @@ impl Task {
             .or_else(|| agent.model.as_deref().map(|name| (name, "its definition")))
             .map(|(name, by)| (name.trim(), by))
             .filter(|(name, _)| !name.is_empty());
-        let named = match named {
-            Some((name, _)) if name.eq_ignore_ascii_case("inherit") => None,
-            Some(named) => Some(named),
-            None => self
-                .settings
-                .models
-                .fallback
-                .as_deref()
-                .map(|name| (name, "the subagent slot")),
-        };
         let inherited = || {
             (
                 self.settings.model.clone(),
@@ -1222,8 +1210,11 @@ impl Task {
                 self.settings.effort,
             )
         };
-        let Some((name, by)) = named else {
-            return Ok(inherited());
+        let (name, by) = match named {
+            Some((name, _)) if name.eq_ignore_ascii_case("inherit") => return Ok(inherited()),
+            Some(named) => named,
+            None if self.settings.models.picker.is_none() => return Ok(inherited()),
+            None => return Err(ToolError::Failed(unnamed_model(&agent.name))),
         };
         let Some(picker) = &self.settings.models.picker else {
             return Err(ToolError::Failed(format!(
@@ -1238,30 +1229,6 @@ impl Task {
             ))
         })?;
         Ok((picked.model, picked.name, picked.effort))
-    }
-
-    /// The backups a subagent of the kind `agent` falls back on, when its model, called `name`, is the one [`Models::fallback`] names because neither `wanted`, the call's model, nor its definition names one, and there are backups to try.
-    fn routing_for(
-        &self,
-        agent: &AgentDefinition,
-        wanted: Option<&str>,
-        name: &str,
-    ) -> Option<Routing> {
-        let unnamed = |text: Option<&str>| text.is_none_or(|text| text.trim().is_empty());
-        let models = &self.settings.models;
-        if !unnamed(wanted) || !unnamed(agent.model.as_deref()) || models.backups.is_empty() {
-            return None;
-        }
-        models.fallback.as_ref()?;
-        Some(Routing {
-            summarizer: None,
-            fallback: Some(Fallback {
-                slot: "subagent".to_owned(),
-                from: name.to_owned(),
-                backups: models.backups.clone(),
-                picker: models.picker.clone()?,
-            }),
-        })
     }
 
     /// The subagent for `item`, reporting under the call `call` at `place` in its list when it is one of several.
@@ -1285,7 +1252,6 @@ impl Task {
             })?;
         }
         let (model, model_name, effort) = self.model_for(agent, item.model.as_deref()).await?;
-        let routing = self.routing_for(agent, item.model.as_deref(), &model_name);
         let mut registry = self.tools_for(agent);
         let structured = schema.map(|schema| {
             let slot = Slot::default();
@@ -1320,7 +1286,6 @@ impl Task {
             isolated: item.isolated.unwrap_or(agent.isolated),
             unisolated: None,
             definition: agent.clone(),
-            routing,
             lease: None,
             hooks,
             id,
@@ -1655,6 +1620,31 @@ impl Task {
     }
 }
 
+/// What the agent with the `task` tool is told about choosing its subagents' models from `models`: that every call names one, cheapest first, with the choices listed when there are any; or, when no other model can be picked, that subagents ask its own.
+fn models_note(models: &Models) -> String {
+    if models.picker.is_none() {
+        return "Every subagent asks your model; leave out `model`.".to_owned();
+    }
+    let mut note = "Every call MUST name the `model` of its subagents, unless the kind names one (shown as `model:` below): an alias such as `haiku`, `sonnet` or `opus`, an `@slot` such as `@fast` or `@routine`, an exact model id, `provider/model` for another signed-in provider, or `inherit` for yours. Pick the cheapest model that can do the job: a fast, cheap one (`haiku`, `@fast`) for searching, reading, summarising and mechanical edits; a mid one (`sonnet`, `@routine`) for ordinary coding; your own (`inherit`) only for the hardest reasoning. A model that cannot be used fails the call with the reason.".to_owned();
+    if !models.choices.is_empty() {
+        note.push_str("\nModels:\n");
+        let listed: Vec<String> = models
+            .choices
+            .iter()
+            .map(|choice| format!("- {choice}"))
+            .collect();
+        note.push_str(&listed.join("\n"));
+    }
+    note
+}
+
+/// The error a call that names no model for a subagent of the kind `agent` gets, when its definition names none either and other models can be picked.
+fn unnamed_model(agent: &str) -> String {
+    format!(
+        "no model named for the {agent} agent: set `model` to the cheapest model that can do the job, such as `haiku` or `@fast` for searching and reading, `sonnet` or `@routine` for ordinary coding, or `inherit` for your own model on the hardest reasoning"
+    )
+}
+
 /// What the agent with the `task` tool standing at `nesting` is told about whether the subagents it starts can start subagents of their own.
 fn nesting_note(nesting: &Nesting) -> String {
     let below = nesting.most.saturating_sub(nesting.depth);
@@ -1745,7 +1735,7 @@ impl Tool for Task {
         });
         let model = json!({
             "type": "string",
-            "description": "The model the subagent asks instead of its kind's or yours: an alias (`haiku`, `sonnet`, `opus`, `inherit`), a model id, or `provider/model` for another signed-in provider."
+            "description": "The model the subagent asks; required unless its kind names one. The cheapest that can do the job: an alias (`haiku`, `sonnet`, `opus`), an `@slot` (`@fast`, `@routine`), a model id, `provider/model` for another signed-in provider, or `inherit` for yours."
         });
         json!({
             "type": "object",

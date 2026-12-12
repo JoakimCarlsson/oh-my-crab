@@ -1,8 +1,9 @@
 # Models and slots
 
 A conversation asks more than one model. Its own model answers the prompts,
-and other work can go to other models: summaries to a fast, cheap one, plans
-to a strong one. Crab names each of these jobs a **slot**, and each slot holds
+plans in plan mode included, and other work can go to other models:
+summaries to a fast, cheap one, reviews to a strong one. Crab names each of
+these jobs a **slot**, and each slot holds
 the model it asks, with backups for when that model keeps failing.
 
 ## The slots
@@ -11,8 +12,6 @@ the model it asks, with backups for when that model keeps failing.
 | ---------- | ------------------------------------------------------------------------------------------------------------------- |
 | `main`     | The turns of the conversation. It is always the conversation's model, the `model` setting.                          |
 | `fast`     | Compaction summaries, questions on the side (`/btw`) and the prompt `/handoff` writes.                              |
-| `plan`     | Turns in plan mode, unless the `plan_model` setting names another model.                                            |
-| `subagent` | Subagents started by `task` and `agent_spawn` whose call and kind name no model.                                     |
 | `review`   | Reviews: a plan before the reader sees it, and a goal's completion before it ends, while the `review` setting is on; the judge and critics of [fusion](#fusion). |
 | `vision`   | Reserved for describing images to a model that cannot read them; crab does not do that yet.                          |
 | `routine`  | The cheap model of [fusion](#fusion), which drafts or answers simple work.                                           |
@@ -22,13 +21,14 @@ and one for any provider. A conversation uses the assignment of its own
 provider when a file sets one, else the any-provider assignment, so a Claude
 conversation and a Codex one can each have their own `fast` model.
 
-A slot that sets no model resolves to `main`, the conversation's model, so a
-conversation with no slots set behaves as if slots did not exist. Crab does
-not name conversations with a model, so no slot is used for titles.
+A slot that no file or variable sets takes the model crab
+[recommends](#recommended-models) for it, and when there is none resolves to
+`main`, the conversation's model. Crab does not name conversations with a
+model, so no slot is used for titles.
 
 Users may add slots of their own, named with letters, digits, `-` and `_`,
 and use them anywhere a model is named, such as in an agent definition. Every
-slot other than the seven above is one of the user's own, named as `@name`.
+slot other than the five above is one of the user's own, named as `@name`.
 
 ## Selectors
 
@@ -169,7 +169,8 @@ The project wins assignment by assignment: an assignment the project's file
 sets takes its model and backups from there, and the others come from the
 user's file. Resolution then goes, for the conversation's provider: that
 provider's assignment, then the any-provider assignment (with the
-environment's model over it), then `main`. The backups are those of the
+environment's model over it), then the [recommended model](#recommended-models),
+then `main`. The backups are those of the
 assignment that applies. The files
 are read again for every turn, so a change applies from the next request.
 
@@ -183,7 +184,7 @@ are read again for every turn, so a change applies from the next request.
         "codex": { "model": "codex/gpt-5-mini" }
       }
     },
-    "plan": { "model": "claude/opus:high" },
+    "review": { "model": "claude/opus:high" },
     "main": { "backups": ["openai/gpt-5"] },
     "docs": { "model": "claude/sonnet" }
   },
@@ -206,6 +207,39 @@ commands, giving a `provider` to change one provider's assignment, and reads
 every slot, each provider's assignment, the model it resolves to and where
 that comes from with `Slots`.
 
+## Recommended models
+
+Out of the box every job slot but `main` and `vision` has a model: crab
+bundles a recommendation for each slot of the providers it knows well, and a
+slot no layer sets takes it. `Slots` shows such a slot with `source`
+`Recommended` and `inherited` false.
+
+| Slot       | Claude              | Codex                         | Copilot                       |
+| ---------- | ------------------- | ----------------------------- | ----------------------------- |
+| `fast`     | `claude-haiku-5-5`  | `gpt-6-luna`                  | `claude-haiku-5.5`            |
+| `review`   | `claude-opus-5-5`   | `gpt-6.2-sol`                 | `gpt-6.1-sol`                 |
+| `routine`  | `claude-sonnet-5-5` | `gpt-6.1-terra`               | `claude-sonnet-5.5`           |
+
+Each entry is a list of candidates, best first, and the first the reader can
+use wins: for the conversation's provider, one of the models it listed when
+the conversation opened (or, when it listed none, one the
+[model catalog](providers/supported.md#model-catalog) knows); for another
+provider, one the reader is signed in to or has a key for, that the catalog
+knows when it describes that provider. So a Codex account without
+`gpt-6.2-sol` gets `gpt-6.1-sol`.
+
+Other providers have no recommendations, and their slots resolve to `main` as
+before. The order is therefore: environment, project file, user file,
+recommended, `main`. Setting a slot in a file overrides its recommendation;
+clearing it with `ClearSlot` returns it to the recommendation.
+
+`Slots` also says, under `providers`, what a conversation of each provider the
+reader can use takes for each slot (`resolved`) and where it comes from
+(`source`): that provider's own assignment, the any-provider one, its
+recommendation, or `Main` when it falls to the conversation's model. crab
+fills these before `Open` too, so a client's settings can show the models in
+use with no conversation open.
+
 ## Backups
 
 When a request fails, crab first sends it again to the same model, with
@@ -217,8 +251,9 @@ with a `ModelFallback` event, and asks it for the rest of the turn. The next
 turn starts with the slot's own model again. Sign-in failures, refused or
 malformed requests and context overflows never move to a backup.
 
-Backups are tried for the conversation's turns, under `main`, or `plan` while
-the plan model plans, and for subagents whose model came from `subagent`.
+Backups are tried for the conversation's turns, under `main`, the plan
+model's included while it plans. Subagents have no slot: the main agent names
+the model of each one it starts (see [Subagents](tools/subagents.md#models)).
 
 ## Presets
 
@@ -228,17 +263,3 @@ default effort. `SavePreset` keeps the slots as they stand now, with the
 conversation's effort or one given, in the user's file; `ApplyPreset`
 replaces every slot of one file with the preset's and sets the conversation's
 effort, and its model when the preset sets `main`; `DeletePreset` forgets it.
-A project's file may keep presets too; one of the same name wins.
-
-## Suggestions
-
-For each slot that sets no model, `Slots` may carry a `suggested` model from
-the [model catalog](providers/supported.md#model-catalog), never applied by
-itself, for the conversation's provider and, under `providers`, for each
-provider the reader is signed in to that the slot sets no model for:
-
-- `fast`: the cheapest current model of that provider that takes tool calls,
-  other than the conversation's;
-- `vision`, when the conversation's model takes no images: the cheapest such
-  model that takes images, of that provider first, then of the
-  other providers the reader is signed in to.

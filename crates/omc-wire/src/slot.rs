@@ -1,4 +1,4 @@
-//! Model slots: the named roles a conversation asks a model for, such as `fast` for summaries and `plan` for plan mode, and the presets that set them all at once.
+//! Model slots: the named roles a conversation asks a model for, such as `fast` for summaries and `review` for reviews, and the presets that set them all at once.
 
 /// Which configuration file a slot change is written to.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -21,6 +21,10 @@ pub enum SlotSource {
     User,
     /// Nothing sets it, so it is the conversation's model.
     Main,
+    /// No file or variable sets it, so it is the model crab recommends for the slot among the providers the reader can use.
+    ///
+    /// Added after the others; a client that predates it fails to read a `Slots` event that carries it.
+    Recommended,
 }
 
 /// One slot as it stands, with the model it resolves to.
@@ -34,19 +38,19 @@ pub struct SlotInfo {
     /// The selectors its any-provider assignment tries in order when a request to the slot's model fails in a way another model may not.
     #[serde(default)]
     pub backups: Vec<String>,
-    /// The model the slot resolves to now for the conversation's provider: its own, else the conversation's; nothing before a conversation is open and when nothing sets it.
+    /// The model the slot resolves to now for the conversation's provider: its own, else the one crab recommends, else the conversation's; nothing before a conversation is open and when nothing sets it.
     #[serde(default)]
     pub resolved: Option<String>,
     /// Where the model it resolves to comes from.
     pub source: SlotSource,
-    /// Whether it has no model of its own and so takes the conversation's.
+    /// Whether it has no model of its own, set or recommended, and so takes the conversation's.
     pub inherited: bool,
-    /// A model the catalog suggests for a slot with no model of its own; never applied by itself.
-    #[serde(default)]
-    pub suggested: Option<String>,
     /// The slot's assignment for each provider that has one or that the reader is signed in to, by provider id.
     #[serde(default)]
     pub providers: Vec<SlotProvider>,
+    /// The model crab recommends for the slot for the conversation's provider, as `provider/model`, whether or not a file or variable overrides it: what clearing the slot goes back to. Nothing when there is none; added after the first release, so older crabs leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<String>,
 }
 
 /// One slot's assignment for one provider, used by conversations of that provider before the any-provider assignment.
@@ -60,9 +64,15 @@ pub struct SlotProvider {
     /// The selectors tried in order when the model fails.
     #[serde(default)]
     pub backups: Vec<String>,
-    /// A model of this provider the catalog suggests when the slot sets none for it; never applied by itself, and never set in a preset.
-    #[serde(default)]
-    pub suggested: Option<String>,
+    /// The model a conversation of this provider uses for the slot: its own assignment's, else the any-provider one's, else the one crab recommends for it, else, for the conversation's provider, the conversation's model; nothing when it falls to `main` before a conversation of this provider is open, and never in a preset. Added after the first release, so older crabs leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    /// Where the model a conversation of this provider uses for the slot comes from, [`SlotSource::Main`] when it falls to the conversation's model; nothing in a preset and from older crabs, which leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SlotSource>,
+    /// The model crab recommends for the slot for conversations of this provider, as `provider/model`, whether or not it is overridden; nothing when there is none, and never in a preset. Added after the first release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<String>,
 }
 
 /// One slot's assignment kept in a preset.

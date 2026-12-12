@@ -190,16 +190,12 @@ impl Turn {
         self.run_planned(model, planner, job).await
     }
 
-    /// The model the plan model setting names, else the `plan` slot's when it sets one, when plan mode is on and it is other than the conversation's; when it cannot be used, the client is told why and the conversation's model plans.
+    /// The model the plan model setting names, when plan mode is on and the setting names one other than the conversation's; otherwise, and when it cannot be used, which the client is told, the conversation's own model plans.
     async fn planner(&self) -> Option<Planner> {
         if self.shared.mode() != Mode::Plan {
             return None;
         }
-        let slotted = || {
-            matches!(self.shared.slot_layers().model_of(slots::PLAN), Ok(Some(_)))
-                .then(|| format!("@{}", slots::PLAN))
-        };
-        let wanted = self.shared.plan_model().or_else(slotted)?;
+        let wanted = self.shared.plan_model()?;
         let picker = SessionPicker {
             shared: self.shared.clone(),
             provider: self.provider,
@@ -222,7 +218,7 @@ impl Turn {
         }
     }
 
-    /// The other models the turn asks: the `fast` slot's for summaries and hand-off prompts when it sets one, and the backups of the slot the turn's model was chosen for, `plan` when `planning` with the plan model `planner`, else `main`. A `fast` model that cannot be used is told to the client, and the turn's own model summarizes.
+    /// The other models the turn asks: the `fast` slot's for summaries and hand-off prompts when it sets one, and the backups of the `main` slot, falling back from the plan model `planner` when `planning` with it, else from the conversation's model. A `fast` model that cannot be used is told to the client, and the turn's own model summarizes.
     async fn routing(
         &self,
         picker: &Arc<SessionPicker>,
@@ -240,10 +236,10 @@ impl Turn {
                 None
             }
         };
-        let (slot, from) = match planner.filter(|_| planning) {
-            Some(id) => (slots::PLAN, id.to_owned()),
-            None => (slots::MAIN, self.model.clone()),
-        };
+        let slot = slots::MAIN;
+        let from = planner
+            .filter(|_| planning)
+            .map_or_else(|| self.model.clone(), str::to_owned);
         let backups = layers.backups_of(slot);
         let picker: Arc<dyn omc_agent::ModelPicker> = picker.clone();
         Routing {
@@ -423,7 +419,6 @@ impl Turn {
         let routing = self
             .routing(&picker, &layers, planner_id.as_deref(), planning())
             .await;
-        let subagent_slot = matches!(layers.model_of(slots::SUBAGENT), Ok(Some(_)));
         let toolset = Toolset::build(&Inputs {
             base: &self.base,
             denied: &self.denied,
@@ -433,12 +428,7 @@ impl Turn {
             models: Models {
                 current: self.model.clone(),
                 picker: Some(picker.clone()),
-                fallback: subagent_slot.then(|| format!("@{}", slots::SUBAGENT)),
-                backups: if subagent_slot {
-                    layers.backups_of(slots::SUBAGENT)
-                } else {
-                    Vec::new()
-                },
+                choices: layers.choices(&self.model),
             },
             throttle: self.shared.throttle.clone(),
             roster: self.shared.roster.clone(),
@@ -1884,7 +1874,10 @@ mod tests {
             let mut main = self.main.lock().unwrap();
             *main += 1;
             Ok(if *main == 1 {
-                calling("task", json!({"agent": "task", "task": "do step 1"}))
+                calling(
+                    "task",
+                    json!({"agent": "task", "task": "do step 1", "model": "inherit"}),
+                )
             } else {
                 Reply {
                     text: "done".into(),

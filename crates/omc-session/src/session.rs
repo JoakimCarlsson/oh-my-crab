@@ -502,10 +502,13 @@ impl Session {
             .then_some(directory.as_path());
         self.shared
             .set_slot_files(crate::slots::SlotFiles::locate(project));
-        let layers = self
+        let mut layers = self
             .shared
             .slot_layers()
             .for_provider(Some(provider.def().id));
+        if let Some(accounts) = layers.accounts.as_mut() {
+            accounts.listed.clone_from(&models);
+        }
         let (model, opening_effort) = match model {
             Some(named) => {
                 match slot_commands::conversation_model(&layers, provider, &models, None, &named) {

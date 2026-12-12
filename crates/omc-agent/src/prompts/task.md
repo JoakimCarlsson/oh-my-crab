@@ -18,7 +18,7 @@ Set `output_schema` (a JSON Schema) when you need data back, not prose: findings
 Set `isolated: true` (for the call, or per item) to run an editing subagent in a git worktree of its own: a copy of your working tree, uncommitted changes included, so parallel subagents never trample each other's files or yours. When it ends, its changes are applied to your working tree as an uncommitted patch, siblings in list order, and the result lists the files changed. A patch that does not apply cleanly is NOT applied: the result names the conflicting files and where the patch is saved, so you merge it yourself. Outside a git repository where no copy can be made, the subagent runs in your working tree instead and its result says isolation was unavailable. Read-only agents gain nothing from it. Agents marked (isolated) work this way unless you set `isolated: false`.
 
 # Models
-A subagent asks your model unless its kind names another (shown as `model:` below) or you set `model`: an alias such as `haiku`, `sonnet` or `opus` (the provider's newest of that name), `inherit` for yours, an exact model id, or `provider/model` for another signed-in provider. Pick a smaller, faster model for simple lookups and a stronger one for hard reasoning. A model that cannot be used fails the call with the reason.
+{{models}}
 
 # Background
 Set `background: true` to start the subagents and get a handle for each at once, so you can do other work meanwhile. Call `wait` to receive the result of the next background run to end; call it once per handle. Background runs go on if the user interrupts you, and stop when the conversation ends.

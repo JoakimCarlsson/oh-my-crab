@@ -1037,8 +1037,8 @@ slot leaves the file only when nothing is left of it. Answered like
 | `provider` | string      | optional | The provider id whose assignment goes; left out for any provider.   |
 
 ```json
-{"ClearSlot":{"name":"plan","scope":"Project"}}
-{"ClearSlot":{"name":"plan","scope":"User","provider":"claude"}}
+{"ClearSlot":{"name":"review","scope":"Project"}}
+{"ClearSlot":{"name":"review","scope":"User","provider":"claude"}}
 ```
 
 ### `Presets`
@@ -1949,7 +1949,7 @@ The models a server offers, in answer to the `FindModels` under `ticket`.
 ### `Slots`
 
 The model slots in answer to `Slots`, `SetSlot`, `ClearSlot` and
-`ApplyPreset`: the job slots (`main`, `fast`, `plan`, `subagent`, `review`,
+`ApplyPreset`: the job slots (`main`, `fast`, `review`,
 `vision`, `routine`) first, then the ones the files set by name, each a
 `SlotInfo`.
 
@@ -1958,14 +1958,14 @@ The model slots in answer to `Slots`, `SetSlot`, `ClearSlot` and
 | `name`      | string         | required | The slot.                                                                                                                       |
 | `model`     | string         | optional | The selector the layers set for its any-provider assignment; `null` when none does.                                            |
 | `backups`   | list of string | default  | The any-provider assignment's backups, in order.                                                                                |
-| `resolved`  | string         | optional | The model it resolves to for the conversation's provider: that provider's, else any provider's, else the conversation's; `null` before `Open` for a slot left to it. |
-| `source`    | `SlotSource`   | required | Where `resolved` comes from: `Environment`, `Project`, `User`, or `Main` for the conversation's model.                         |
-| `inherited` | bool           | required | Whether it has no model of its own and takes the conversation's. `main` always does.                                           |
-| `suggested` | string         | optional | For a slot that inherits, a model the catalog suggests, as `provider/model`; never applied by crab.                            |
-| `providers` | list of `SlotProvider` | default | One per provider the reader is signed in to, the conversation's, and any provider a file sets an assignment for: its `provider` id, `model` (`null` for none), `backups`, and `suggested`, a model of that provider the catalog suggests when it sets none. Added after the first release; older crabs leave it out. |
+| `resolved`  | string         | optional | The model it resolves to for the conversation's provider: that provider's, else any provider's, else the one crab recommends, else the conversation's; `null` before `Open` for a slot left to it. |
+| `source`    | `SlotSource`   | required | Where `resolved` comes from: `Environment`, `Project`, `User`, `Recommended` for the model crab recommends among the providers the reader can use (added after the first release; older clients fail to read it), or `Main` for the conversation's model.                         |
+| `inherited` | bool           | required | Whether it has no model of its own, set or recommended, and takes the conversation's. `main` always does.                                           |
+| `providers` | list of `SlotProvider` | default | One per provider the reader is signed in to, the conversation's, and any provider a file sets an assignment for: its `provider` id, `model` (`null` for none) and `backups`, its own assignment; `resolved`, the model a conversation of that provider uses for the slot (its own assignment, else the any-provider one, else the one crab recommends, else, for the conversation's provider, the conversation's model; left out when it falls to `main` with no conversation of that provider open); and `source`, where that comes from, as a `SlotSource`, `Main` when it falls to the conversation's model. Filled before `Open` too, so a client shows what each provider uses without opening a conversation. Added after the first release; older crabs leave `resolved` and `source` out. |
+| `recommended` | string | optional | The model crab recommends for the slot for the conversation's provider, as `provider/model`, with the same rules as resolution, whether or not a file or variable overrides it: what `ClearSlot` goes back to. Left out when there is none, and for `main`. Each `providers` entry carries its own `recommended` for conversations of that provider the same way. Added after the first release; older crabs leave both out. |
 
 ```json
-{"Slots":[{"name":"main","model":null,"backups":["openai/gpt-5"],"resolved":"claude-opus-4-5","source":"Main","inherited":true,"suggested":null,"providers":[]},{"name":"plan","model":null,"backups":[],"resolved":"claude/opus","source":"User","inherited":false,"suggested":null,"providers":[{"provider":"claude","model":"claude/opus","backups":[],"suggested":null},{"provider":"codex","model":null,"backups":[],"suggested":null}]},{"name":"fast","model":"claude/haiku:low","backups":[],"resolved":"claude/haiku:low","source":"User","inherited":false,"suggested":null},{"name":"vision","model":null,"backups":[],"resolved":"claude-opus-4-5","source":"Main","inherited":true,"suggested":null}]}
+{"Slots":[{"name":"main","model":null,"backups":["openai/gpt-5"],"resolved":"claude-opus-4-5","source":"Main","inherited":true,"providers":[]},{"name":"review","model":null,"backups":[],"resolved":"claude/opus","source":"User","inherited":false,"providers":[{"provider":"claude","model":"claude/opus","backups":[],"resolved":"claude/opus","source":"User","recommended":"claude/claude-opus-5-5"},{"provider":"codex","model":null,"backups":[],"resolved":"codex/gpt-6.2-sol","source":"Recommended","recommended":"codex/gpt-6.2-sol"}]},{"name":"fast","model":"claude/haiku:low","backups":[],"recommended":"claude/claude-haiku-5-5","resolved":"claude/haiku:low","source":"User","inherited":false},{"name":"vision","model":null,"backups":[],"resolved":"claude-opus-4-5","source":"Main","inherited":true}]}
 ```
 
 ### `Presets`
@@ -1976,7 +1976,7 @@ slot it sets, in answer to `Presets`, `SavePreset` and `DeletePreset`.
 | Field    | Type               | Presence | Meaning                                                          |
 | -------- | ------------------ | -------- | ---------------------------------------------------------------- |
 | `name`   | string             | required | The preset.                                                      |
-| `slots`  | list of `PresetSlot` | required | Each slot's `name`, any-provider `model` (`null` for none) and `backups`, and `providers`, its assignment for each provider as `SlotProvider`s with `suggested` always `null`. |
+| `slots`  | list of `PresetSlot` | required | Each slot's `name`, any-provider `model` (`null` for none) and `backups`, and `providers`, its assignment for each provider as `SlotProvider`s without `resolved`, `source` or `recommended`. |
 | `effort` | string             | optional | The effort it sets; `null` leaves the effort as it is.           |
 
 ```json

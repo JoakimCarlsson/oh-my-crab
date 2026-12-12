@@ -218,9 +218,8 @@ Look for `unsafe` blocks in the files named and explain each.
   `claude/haiku:low`, the effort it thinks at. `@name`, as `model: @fast`,
   names the model of the slot `name` (see
   [models and slots](../models-and-slots.md)); an unknown slot fails the call
-  that starts the subagent. Leaving it out asks the `subagent` slot's model,
-  which is the model of the agent that starts it unless the slot is set. A
-  call's own `model` wins over it. See
+  that starts the subagent. Leaving it out makes every call that starts the
+  kind name a model of its own. A call's own `model` wins over it. See
   [Subagents](../tools/subagents.md#models) for how the name is looked up.
 - `tools` decides whether the subagent may start subagents of its own: it may
   when the list is missing or holds `task` (or Claude Code's `agent`), and the

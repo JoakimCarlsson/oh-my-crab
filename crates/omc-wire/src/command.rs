@@ -198,7 +198,7 @@ pub enum Command {
         /// The server to ask.
         server: Server,
     },
-    /// Asks for the model slots, answered with a [`crate::Event::Slots`]: each slot with the model it resolves to, where that comes from, and a suggestion for a slot with no model of its own. Allowed before [`Command::Open`], when the project's file and the conversation's model are not known yet, and while a turn is running.
+    /// Asks for the model slots, answered with a [`crate::Event::Slots`]: each slot with the model it resolves to and where that comes from, and for each provider the reader can use, the model a conversation of it uses, recommended ones included. Allowed before [`Command::Open`], when the project's file and the conversation's model are not known yet, and while a turn is running.
     Slots,
     /// Sets the slot `name` in the file of `scope`: its model and its backups, replacing what that file held for it; a custom name is made. Answered with the slots as they now stand in a [`crate::Event::Slots`], or a [`crate::Event::Failed`], changing nothing, when a name or selector is not valid or the file cannot be written. Applies from the next request.
     SetSlot {
@@ -367,12 +367,12 @@ mod tests {
             set,
             codex,
             Command::ClearSlot {
-                name: "plan".to_owned(),
+                name: "review".to_owned(),
                 scope: SlotScope::Project,
                 provider: None,
             },
             Command::ClearSlot {
-                name: "plan".to_owned(),
+                name: "review".to_owned(),
                 scope: SlotScope::User,
                 provider: Some("claude".to_owned()),
             },
@@ -403,13 +403,15 @@ mod tests {
                 resolved: Some("m".to_owned()),
                 source: crate::SlotSource::Main,
                 inherited: true,
-                suggested: Some("claude-haiku".to_owned()),
                 providers: vec![crate::SlotProvider {
                     provider: "codex".to_owned(),
                     model: Some("gpt-5-mini".to_owned()),
                     backups: Vec::new(),
-                    suggested: None,
+                    resolved: Some("gpt-5-mini".to_owned()),
+                    source: Some(crate::SlotSource::User),
+                    recommended: Some("codex/gpt-6-luna".to_owned()),
                 }],
+                recommended: Some("claude/claude-haiku-5-5".to_owned()),
             }]),
             crate::Event::Presets(vec![crate::PresetInfo {
                 name: "cheap".to_owned(),
@@ -421,7 +423,9 @@ mod tests {
                         provider: "claude".to_owned(),
                         model: Some("claude/haiku".to_owned()),
                         backups: Vec::new(),
-                        suggested: None,
+                        resolved: None,
+                        source: None,
+                        recommended: None,
                     }],
                 }],
                 effort: None,

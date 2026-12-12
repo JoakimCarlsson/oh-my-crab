@@ -388,7 +388,7 @@ impl Tool for AgentSpawn {
                 "prompt": { "type": "string", "description": "Its first, self-contained assignment." },
                 "agent": { "type": "string", "description": "The kind of subagent, as `task` lists them; omit for the default." },
                 "description": { "type": "string", "description": "A few words naming its work, shown to the user." },
-                "model": { "type": "string", "description": "The model it asks instead of its kind's or yours." }
+                "model": { "type": "string", "description": "The model it asks; required unless its kind names one. The cheapest that can do the job, as `task` lists them, or `inherit` for yours." }
             },
             "required": ["name", "prompt"]
         })

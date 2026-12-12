@@ -57,7 +57,7 @@ fn tool(
         models: Models {
             current: "big-1".to_owned(),
             picker,
-            ..Models::default()
+            choices: vec!["`@fast`: small-1".to_owned()],
         },
         registry: Arc::new(Registry::builtin(&dir).unwrap()),
         approvals: deny_all(),
@@ -109,7 +109,7 @@ fn spawned(log: &Log) -> Vec<(String, Option<String>)> {
     log.lock().unwrap().iter().filter_map(found).collect()
 }
 
-/// A definition naming a model runs on it, a call naming one runs on it, a call saying `inherit` runs on the model of the agent starting it whatever the definition names, and so does one where nothing names a model; each spawn says which.
+/// A definition naming a model runs on it, a call naming one runs on it, and a call saying `inherit` runs on the model of the agent starting it whatever the definition names; each spawn says which. A call where nothing names a model is refused with an error telling the agent to pick one, and the description lists the models offered.
 #[tokio::test]
 async fn definitions_and_calls_pick_the_model() {
     let big = Router::new(|_| say("big answered"));
@@ -143,20 +143,28 @@ async fn definitions_and_calls_pick_the_model() {
         .await
         .unwrap();
     assert_eq!(said(&overridden.text), "big answered");
-    let inherited = task.call_as("t4", json!({"task": "w"})).await.unwrap();
-    assert_eq!(said(&inherited.text), "big answered");
+    let unnamed = task
+        .call_as("t4", json!({"task": "w"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unnamed.contains("no model named for the task agent") && unnamed.contains("`@fast`"),
+        "{unnamed}"
+    );
     assert_eq!(small.seen.lock().unwrap().len(), 2);
-    assert_eq!(big.seen.lock().unwrap().len(), 2);
+    assert_eq!(big.seen.lock().unwrap().len(), 1);
     assert_eq!(
         spawned(&log),
         vec![
             ("quick".to_owned(), Some("small-1".to_owned())),
             ("task".to_owned(), Some("small-1".to_owned())),
             ("quick".to_owned(), Some("big-1".to_owned())),
-            ("task".to_owned(), Some("big-1".to_owned())),
         ]
     );
     assert!(task.description().contains("(model: small): answers fast"));
+    assert!(task.description().contains("- `@fast`: small-1"));
+    assert!(task.description().contains("MUST name the `model`"));
 }
 
 /// A model that cannot be found, or any model where none can be picked, is an error the model reads, and nothing runs.
@@ -186,7 +194,7 @@ async fn an_unknown_model_is_an_error_for_the_model() {
     let by_definition = task
         .call_as(
             "t2",
-            json!({"tasks": [{"task": "a"}, {"agent": "quick", "task": "b"}]}),
+            json!({"tasks": [{"task": "a", "model": "inherit"}, {"agent": "quick", "task": "b"}]}),
         )
         .await
         .unwrap_err()
