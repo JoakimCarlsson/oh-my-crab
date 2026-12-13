@@ -1236,7 +1236,7 @@ fn a_restart_keeps_the_sticky_plan() {
 const EASY_SHIFT: &str =
     "{\"reasoning\":1,\"code_generation\":1,\"debugging\":1,\"tool_use\":1,\"shift\":true}";
 
-/// When a new plan would move a long, warm conversation to a weaker drafter, the last plan's drafter answers alone and is remembered, so the next low rating of the same task keeps it; without that, the new plan is taken.
+/// When taking a new plan would cost more than keeping the last drafter, the last plan's drafter answers alone and is remembered, so the next low rating of the same task keeps it; without that, the new plan is taken.
 #[test]
 fn a_held_plan_keeps_the_last_drafter() {
     let policy = shipped().unwrap();
@@ -1259,20 +1259,23 @@ fn a_held_plan_keeps_the_last_drafter() {
     assert_eq!(settle(&easy, false).0.id, "standard.trivial");
 }
 
-/// A conversation that already holds many tokens and was answered a moment ago by the conversation's model stays on it when the next prompt is an unrelated easy one: the small model is not asked, and the client is told the held plan.
-#[tokio::test]
-async fn a_long_warm_conversation_is_not_moved_to_a_small_model() {
+/// A planner reply rating an unrelated piece of routine work, the task shifted.
+const ROUTINE_SHIFT: &str =
+    "{\"reasoning\":3,\"code_generation\":3,\"debugging\":2,\"tool_use\":2,\"shift\":true}";
+
+/// The rule and the solver of the second prompt of a conversation on Opus that already holds many tokens, whose first prompt Opus answered a moment ago after a hard rating, when the planner answers the second with `rating` and the pool also has `other`; and how often `other` was asked. The scratch folder is `name`.
+async fn after_hard_work(name: &str, other: &str, rating: &str) -> (Option<String>, String, usize) {
     let opus = Script::new(&["thought through", "answered"]);
-    let haiku = Script::new(&[]);
-    let fast = Script::new(&[HARD_THINKING, EASY_SHIFT]);
+    let cheaper = Script::new(&[]);
+    let fast = Script::new(&[HARD_THINKING, rating]);
     let (mut turn, _shared, mut events) = opened(
-        "held",
+        name,
         Level::Standard,
         "claude-opus-5-5",
         &[(slots::FAST, "fast")],
         &[
             ("claude-opus-5-5", &opus),
-            ("claude-haiku-5-5", &haiku),
+            (other, &cheaper),
             ("fast", &fast),
         ],
     );
@@ -1296,17 +1299,30 @@ async fn a_long_warm_conversation_is_not_moved_to_a_small_model() {
     };
     let (rule, _, _, _) = labels(&mut events);
     assert_eq!(rule.as_deref(), Some("standard.hard-reasoning"));
-    let Ended::Done(history) = again
-        .run(Job::Prompt("what does HTTP 404 mean?".into(), Vec::new()))
+    let Ended::Done(_) = again
+        .run(Job::Prompt("something else entirely".into(), Vec::new()))
         .await
     else {
         panic!("the turn failed");
     };
-    assert_eq!(last_reply(&history), "answered");
-    assert_eq!(haiku.asked(), 0);
-    let (rule, _, sticky, legs) = labels(&mut events);
-    assert_eq!((rule.as_deref(), sticky), (Some(HELD_RULE), true));
-    assert_eq!(states(&legs), [("solver", "claude-opus-5-5", "done")]);
+    let (rule, _, _, legs) = labels(&mut events);
+    (rule, legs[0].model.clone(), cheaper.asked())
+}
+
+/// A long, warm conversation moves to the small model for light work, since sending it the history fresh costs less than the strong model reading it from its cache.
+#[tokio::test]
+async fn light_work_after_hard_work_moves_to_the_small_model() {
+    let (rule, solver, asked) = after_hard_work("moved", "claude-haiku-5-5", EASY_SHIFT).await;
+    assert_eq!(rule.as_deref(), Some("standard.trivial"));
+    assert_eq!((solver.as_str(), asked), ("claude-haiku-5-5", 1));
+}
+
+/// A long, warm conversation is not moved to a mid model for a few requests of routine work, since sending it the history fresh costs more than the strong model reading it from its cache: the last drafter answers alone and the client is told the held plan.
+#[tokio::test]
+async fn a_switch_that_costs_more_is_held_back() {
+    let (rule, solver, asked) = after_hard_work("held", "claude-sonnet-5-5", ROUTINE_SHIFT).await;
+    assert_eq!(rule.as_deref(), Some(HELD_RULE));
+    assert_eq!((solver.as_str(), asked), ("claude-opus-5-5", 0));
 }
 
 /// Each model's recent outcomes are saved after each one, the latest ten of each, without leaving a temporary file, and read back by a memory loaded from the same file.

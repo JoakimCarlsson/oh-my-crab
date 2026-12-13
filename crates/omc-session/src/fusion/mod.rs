@@ -1,6 +1,6 @@
 //! Fusion: answering a prompt with several models working together inside one turn.
 //!
-//! With the `fusion` setting on, a planner (the `fast` slot's model, else the conversation's) first rates what the prompt needs of a model, shown the last few requests, the answer before this prompt and the previous plan's rule, and says whether the task shifted; within a task a rating that falls never moves the work to a weaker model. The level's rules in the policy table turn the ratings into a plan: a pattern, and for each role a tier of model and the effort it thinks at. Roles are staffed from the conversation provider's pool by tier ([`crate::recommended`]); the root is the conversation's own model, and a `routine` or `review` slot the reader set pins the drafter, or the judge and first critic. A plan is kept from one prompt to the next unless the task shifted or a rating rose by two or more; a long conversation whose cache is still warm never moves to a weaker drafter, since that sends its whole history uncached to save little, and its last drafter answers alone instead. And every model is checked before it is given a role: one that cannot be used or fails half its recent requests is replaced by the next of its tier, else the plan falls back to one healthy model.
+//! With the `fusion` setting on, a planner (the `fast` slot's model, else the conversation's) first rates what the prompt needs of a model, shown the last few requests, the answer before this prompt and the previous plan's rule, and says whether the task shifted; within a task a rating that falls never moves the work to a weaker model. The level's rules in the policy table turn the ratings into a plan: a pattern, and for each role a tier of model and the effort it thinks at. Roles are staffed from the conversation provider's pool by tier ([`crate::recommended`]); the root is the conversation's own model, and a `routine` or `review` slot the reader set pins the drafter, or the judge and first critic. A plan is kept from one prompt to the next unless the task shifted or a rating rose by two or more; a long conversation whose cache is still warm moves to a weaker drafter only when that costs less: the weaker model is sent the whole history uncached, so when its price for that is above what the last drafter pays to read it from its cache over the turn's expected requests, the last drafter answers alone instead. And every model is checked before it is given a role: one that cannot be used or fails half its recent requests is replaced by the next of its tier, else the plan falls back to one healthy model.
 //!
 //! - Single: one model runs the turn.
 //! - Cascade: the drafter runs the turn; a tool-less judge scores the request, the diff of the turn's file changes and the final answer, and a score below [`ACCEPTED`] has the repairer go on in the same turn to repair it.
@@ -72,7 +72,7 @@ const RECENT_CHARS: usize = 600;
 /// The most characters of the answer before the request the planner is shown.
 const LAST_ANSWER_CHARS: usize = 1_500;
 
-/// How many tokens the conversation must hold for a move to a weaker model to be held back while its cache is warm: above what a new conversation's first request sends.
+/// How many tokens the conversation must hold for a move to a weaker model to be weighed against its cost while its cache is warm: above what a new conversation's first request sends.
 const LONG_CONTEXT: u64 = 30_000;
 
 /// What starts the messages Fusion adds to a turn to have a model repair or revise, which are not the reader's requests.
@@ -427,11 +427,29 @@ async fn plan(
     let hold = previous.as_ref().is_some_and(|last| {
         memory.warm()
             && context_tokens(history) >= LONG_CONTEXT
-            && bench.staff(chosen).drafter.tier < bench.staff(&last.rule).drafter.tier
+            && switch_costs_more(
+                &bench.staff(&last.rule).drafter,
+                &bench.staff(chosen).drafter,
+                rating.scores.tool_use,
+            )
     });
     let settled = memory.settle(chosen, &rating, level, &root.name, hold);
     picker.shared.save_fact(PLAN_FACT, &memory.saved());
     settled
+}
+
+/// Whether moving a conversation whose cache is warm from the drafter `kept` to the weaker drafter `chosen` costs more for its history than staying, over the requests a turn rated `tool_use` is expected to take, two for the lowest rating and twice as many for each step above it: `kept` reads the history from its cache each time, while `chosen` writes it to its cache once and reads it after. False when `chosen` is not of a lower tier, or a price is not known.
+fn switch_costs_more(kept: &Seat, chosen: &Seat, tool_use: u8) -> bool {
+    if chosen.tier >= kept.tier {
+        return false;
+    }
+    let staying = omc_providers::pricing(kept.provider, &kept.id);
+    let moving = omc_providers::pricing(chosen.provider, &chosen.id);
+    let (Some(staying), Some(moving)) = (staying, moving) else {
+        return false;
+    };
+    let requests = f64::from(1u32 << tool_use.min(policy::HIGHEST));
+    requests * staying.cache_read < moving.cache_write + (requests - 1.0) * moving.cache_read
 }
 
 /// How many tokens the conversation of `history` held at its last request, with that request's reply, as the provider counted them; zero when no request was counted since the last compaction, after which the cache holds nothing of it.

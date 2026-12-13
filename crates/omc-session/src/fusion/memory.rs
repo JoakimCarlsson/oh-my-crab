@@ -235,7 +235,7 @@ impl Memory {
 
     /// The plan to answer with when the table chose `chosen` for `rating` at `level` for the conversation's model `root`, and whether the last plan or its drafter is kept.
     ///
-    /// The last plan is kept when it was made at the same level for the same model, `chosen` differs from it, the task did not shift and no need's score rose by [`ROSE`] or more, so a request of the same task rated lower never replaces the plan. Otherwise, when `hold` says that `chosen` would move a long conversation with a warm cache to a weaker drafter, the last plan's drafter answers alone, labelled [`HELD_RULE`], and that is remembered. Otherwise `chosen` is taken and remembered.
+    /// The last plan is kept when it was made at the same level for the same model, `chosen` differs from it, the task did not shift and no need's score rose by [`ROSE`] or more, so a request of the same task rated lower never replaces the plan. Otherwise, when `hold` says that moving a long conversation with a warm cache to the weaker drafter of `chosen` would cost more than staying, the last plan's drafter answers alone, labelled [`HELD_RULE`], and that is remembered. Otherwise `chosen` is taken and remembered.
     pub(crate) fn settle(
         &self,
         chosen: &Rule,

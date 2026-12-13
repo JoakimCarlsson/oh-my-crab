@@ -129,13 +129,20 @@ keeps its plan for the next closely related prompt. A saved plan whose rule
 the policy table no longer has is dropped.
 
 Switching models has a price: a provider bills a conversation it holds in
-its cache at about a tenth of what the same history costs a model that has
-not seen it. So while the conversation holds 30,000 tokens or more and its
-last leg ended within five minutes, a new plan whose drafter is of a lower
-tier than the last one's is not taken, even when the task shifted: the last
-drafter answers alone, told as the rule `cache.held` with `sticky`. A move to
-a stronger drafter is always taken, and after a compaction or five idle
-minutes, when the cache holds nothing to lose, the plan moves freely.
+its cache at a fraction of what the same history costs a model that has not
+seen it. So while the conversation holds 30,000 tokens or more and its last
+leg ended within five minutes, a new plan whose drafter is of a lower tier
+than the last one's is taken only when it is cheaper at the models' list
+prices: the last drafter reading the history from its cache on each request
+is weighed against the new one writing it once and reading it after, over
+the requests the turn is expected to take (two when `tool_use` is rated 1,
+doubling with each step up to 32). Light work after hard work therefore
+moves to a small model, whose price for the whole history is below the
+strong model's cached read, while a few requests of routine work stay: the
+last drafter answers alone, told as the rule `cache.held` with `sticky`. A
+move to a stronger drafter is always taken, a model without a known price is
+never held for, and after a compaction or five idle minutes, when the cache
+holds nothing to lose, the plan moves freely.
 
 ### Health
 

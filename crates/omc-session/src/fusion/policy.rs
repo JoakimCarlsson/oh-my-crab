@@ -26,7 +26,7 @@ pub(crate) const HIGHEST: u8 = 5;
 /// The id of the plan made when the planner cannot be asked or read.
 pub(crate) const FALLBACK_RULE: &str = "fallback.root";
 
-/// The id of the plan made when a long conversation whose cache is warm would otherwise move to a weaker model: the model that drafted the last prompt, alone.
+/// The id of the plan made when moving a long conversation whose cache is warm to a weaker model would cost more than staying: the model that drafted the last prompt, alone.
 pub(crate) const HELD_RULE: &str = "cache.held";
 
 /// What a request may need of a model, each rated from [`LOWEST`] to [`HIGHEST`].
