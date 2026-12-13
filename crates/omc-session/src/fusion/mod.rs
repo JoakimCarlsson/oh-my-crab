@@ -45,9 +45,6 @@ const PLAN_WAIT: Duration = Duration::from_secs(60);
 /// The longest a judge or a critic is waited for before the draft is accepted without it.
 const REVIEW_WAIT: Duration = Duration::from_secs(300);
 
-/// The longest one leg that runs the turn with tools may take before it is failed.
-const TURN_WAIT: Duration = Duration::from_secs(60 * 60);
-
 /// The most characters of the turn's diff a reviewer is shown.
 const DIFF_CHARS: usize = 60_000;
 
@@ -471,20 +468,13 @@ async fn asker(picker: &SessionPicker, seat: &Seat) -> Result<Arc<dyn ChatModel>
         .map(|(_, _, picked)| picked.model)
 }
 
-/// Runs `job` as one leg on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given; a leg that runs past [`TURN_WAIT`] fails.
+/// Runs `job` as one leg on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given. A leg is never cut off by time: it runs until it ends or the reader stops it.
 async fn leg(turn: &Turn, seat: &Seat, job: Job, effort: Option<Effort>) -> Ended {
     let mut leg = turn.clone();
     leg.provider = seat.provider;
     leg.model.clone_from(&seat.id);
     leg.leg.effort = effort;
-    match tokio::time::timeout(TURN_WAIT, leg.run_alone(job)).await {
-        Ok(ended) => ended,
-        Err(_) => Ended::Failed(format!(
-            "{} took longer than {} minutes",
-            seat.name,
-            TURN_WAIT.as_secs() / 60
-        )),
-    }
+    leg.run_alone(job).await
 }
 
 /// Runs `job` as the leg keyed `key` of `board` on the model of `seat` at its effort, from `turn` as it stands, telling the client the leg as it goes and recording how the model's request went.

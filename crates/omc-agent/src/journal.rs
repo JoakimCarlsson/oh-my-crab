@@ -1390,7 +1390,7 @@ fn stopped_results(
 }
 
 /// The failed results that close the tool calls of `last`, when it is a reply whose calls were left running, each saying [`INTERRUPTED_CALL`]; nothing otherwise.
-fn close_calls(last: Option<&Message>) -> Option<Message> {
+pub(crate) fn close_calls(last: Option<&Message>) -> Option<Message> {
     let Some(Message::Assistant(reply)) = last else {
         return None;
     };
