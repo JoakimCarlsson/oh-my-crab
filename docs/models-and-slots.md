@@ -201,12 +201,6 @@ model.
 Each plan and every change of a leg is reported with a
 [`Fusion`](wire-protocol.md#fusion) event.
 
-On ten tasks of the [benchmark](benchmark.md), two runs each, with Opus 5.5
-as the conversation's model, Sonnet 5.5 as `routine`, Haiku 5.5 as `fast` and
-Codex `gpt-6.2-sol` as `review`, every run passed at every level. At list
-prices Opus alone cost $1.69, `standard` $0.93 and `high` $1.45; the median
-run took 10.0, 8.3 and 18.5 seconds.
-
 ## `@name`
 
 Wherever a model is named, `@name` names the model of the slot `name`:
