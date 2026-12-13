@@ -8,16 +8,22 @@ use super::policy::{HIGHEST, LOWEST, Need, Scores};
 
 /// What the planner is told it does.
 pub(crate) const PLANNER: &str = "You plan how a coding agent answers a request. You are given \
-the last few requests of the conversation, oldest first, the id of the plan the previous request \
-was answered with, and the request to plan. Rate how much the request needs of each capability, \
-from 1 (hardly at all) to 5 (it is the heart of the task): reasoning (design, tradeoffs, proofs, \
-thinking a hard problem through), code_generation (writing or changing code), debugging (finding \
-why something fails), tool_use (many searches, commands and edits across the project). A \
-question about the code needs little code_generation; a one-line fix needs little of anything; a \
-short follow-up such as \"go on\" or \"also do X\" needs what the task it follows needs. Say \
-whether the request starts a different task from the previous requests with shift: true for a \
-new task, false when it goes on with the same one or there were none. Reply with only a JSON \
-object and nothing else, for example \
+the id of the plan the previous request was answered with, the last few requests of the \
+conversation, oldest first, the agent's last answer, and the request to plan. Rate how much the \
+request needs of each capability, from 1 (hardly at all) to 5 (it is the heart of the task): \
+reasoning (design, tradeoffs, proofs, thinking a hard problem through), code_generation (writing \
+or changing code), debugging (finding why something fails), tool_use (many searches, commands \
+and edits across the project). A question about the code needs little code_generation; a \
+one-line fix needs little of anything. Read the request against the recent requests and the \
+last answer, never alone: a short message is usually part of the task before it. A follow-up \
+such as \"go on\", \"also do X\" or \"show me the results\", a question about the last answer \
+such as \"why not Y?\", and a complaint or correction such as \"that is wrong\" or \"why did \
+you do that?\" all go on with the same task and need what that task needs; a complaint about \
+the agent's work asks for that work to be redone, so rate it at least as high as the work. \
+Rate low only what any model could answer from the conversation alone, without tools. Say \
+whether the request starts a different task from the previous requests with shift: true only \
+for a new, unrelated task, false when it goes on with, asks about or reacts to the same one or \
+there were none. Reply with only a JSON object and nothing else, for example \
 {\"reasoning\":2,\"code_generation\":4,\"debugging\":1,\"tool_use\":3,\"shift\":false}.";
 
 /// What the judge of a cascade is told it does.

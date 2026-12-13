@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use omc_context::{Discovered, Locations};
 use omc_providers::{
-    ChatModel, Effort, Message, Provider, ProviderError, REFUSAL, Reply, Request, Sink, ToolCall,
+    ChatModel, Effort, Message, Provider, ProviderError, REFUSAL, Reply, Request, Sink, Tokens,
+    ToolCall,
 };
 use omc_tools::Registry;
 use omc_wire::{Event, FusionLeg, SlotScope};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::memory::Memory;
-use super::policy::{Part, Pattern, Policy, Rank, Rule, Scores, shipped};
+use super::policy::{HELD_RULE, Part, Pattern, Policy, Rank, Rule, Scores, shipped};
 use super::replies::{CRITIC, Critique, JUDGE, Rating, critiqued, judged, planned, rated};
 use super::staff::{Bench, DEGRADED_RULE, Seat};
 use super::{ACCEPTED, Level};
@@ -531,7 +532,7 @@ fn user_slots_pin_roles() {
     assert_eq!(max_critics(&bench)[0], "my-reviewer");
 }
 
-/// The last plan is kept when the ratings jitter by less than two and the task did not shift, and replaced when the task shifts, a rating moves by two, or the level changes.
+/// The last plan is kept when the task did not shift and no rating rose by two, however far the ratings fell, and replaced when the task shifts, a rating rises by two, or the level changes.
 #[test]
 fn plans_stick_until_the_task_changes() {
     let policy = shipped().unwrap();
@@ -547,7 +548,7 @@ fn plans_stick_until_the_task_changes() {
     };
     let settle = |rating: Rating, level: Level| {
         let chosen = policy.choose(level, &rating.scores).unwrap();
-        let (rule, sticky) = memory.settle(chosen, &rating, level, "m");
+        let (rule, sticky) = memory.settle(chosen, &rating, level, "m", false);
         (rule.id, sticky)
     };
     assert_eq!(
@@ -565,6 +566,10 @@ fn plans_stick_until_the_task_changes() {
     assert_eq!(
         settle(rating(5, false), Level::High),
         ("high.reasoning-critique".to_owned(), false)
+    );
+    assert_eq!(
+        settle(rating(1, false), Level::High),
+        ("high.reasoning-critique".to_owned(), true)
     );
     assert_eq!(
         settle(rating(5, false), Level::Max),
@@ -1023,7 +1028,7 @@ const JITTER: &str =
 /// A critic's reply that finds nothing.
 const CLEAN: &str = "{\"blocking\":[],\"non_blocking\":[]}";
 
-/// The planner is shown the reader's last requests, cut short and without Fusion's own notices, and the previous plan's rule; a second prompt rated a little differently keeps the first plan and is told as sticky.
+/// The planner is shown the reader's last requests, cut short and without Fusion's own notices, the last answer and the previous plan's rule; a second prompt rated a little differently keeps the first plan and is told as sticky.
 #[tokio::test]
 async fn the_planner_is_shown_recent_requests_and_the_previous_plan() {
     let models = Models {
@@ -1058,6 +1063,11 @@ async fn the_planner_is_shown_recent_requests_and_the_previous_plan() {
         shown[0]
     );
     assert!(!shown[0].contains("not a request"), "{}", shown[0]);
+    assert!(
+        shown[0].contains("<last-answer>\nok\n</last-answer>"),
+        "{}",
+        shown[0]
+    );
     assert!(shown[0].contains(" (cut)") && !shown[0].contains(&"y".repeat(601)));
     assert!(shown[0].contains("<request>\ndesign it\n</request>"));
     let (rule, level, sticky, _) = labels(&mut events);
@@ -1193,7 +1203,7 @@ fn a_restart_keeps_the_sticky_plan() {
         let memory = Memory::default();
         let first = rating(4);
         let chosen = policy.choose(Level::High, &first.scores).unwrap();
-        memory.settle(chosen, &first, Level::High, "m");
+        memory.settle(chosen, &first, Level::High, "m", false);
         journal
             .save_fact(super::PLAN_FACT, &memory.saved())
             .unwrap();
@@ -1208,7 +1218,7 @@ fn a_restart_keeps_the_sticky_plan() {
     assert_eq!(kept.scores.reasoning, 4);
     let next = rating(3);
     let chosen = policy.choose(Level::High, &next.scores).unwrap();
-    let (rule, sticky) = memory.settle(chosen, &next, Level::High, "m");
+    let (rule, sticky) = memory.settle(chosen, &next, Level::High, "m", false);
     assert_eq!(
         (rule.id.as_str(), sticky),
         ("high.reasoning-critique", true)
@@ -1220,6 +1230,83 @@ fn a_restart_keeps_the_sticky_plan() {
         "scores": kept.scores,
     })));
     assert!(memory.last().is_none());
+}
+
+/// A planner reply rating everything low and saying the task shifted, as an unrelated easy question is rated.
+const EASY_SHIFT: &str =
+    "{\"reasoning\":1,\"code_generation\":1,\"debugging\":1,\"tool_use\":1,\"shift\":true}";
+
+/// When a new plan would move a long, warm conversation to a weaker drafter, the last plan's drafter answers alone and is remembered, so the next low rating of the same task keeps it; without that, the new plan is taken.
+#[test]
+fn a_held_plan_keeps_the_last_drafter() {
+    let policy = shipped().unwrap();
+    let memory = Memory::default();
+    let hard = rated(HARD_THINKING).unwrap();
+    let easy = rated(EASY_SHIFT).unwrap();
+    let settle = |rating: &Rating, hold: bool| {
+        let chosen = policy.choose(Level::Standard, &rating.scores).unwrap();
+        memory.settle(chosen, rating, Level::Standard, "m", hold)
+    };
+    assert_eq!(settle(&hard, true).0.id, "standard.hard-reasoning");
+    let (held, sticky) = settle(&easy, true);
+    assert_eq!((held.id.as_str(), sticky), (HELD_RULE, true));
+    assert_eq!(held.drafter, Part::new(Rank::Root, None));
+    let again = Rating {
+        shift: false,
+        ..easy
+    };
+    assert_eq!(settle(&again, false).0.id, HELD_RULE);
+    assert_eq!(settle(&easy, false).0.id, "standard.trivial");
+}
+
+/// A conversation that already holds many tokens and was answered a moment ago by the conversation's model stays on it when the next prompt is an unrelated easy one: the small model is not asked, and the client is told the held plan.
+#[tokio::test]
+async fn a_long_warm_conversation_is_not_moved_to_a_small_model() {
+    let opus = Script::new(&["thought through", "answered"]);
+    let haiku = Script::new(&[]);
+    let fast = Script::new(&[HARD_THINKING, EASY_SHIFT]);
+    let (mut turn, _shared, mut events) = opened(
+        "held",
+        Level::Standard,
+        "claude-opus-5-5",
+        &[(slots::FAST, "fast")],
+        &[
+            ("claude-opus-5-5", &opus),
+            ("claude-haiku-5-5", &haiku),
+            ("fast", &fast),
+        ],
+    );
+    turn.history = vec![
+        Message::User("design the cache".into()),
+        Message::Assistant(Reply {
+            text: "designed".into(),
+            tokens: Some(Tokens {
+                cache_read: 120_000,
+                ..Tokens::default()
+            }),
+            ..Reply::default()
+        }),
+    ];
+    let again = turn.clone();
+    let Ended::Done(_) = turn
+        .run(Job::Prompt("now prove it correct".into(), Vec::new()))
+        .await
+    else {
+        panic!("the turn failed");
+    };
+    let (rule, _, _, _) = labels(&mut events);
+    assert_eq!(rule.as_deref(), Some("standard.hard-reasoning"));
+    let Ended::Done(history) = again
+        .run(Job::Prompt("what does HTTP 404 mean?".into(), Vec::new()))
+        .await
+    else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "answered");
+    assert_eq!(haiku.asked(), 0);
+    let (rule, _, sticky, legs) = labels(&mut events);
+    assert_eq!((rule.as_deref(), sticky), (Some(HELD_RULE), true));
+    assert_eq!(states(&legs), [("solver", "claude-opus-5-5", "done")]);
 }
 
 /// Each model's recent outcomes are saved after each one, the latest ten of each, without leaving a temporary file, and read back by a memory loaded from the same file.

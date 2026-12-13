@@ -26,6 +26,9 @@ pub(crate) const HIGHEST: u8 = 5;
 /// The id of the plan made when the planner cannot be asked or read.
 pub(crate) const FALLBACK_RULE: &str = "fallback.root";
 
+/// The id of the plan made when a long conversation whose cache is warm would otherwise move to a weaker model: the model that drafted the last prompt, alone.
+pub(crate) const HELD_RULE: &str = "cache.held";
+
 /// What a request may need of a model, each rated from [`LOWEST`] to [`HIGHEST`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,12 +168,17 @@ pub(crate) struct Rule {
 impl Rule {
     /// The plan made when nothing else can be: the conversation's own model alone, at its own effort, labelled `id`.
     pub(crate) fn single_root(id: &str) -> Self {
+        Self::single(id, Part::new(Rank::Root, None))
+    }
+
+    /// The plan of one model alone: `drafter` answers, labelled `id`.
+    pub(crate) fn single(id: &str, drafter: Part) -> Self {
         Self {
             id: id.to_owned(),
             at_least: BTreeMap::new(),
             at_most: BTreeMap::new(),
             pattern: Pattern::Single,
-            drafter: Part::new(Rank::Root, None),
+            drafter,
             judge: None,
             repairer: None,
             critics: Vec::new(),
@@ -390,11 +398,11 @@ impl Scores {
         }
     }
 
-    /// The most any need's score moved from `other` to these.
-    pub(crate) fn moved(&self, other: &Scores) -> u8 {
+    /// The most any need's score rose from `other` to these; zero when none rose.
+    pub(crate) fn rose(&self, other: &Scores) -> u8 {
         Need::ALL
             .into_iter()
-            .map(|need| self.of(need).abs_diff(other.of(need)))
+            .map(|need| self.of(need).saturating_sub(other.of(need)))
             .max()
             .unwrap_or(0)
     }

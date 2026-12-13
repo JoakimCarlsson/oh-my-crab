@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::Level;
-use super::policy::{self, Policy, Rule, Scores};
+use super::policy::{self, HELD_RULE, Policy, Rule, Scores};
 use super::replies::Rating;
 
 /// How many of a model's latest outcomes its error rate is taken over.
@@ -19,8 +19,11 @@ const MIN_OUTCOMES: usize = 2;
 /// The error rate at and above which a model is not given a role.
 pub(crate) const SICK_RATE: f64 = 0.5;
 
-/// The least a need's score must move from the kept plan's for a new plan to replace it without a shift of task.
-const MOVED: u8 = 2;
+/// The least a need's score must rise above the kept plan's for a new plan to replace it without a shift of task.
+const ROSE: u8 = 2;
+
+/// How long, in seconds, after a leg's last request the provider still holds the conversation in its cache.
+const CACHE_WARM: u64 = 5 * 60;
 
 /// The name of the file that replaces the shipped table, in the user's config folder and in a project's `.oh-my-crab` folder.
 const POLICY_FILE: &str = "fusion-policy.json";
@@ -80,6 +83,8 @@ pub(crate) struct Memory {
     outcomes: Mutex<HashMap<String, VecDeque<Outcome>>>,
     /// The file the outcomes are saved to after each new one; nothing keeps them in memory only.
     health: Mutex<Option<PathBuf>>,
+    /// When the last leg that ran a turn ended, in seconds since the Unix epoch; nothing before the first.
+    touched: Mutex<Option<u64>>,
 }
 
 /// The time now, in seconds since the Unix epoch.
@@ -215,31 +220,49 @@ impl Memory {
         *self.health.lock().unwrap_or_else(|held| held.into_inner()) = Some(path);
     }
 
-    /// The plan to answer with when the table chose `chosen` for `rating` at `level` for the conversation's model `root`, and whether it is the last plan kept: the last plan is kept when it was made at the same level for the same model, `chosen` differs from it, the task did not shift and no need's score moved by [`MOVED`] or more; otherwise `chosen` is taken and remembered.
+    /// Notes that a leg running a turn of the conversation ended now, which is when the provider's cache of it was last written.
+    pub(crate) fn touch(&self) {
+        *self.touched.lock().unwrap_or_else(|held| held.into_inner()) = Some(now());
+    }
+
+    /// Whether the provider still holds the conversation in its cache: a leg ended no more than [`CACHE_WARM`] seconds ago.
+    pub(crate) fn warm(&self) -> bool {
+        self.touched
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .is_some_and(|at| now().saturating_sub(at) <= CACHE_WARM)
+    }
+
+    /// The plan to answer with when the table chose `chosen` for `rating` at `level` for the conversation's model `root`, and whether the last plan or its drafter is kept.
+    ///
+    /// The last plan is kept when it was made at the same level for the same model, `chosen` differs from it, the task did not shift and no need's score rose by [`ROSE`] or more, so a request of the same task rated lower never replaces the plan. Otherwise, when `hold` says that `chosen` would move a long conversation with a warm cache to a weaker drafter, the last plan's drafter answers alone, labelled [`HELD_RULE`], and that is remembered. Otherwise `chosen` is taken and remembered.
     pub(crate) fn settle(
         &self,
         chosen: &Rule,
         rating: &Rating,
         level: Level,
         root: &str,
+        hold: bool,
     ) -> (Rule, bool) {
         let mut last = self.last.lock().unwrap_or_else(|held| held.into_inner());
-        if let Some(kept) = last.as_ref()
-            && kept.level == level
-            && kept.root == root
-            && kept.rule.id != chosen.id
-            && !rating.shift
-            && rating.scores.moved(&kept.scores) < MOVED
-        {
-            return (kept.rule.clone(), true);
-        }
+        let kept = last
+            .as_ref()
+            .filter(|kept| kept.level == level && kept.root == root);
+        let sticks = kept.is_some_and(|kept| {
+            kept.rule.id != chosen.id && !rating.shift && rating.scores.rose(&kept.scores) < ROSE
+        });
+        let (rule, sticky) = match kept {
+            Some(kept) if sticks => return (kept.rule.clone(), true),
+            Some(kept) if hold => (Rule::single(HELD_RULE, kept.rule.drafter.clone()), true),
+            _ => (chosen.clone(), false),
+        };
         *last = Some(Last {
-            rule: chosen.clone(),
+            rule: rule.clone(),
             scores: rating.scores,
             level,
             root: root.to_owned(),
         });
-        (chosen.clone(), false)
+        (rule, sticky)
     }
 
     /// Records that a request to the model named `name` went through, or failed when `ok` is false, keeping only the latest [`WINDOW`], and saves the outcomes to the health file when there is one.

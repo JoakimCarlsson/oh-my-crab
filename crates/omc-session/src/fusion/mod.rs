@@ -1,6 +1,6 @@
 //! Fusion: answering a prompt with several models working together inside one turn.
 //!
-//! With the `fusion` setting on, a planner (the `fast` slot's model, else the conversation's) first rates what the prompt needs of a model, shown the last few requests and the previous plan's rule, and says whether the task shifted. The level's rules in the policy table turn the ratings into a plan: a pattern, and for each role a tier of model and the effort it thinks at. Roles are staffed from the conversation provider's pool by tier ([`crate::recommended`]); the root is the conversation's own model, and a `routine` or `review` slot the reader set pins the drafter, or the judge and first critic. A plan is kept from one prompt to the next unless the task shifted or a rating moved by two or more, and every model is checked before it is given a role: one that cannot be used or fails half its recent requests is replaced by the next of its tier, else the plan falls back to one healthy model.
+//! With the `fusion` setting on, a planner (the `fast` slot's model, else the conversation's) first rates what the prompt needs of a model, shown the last few requests, the answer before this prompt and the previous plan's rule, and says whether the task shifted; within a task a rating that falls never moves the work to a weaker model. The level's rules in the policy table turn the ratings into a plan: a pattern, and for each role a tier of model and the effort it thinks at. Roles are staffed from the conversation provider's pool by tier ([`crate::recommended`]); the root is the conversation's own model, and a `routine` or `review` slot the reader set pins the drafter, or the judge and first critic. A plan is kept from one prompt to the next unless the task shifted or a rating rose by two or more; a long conversation whose cache is still warm never moves to a weaker drafter, since that sends its whole history uncached to save little, and its last drafter answers alone instead. And every model is checked before it is given a role: one that cannot be used or fails half its recent requests is replaced by the next of its tier, else the plan falls back to one healthy model.
 //!
 //! - Single: one model runs the turn.
 //! - Cascade: the drafter runs the turn; a tool-less judge scores the request, the diff of the turn's file changes and the final answer, and a score below [`ACCEPTED`] has the repairer go on in the same turn to repair it.
@@ -68,6 +68,12 @@ const RECENT: usize = 3;
 
 /// The most characters of each earlier request the planner is shown.
 const RECENT_CHARS: usize = 600;
+
+/// The most characters of the answer before the request the planner is shown.
+const LAST_ANSWER_CHARS: usize = 1_500;
+
+/// How many tokens the conversation must hold for a move to a weaker model to be held back while its cache is warm: above what a new conversation's first request sends.
+const LONG_CONTEXT: u64 = 30_000;
 
 /// What starts the messages Fusion adds to a turn to have a model repair or revise, which are not the reader's requests.
 const REVIEW_TAG: &str = "<fusion-review>";
@@ -251,7 +257,7 @@ pub(crate) async fn answer(turn: Turn, job: Job) -> Ended {
         effort: turn.shared.effort_now(),
     };
     let bench = bench(&picker, &turn).await;
-    let (rule, sticky) = plan(&picker, &bench.root, level, &request, &turn.history).await;
+    let (rule, sticky) = plan(&picker, &bench, level, &request, &turn.history).await;
     let crew = bench.staff(&rule);
     let label = Label {
         rule: crew.rule.clone(),
@@ -374,14 +380,15 @@ fn usable(shared: &Shared, _own: Provider, seat: &Seat) -> bool {
         .contains_key(&seat.id)
 }
 
-/// The plan `level` makes for `request` after `history`, rated by the `fast` slot's model, else by `root`, and whether it is the previous prompt's plan kept; the root model alone when the rating cannot be had or read.
+/// The plan `level` makes for `request` after `history`, rated by the `fast` slot's model, else by the root model of `bench`, and whether it is the previous prompt's plan, or its drafter, kept; the root model alone when the rating cannot be had or read.
 async fn plan(
     picker: &SessionPicker,
-    root: &Seat,
+    bench: &Bench,
     level: Level,
     request: &str,
     history: &[Message],
 ) -> (Rule, bool) {
+    let root = &bench.root;
     let memory = &picker.shared.fusion_memory;
     let alone = || (Rule::single_root(FALLBACK_RULE), false);
     let Ok(policy) = memory.policy() else {
@@ -417,12 +424,30 @@ async fn plan(
     let Some(chosen) = policy.choose(level, &rating.scores) else {
         return alone();
     };
-    let settled = memory.settle(chosen, &rating, level, &root.name);
+    let hold = previous.as_ref().is_some_and(|last| {
+        memory.warm()
+            && context_tokens(history) >= LONG_CONTEXT
+            && bench.staff(chosen).drafter.tier < bench.staff(&last.rule).drafter.tier
+    });
+    let settled = memory.settle(chosen, &rating, level, &root.name, hold);
     picker.shared.save_fact(PLAN_FACT, &memory.saved());
     settled
 }
 
-/// What the planner is shown: the id of the previous plan, or `none`, the reader's last [`RECENT`] requests in `history` before this one, oldest first and each cut to [`RECENT_CHARS`] characters, and `request`.
+/// How many tokens the conversation of `history` held at its last request, with that request's reply, as the provider counted them; zero when no request was counted since the last compaction, after which the cache holds nothing of it.
+fn context_tokens(history: &[Message]) -> u64 {
+    history
+        .iter()
+        .rev()
+        .take_while(|message| !matches!(message, Message::Compaction(_)))
+        .find_map(|message| match message {
+            Message::Assistant(reply) => reply.tokens,
+            _ => None,
+        })
+        .map_or(0, |tokens| tokens.context() + tokens.output)
+}
+
+/// What the planner is shown: the id of the previous plan, or `none`, the reader's last [`RECENT`] requests in `history` before this one, oldest first and each cut to [`RECENT_CHARS`] characters, the last answer in `history` cut to [`LAST_ANSWER_CHARS`] characters, and `request`.
 fn rater_input(request: &str, history: &[Message], previous: Option<&str>) -> String {
     let mut recent: Vec<String> = history
         .iter()
@@ -440,8 +465,18 @@ fn rater_input(request: &str, history: &[Message], previous: Option<&str>) -> St
     } else {
         recent.join("\n")
     };
+    let answer = history
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::Assistant(reply) if !reply.text.trim().is_empty() => {
+                Some(clip(reply.text.trim(), LAST_ANSWER_CHARS))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "(none)".to_owned());
     format!(
-        "<previous-plan>{}</previous-plan>\n\n<recent-requests>\n{recent}\n</recent-requests>\n\n<request>\n{}\n</request>",
+        "<previous-plan>{}</previous-plan>\n\n<recent-requests>\n{recent}\n</recent-requests>\n\n<last-answer>\n{answer}\n</last-answer>\n\n<request>\n{}\n</request>",
         previous.unwrap_or("none"),
         request.trim()
     )
@@ -468,13 +503,15 @@ async fn asker(picker: &SessionPicker, seat: &Seat) -> Result<Arc<dyn ChatModel>
         .map(|(_, _, picked)| picked.model)
 }
 
-/// Runs `job` as one leg on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given. A leg is never cut off by time: it runs until it ends or the reader stops it.
+/// Runs `job` as one leg on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given, and notes when it ended. A leg is never cut off by time: it runs until it ends or the reader stops it.
 async fn leg(turn: &Turn, seat: &Seat, job: Job, effort: Option<Effort>) -> Ended {
     let mut leg = turn.clone();
     leg.provider = seat.provider;
     leg.model.clone_from(&seat.id);
     leg.leg.effort = effort;
-    leg.run_alone(job).await
+    let ended = leg.run_alone(job).await;
+    turn.shared.fusion_memory.touch();
+    ended
 }
 
 /// Runs `job` as the leg keyed `key` of `board` on the model of `seat` at its effort, from `turn` as it stands, telling the client the leg as it goes and recording how the model's request went.

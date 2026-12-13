@@ -54,8 +54,10 @@ model answers every prompt.
 With fusion on, each prompt is first rated by the `fast` slot's model, or by
 the conversation's own when `fast` sets none, in one short request without
 tools at low effort. It is shown the prompt, the reader's last three requests
-before it (each cut to 600 characters, Fusion's own repair notices left out)
-and the id of the rule the previous prompt was planned with. It scores what
+before it (each cut to 600 characters, Fusion's own repair notices left out),
+the last answer before it (cut to 1,500 characters) and the id of the rule
+the previous prompt was planned with. A follow-up, a question about the last
+answer and a complaint about the work are rated as the task they belong to. It scores what
 the request needs of a model, each from 1 to 5: `reasoning`,
 `code_generation`, `debugging` and `tool_use`, and says with `shift` whether
 the prompt starts a different task, replying with a small JSON object. A
@@ -118,11 +120,22 @@ The drafter critiques its own draft only when no other model is healthy.
 A plan is kept from one prompt to the next. When the table picks a
 different rule than the previous prompt's at the same level for the same
 conversation model, the previous plan stays unless the planner says the task
-shifted or a score moved by two or more; the kept plan is told with `sticky`.
+shifted or a score rose by two or more; the kept plan is told with `sticky`.
+Scores that fall never replace a plan: a short follow-up in the middle of
+hard work stays on the model doing that work until the task shifts.
 The last plan (its rule, level, conversation model and scores) is saved with
 the conversation, so it is kept across restarts: a resumed conversation
 keeps its plan for the next closely related prompt. A saved plan whose rule
 the policy table no longer has is dropped.
+
+Switching models has a price: a provider bills a conversation it holds in
+its cache at about a tenth of what the same history costs a model that has
+not seen it. So while the conversation holds 30,000 tokens or more and its
+last leg ended within five minutes, a new plan whose drafter is of a lower
+tier than the last one's is not taken, even when the task shifted: the last
+drafter answers alone, told as the rule `cache.held` with `sticky`. A move to
+a stronger drafter is always taken, and after a compaction or five idle
+minutes, when the cache holds nothing to lose, the plan moves freely.
 
 ### Health
 
