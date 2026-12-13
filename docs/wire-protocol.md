@@ -2017,19 +2017,23 @@ the first release.
 | --------- | ------------------- | -------- | -------------------------------------------------------- |
 | `pattern` | string              | required | `single`, `cascade` or `critique`.                       |
 | `legs`    | list of `FusionLeg` | required | The legs of the plan, in the order they run.             |
+| `rule`    | string              | optional | The id of the policy rule the plan came from, such as `high.codegen-cascade`; `fallback.root` when the prompt could not be rated, `health.single` when a model the rule named was not healthy and the plan fell back to one model. Added after `pattern` and `legs`. |
+| `level`   | string              | optional | The level the plan was made at: `standard`, `high` or `max`. Added after `pattern` and `legs`. |
+| `sticky`  | bool                | optional | `true` when the plan is the previous prompt's, kept because the task did not change; left out when `false`. Added after `pattern` and `legs`. |
 
 A `FusionLeg` is one model's part:
 
-| Field   | Type   | Presence | Meaning                                                                                       |
-| ------- | ------ | -------- | --------------------------------------------------------------------------------------------- |
-| `role`  | string | required | `solver`, `drafter`, `judge`, `critic` or `repairer`.                                          |
-| `model` | string | required | The model that plays it, as `provider/model` when another provider than the conversation's serves it. |
-| `state` | string | required | `pending`, `running`, `done`, `skipped` or `failed`.                                         |
-| `note`  | string | optional | What came of it: the judge's score such as `score 2/5`, a critic's count of issues, or why it failed. |
+| Field    | Type   | Presence | Meaning                                                                                       |
+| -------- | ------ | -------- | --------------------------------------------------------------------------------------------- |
+| `role`   | string | required | `solver`, `drafter`, `judge`, `critic` or `repairer`.                                          |
+| `model`  | string | required | The model that plays it, as `provider/model` when another provider than the conversation's serves it. |
+| `state`  | string | required | `pending`, `running`, `done`, `skipped` or `failed`.                                         |
+| `note`   | string | optional | What came of it: the judge's score such as `score 2/5`, a critic's count of issues, or why it failed. |
+| `effort` | string | optional | The reasoning effort the model thinks at in the leg (`low`, `medium`, `high`, `xhigh`, `max`); left out when it takes none. Added after the other fields. |
 
 ```json
-{"Fusion":{"pattern":"cascade","legs":[{"role":"drafter","model":"claude-sonnet-5-5","state":"done"},{"role":"judge","model":"codex/gpt-6.2-sol","state":"done","note":"score 2/5"},{"role":"repairer","model":"claude-opus-5-5","state":"running"}]}}
-{"Fusion":{"pattern":"critique","legs":[{"role":"drafter","model":"claude-opus-5-5","state":"done"},{"role":"critic","model":"codex/gpt-6.2-sol","state":"done","note":"0 blocking, 1 non-blocking"},{"role":"repairer","model":"claude-opus-5-5","state":"skipped"}]}}
+{"Fusion":{"pattern":"cascade","legs":[{"role":"drafter","model":"claude-sonnet-5-5","state":"done","effort":"medium"},{"role":"judge","model":"claude-opus-5-5","state":"done","note":"score 2/5","effort":"high"},{"role":"repairer","model":"claude-opus-5-5","state":"running","effort":"high"}],"rule":"high.codegen-cascade","level":"high"}}
+{"Fusion":{"pattern":"critique","legs":[{"role":"drafter","model":"claude-opus-5-5","state":"done","effort":"high"},{"role":"critic","model":"claude-sonnet-5-5","state":"done","note":"0 blocking, 1 non-blocking","effort":"high"},{"role":"repairer","model":"claude-opus-5-5","state":"skipped","effort":"high"}],"rule":"max.reasoning-critique3","level":"max","sticky":true}}
 ```
 
 

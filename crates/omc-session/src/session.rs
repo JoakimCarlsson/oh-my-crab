@@ -502,6 +502,17 @@ impl Session {
             .then_some(directory.as_path());
         self.shared
             .set_slot_files(crate::slots::SlotFiles::locate(project));
+        let config = if cfg!(test) { None } else { dirs::config_dir() };
+        for warning in self
+            .shared
+            .fusion_memory
+            .load_policy(config.as_deref(), project)
+        {
+            eprintln!("{warning}");
+        }
+        if let Some(path) = crate::fusion::health_file().filter(|_| !cfg!(test)) {
+            self.shared.fusion_memory.load_health(path);
+        }
         let mut layers = self
             .shared
             .slot_layers()
@@ -621,6 +632,11 @@ impl Session {
         if let Some(goal) = self.shared.goals.restore(saved) {
             self.shared.announce_goal(&goal);
         }
+        let plan = self
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.fact(crate::fusion::PLAN_FACT));
+        self.shared.fusion_memory.restore(plan);
         let spent = self
             .journal
             .as_ref()

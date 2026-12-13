@@ -1,9 +1,9 @@
 {
   "roles": {
     "fast": "Summaries, side questions, hand-off prompts and the Fusion planner that rates each prompt: quick and cheap.",
-    "review": "Reviews of plans and finished goals, Fusion's judges and critics, and the fallback when the conversation's model refuses: the strongest model of the conversation's provider.",
+    "review": "Reviews of plans and finished goals, the fallback when the conversation's model refuses, and, when the reader sets it, Fusion's judge and first critic: the strongest model of the conversation's provider.",
     "vision": "Describing images for a model that cannot read them; left to the conversation's model where it reads images.",
-    "routine": "Fusion's cheap model, which drafts and answers the work rated routine: cheaper than the conversation's model but able to code."
+    "routine": "Cheaper work that still needs to code, and, when the reader sets it, Fusion's drafter in place of the pool's model."
   },
   "providers": {
     "claude": {
@@ -45,5 +45,103 @@
         "copilot/gpt-6.1-terra"
       ]
     }
+  },
+  "pools": {
+    "claude": [
+      {
+        "model": "claude/claude-haiku-5-5",
+        "tier": "small",
+        "family": "anthropic",
+        "cost": 1
+      },
+      {
+        "model": "claude/claude-sonnet-5-5",
+        "tier": "mid",
+        "family": "anthropic",
+        "cost": 3
+      },
+      {
+        "model": "claude/claude-opus-5-5",
+        "tier": "frontier",
+        "family": "anthropic",
+        "cost": 5
+      }
+    ],
+    "codex": [
+      {
+        "model": "codex/gpt-6-luna",
+        "tier": "small",
+        "family": "openai",
+        "cost": 1
+      },
+      {
+        "model": "codex/gpt-5.6-luna",
+        "tier": "small",
+        "family": "openai",
+        "cost": 1
+      },
+      {
+        "model": "codex/gpt-6.1-terra",
+        "tier": "mid",
+        "family": "openai",
+        "cost": 3
+      },
+      {
+        "model": "codex/gpt-5.6-terra",
+        "tier": "mid",
+        "family": "openai",
+        "cost": 3
+      },
+      {
+        "model": "codex/gpt-6.2-sol",
+        "tier": "frontier",
+        "family": "openai",
+        "cost": 6
+      },
+      {
+        "model": "codex/gpt-6.1-sol",
+        "tier": "frontier",
+        "family": "openai",
+        "cost": 6
+      }
+    ],
+    "copilot": [
+      {
+        "model": "copilot/claude-haiku-5.5",
+        "tier": "small",
+        "family": "anthropic",
+        "cost": 1
+      },
+      {
+        "model": "copilot/gpt-6-luna",
+        "tier": "small",
+        "family": "openai",
+        "cost": 1
+      },
+      {
+        "model": "copilot/claude-sonnet-5.5",
+        "tier": "mid",
+        "family": "anthropic",
+        "cost": 3
+      },
+      {
+        "model": "copilot/gpt-6.1-terra",
+        "tier": "mid",
+        "family": "openai",
+        "cost": 3
+      },
+      {
+        "model": "copilot/claude-opus-5.5",
+        "tier": "frontier",
+        "family": "anthropic",
+        "cost": 5
+      },
+      {
+        "model": "copilot/gpt-6.1-sol",
+        "tier": "frontier",
+        "family": "openai",
+        "cost": 6
+      }
+    ]
   }
 }

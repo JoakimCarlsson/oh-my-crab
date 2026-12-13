@@ -1,9 +1,10 @@
-//! The models crab recommends for each job slot, by provider, used when no layer sets a slot's model.
+//! The models crab recommends for each job slot, by provider, used when no layer sets a slot's model, and the pool of models Fusion staffs its plans from.
 //!
 //! The recommendations live in `recommended.json`: for each provider, the
 //! candidates of each slot, best first, all models of that provider. The first
 //! candidate the reader can use wins; a slot with none is left to the
-//! conversation's model.
+//! conversation's model. The same file holds each provider's pool: its models
+//! with their tier, family and relative cost, best first within a tier.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -13,12 +14,53 @@ use serde::Deserialize;
 /// The recommendations as written, bundled into the binary.
 const RECOMMENDED: &str = include_str!("recommended.json");
 
+/// How capable, and how dear, a model of a pool is.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Tier {
+    /// Quick and cheap: trivial work, short answers.
+    Small,
+    /// Able to code well at a fraction of the frontier's price.
+    Mid,
+    /// The provider's strongest models.
+    Frontier,
+}
+
+impl Tier {
+    /// The word the tier is written with.
+    #[cfg(test)]
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Tier::Small => "small",
+            Tier::Mid => "mid",
+            Tier::Frontier => "frontier",
+        }
+    }
+}
+
+/// One model of a provider's pool.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PoolModel {
+    /// The model, as a `provider/model` selector of the pool's provider.
+    pub(crate) model: String,
+    /// How capable it is.
+    pub(crate) tier: Tier,
+    /// Who makes it, such as `anthropic` or `openai`, which critics are told apart by.
+    pub(crate) family: String,
+    /// What it costs against the pool's other models, the cheapest being 1.
+    pub(crate) cost: u32,
+}
+
 /// The recommendations file as it is written; its `roles`, what each job slot is for, document the file and are not read.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Recommendations {
     /// The candidates of each slot, best first, as `provider/model` selectors, by provider id and then slot name.
     #[serde(default)]
     pub(crate) providers: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// The models Fusion staffs plans from, by provider id, best first within each tier.
+    #[serde(default)]
+    pub(crate) pools: BTreeMap<String, Vec<PoolModel>>,
 }
 
 /// The bundled recommendations, read once.
@@ -55,6 +97,11 @@ impl Recommendations {
             .flatten()
             .find(|selector| split(selector).is_some_and(|(id, model)| usable(id, model)))
             .cloned()
+    }
+
+    /// The pool of the provider of id `provider`; empty for a provider with none.
+    pub(crate) fn pool(&self, provider: &str) -> &[PoolModel] {
+        self.pools.get(provider).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -123,6 +170,44 @@ mod tests {
         for (provider, slots) in &recommendations.providers {
             check(provider, slots, provider);
         }
+        for (provider, pool) in &recommendations.pools {
+            assert!(
+                recommendations.providers.contains_key(provider),
+                "the pool of {provider} has no recommendations"
+            );
+            let known = catalog_ids(&catalog, source(provider));
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in pool {
+                parse_selector(&entry.model).unwrap();
+                let (id, model) = split(&entry.model).unwrap();
+                assert_eq!(id, provider, "{} is not a model of {provider}", entry.model);
+                assert!(seen.insert(model), "{} is pooled twice", entry.model);
+                assert!(!entry.family.is_empty(), "{} has no family", entry.model);
+                assert!(entry.cost >= 1, "{} has no cost", entry.model);
+                if provider != "codex" {
+                    assert!(
+                        known.iter().any(|known| known == model),
+                        "{} is not in the catalog",
+                        entry.model
+                    );
+                }
+            }
+            for tier in [Tier::Small, Tier::Mid, Tier::Frontier] {
+                assert!(
+                    pool.iter().any(|entry| entry.tier == tier
+                        && split(&entry.model)
+                            .is_some_and(|(_, model)| known.iter().any(|known| known == model))),
+                    "the pool of {provider} has no {} model in the catalog",
+                    tier.name()
+                );
+            }
+        }
+        let families: std::collections::BTreeSet<&str> = recommendations
+            .pool("copilot")
+            .iter()
+            .map(|entry| entry.family.as_str())
+            .collect();
+        assert!(families.len() > 1, "the Copilot pool mixes no families");
     }
 
     /// A conversation takes its own provider's recommendation whatever else is signed in, the next candidate when the first cannot be used, and nothing from a provider with no recommendations.

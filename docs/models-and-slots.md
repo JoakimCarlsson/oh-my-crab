@@ -12,9 +12,9 @@ the model it asks, with backups for when that model keeps failing.
 | ---------- | ------------------------------------------------------------------------------------------------------------------- |
 | `main`     | The turns of the conversation. It is always the conversation's model, the `model` setting.                          |
 | `fast`     | Compaction summaries, questions on the side (`/btw`) and the prompt `/handoff` writes.                              |
-| `review`   | Reviews: a plan before the reader sees it, and a goal's completion before it ends, while the `review` setting is on; the judge and critics of [fusion](#fusion). |
+| `review`   | Reviews: a plan before the reader sees it, and a goal's completion before it ends, while the `review` setting is on; when set by the reader, the judge and first critic of [fusion](#fusion). |
 | `vision`   | Reserved for describing images to a model that cannot read them; crab does not do that yet.                          |
-| `routine`  | The cheap model of [fusion](#fusion), which drafts or answers simple work.                                           |
+| `routine`  | When set by the reader, the drafter of [fusion](#fusion) in place of the pool's model.                               |
 
 A slot holds an assignment for each provider, such as `claude` or `codex`,
 and one for any provider. A conversation uses the assignment of its own
@@ -53,46 +53,118 @@ model answers every prompt.
 
 With fusion on, each prompt is first rated by the `fast` slot's model, or by
 the conversation's own when `fast` sets none, in one short request without
-tools at low effort. It scores what the request needs of a model, each from 1
-to 5: `reasoning`, `code_generation`, `debugging` and `tool_use`, replying
-with a small JSON object. A rating that cannot be had or read, or takes longer
-than a minute, plans the conversation's model alone.
+tools at low effort. It is shown the prompt, the reader's last three requests
+before it (each cut to 600 characters, Fusion's own repair notices left out)
+and the id of the rule the previous prompt was planned with. It scores what
+the request needs of a model, each from 1 to 5: `reasoning`,
+`code_generation`, `debugging` and `tool_use`, and says with `shift` whether
+the prompt starts a different task, replying with a small JSON object. A
+rating that cannot be had or read, or takes longer than a minute, plans the
+conversation's model alone, labelled `fallback.root`.
 
-The level's decision table, shipped with crab and checked by its tests, turns
-the scores into a plan: the first rule whose bounds the scores meet names a
-pattern and the role of each model. In short:
+### Plans and the policy
+
+The policy table turns the scores into a plan. Each level holds rules tried
+in order; the first whose bounds the scores meet fires. A rule has a stable
+`id`, such as `standard.trivial`, `high.codegen-cascade` or
+`max.reasoning-critique3`, a pattern, and for each role a tier (`small`,
+`mid`, `frontier`, or `root` for the conversation's own model) and the
+reasoning effort it thinks at. A role without an effort keeps the
+conversation's effort on its own model and the model's default on another.
+The last rule of each level has no bounds: it is the level's default.
 
 | Level      | Plans                                                                                                                                 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `standard` | Code-heavy work is cascaded; hard reasoning or debugging goes to the conversation's model alone; the rest to the cheap model alone.     |
-| `high`     | Hard reasoning or debugging is critiqued by one critic; code work is cascaded; heavy tool use goes to the conversation's model; the rest to the cheap model. |
-| `max`      | Reasoning or debugging of any weight is critiqued by up to two critics; most code work is cascaded; trivial work goes to the cheap model, the rest to the conversation's model. |
+| `standard` | Exactly one model per prompt: a small model at low effort for trivial work, a mid model at medium effort for routine work, the conversation's own for hard reasoning, debugging or code generation. |
+| `high`     | Hard reasoning or debugging is drafted by the conversation's model and critiqued by one frontier critic; code-heavy work is cascaded (mid drafter, frontier judge, the conversation's model repairing); heavy tool use goes to the conversation's model; the rest to one small or mid model. |
+| `max`      | Hard reasoning or debugging is critiqued by three critics, code-heavy work by two; lighter code work is cascaded, moderate reasoning critiqued once, trivial work goes to a small model and the rest to the conversation's model. |
+
+The table ships with crab as `version` 1 and is checked when a conversation
+opens: an unknown field, role, tier, need or effort, a level without rules or
+without a default rule last, two rules sharing an id, a standard rule that is
+not `single`, or more critics than the level allows (two at `high`, three at
+`max`) makes it invalid. A file `fusion-policy.json` in the user's config
+folder (`~/.config/oh-my-crab/` on Linux) replaces the shipped table, and one
+in a trusted project's `.oh-my-crab/` folder replaces both. A file that is not
+valid is ignored with a warning on standard error, and the next one, or the
+shipped table, is used.
+
+### The pool
+
+Roles are played by models of the conversation provider's pool, listed in
+crab's recommendations with a tier, a family and a relative cost:
+
+| Provider  | Small                        | Mid                              | Frontier                         |
+| --------- | ---------------------------- | -------------------------------- | -------------------------------- |
+| `claude`  | Haiku 5.5                    | Sonnet 5.5                       | Opus 5.5                         |
+| `codex`   | GPT-6 Luna, then GPT-5.6 Luna | GPT-6.1 Terra, then GPT-5.6 Terra | GPT-6.2 Sol, then GPT-6.1 Sol    |
+| `copilot` | Claude Haiku 5.5, GPT-6 Luna | Claude Sonnet 5.5, GPT-6.1 Terra | Claude Opus 5.5, GPT-6.1 Sol     |
+
+A role of a tier takes the first usable, healthy model of that tier; `root`
+is always the conversation's own model. A model the reader set in a slots
+file or with `OMC_MODEL_<SLOT>` pins a role: `routine` the drafter and
+`review` the judge and the first critic. A recommended slot model pins
+nothing.
+
+Critics are told apart by family. Each critic is the healthy model, not yet a
+critic, that is of another family than the drafter's when the pool has one
+(the Copilot pool mixes Anthropic and OpenAI models), then of the tier
+nearest the rule's, then the cheapest. On a pool of one family the critics
+are the provider's other models, such as Sonnet and Haiku critiquing Opus.
+The drafter critiques its own draft only when no other model is healthy.
+
+### Stickiness
+
+A plan is kept from one prompt to the next. When the table picks a
+different rule than the previous prompt's at the same level for the same
+conversation model, the previous plan stays unless the planner says the task
+shifted or a score moved by two or more; the kept plan is told with `sticky`.
+The last plan (its rule, level, conversation model and scores) is saved with
+the conversation, so it is kept across restarts: a resumed conversation
+keeps its plan for the next closely related prompt. A saved plan whose rule
+the policy table no longer has is dropped.
+
+### Health
+
+Before a plan runs, each model it names is checked. A model the provider did
+not list (or, when it listed none, the catalog does not know), or of a
+provider the reader is not signed in to, is not used. Fusion also records
+the outcome of every request of the planner, judges, critics and legs, the
+latest ten per model, each with the time it ended; a model that failed
+at least half of them, after two or more, is not used either. The outcomes
+are kept across restarts in `~/.cache/oh-my-crab/fusion-health.json`,
+rewritten after each one, and outcomes older than an hour are dropped when
+crab reads the file back; a file it cannot read is ignored. A role whose
+model is not used takes the next healthy model of its tier. When a role
+finds none, the plan
+falls back to a single model, labelled `health.single`: the conversation's
+own when it is healthy, else the healthy model of the highest tier with the
+lowest error rate, then the lowest cost.
 
 ### Patterns
 
 - **Single**: one model, the `solver`, runs the turn with its tools as
   usual.
-- **Cascade**: the cheap model, the `drafter`, runs the turn with its tools.
-  Then the `judge`, without tools, is shown the request, the diff of the
-  files the turn changed so far, the last three commands the turn ran
-  (`bash` and `eval`) with the end of their output, and the final answer,
-  and scores it from 1 to 5 with short reasons. Work that could have been
-  checked and was not scores lower, a check that failed and was left failing
-  scores at most 2, and work whose checks pass is accepted. A score of 3 or
-  more keeps the draft. Below 3, the conversation's model, the `repairer`,
-  goes on in the same turn, told the judge's findings and asked to repair
-  and finish.
-- **Critique**: the `drafter`, the conversation's model, runs the turn. Then
-  one or two `critic`s, side by side and read-only, are shown the same request,
-  diff, commands and answer and report blocking and non-blocking issues,
-  never style; a check among the commands that failed and was left failing
-  is blocking. When any reports a blocking issue, the drafter goes on in the
-  same turn, told the issues, and revises once; otherwise the draft stands.
+- **Cascade**: the `drafter` runs the turn with its tools. Then the `judge`,
+  without tools, is shown the request, the diff of the files the turn
+  changed so far, the last three commands the turn ran (`bash` and `eval`)
+  with the end of their output, and the final answer, and scores it from 1
+  to 5 with short reasons. Work that could have been checked and was not
+  scores lower, a check that failed and was left failing scores at most 2,
+  and work whose checks pass is accepted. A score of 3 or more keeps the
+  draft. Below 3, the `repairer` goes on in the same turn, told the judge's
+  findings and asked to repair and finish.
+- **Critique**: the `drafter` runs the turn. Then the `critic`s, side by side
+  and read-only, are shown the same request, diff, commands and answer and
+  report blocking and non-blocking issues, never style; a check among the
+  commands that failed and was left failing is blocking. When any reports a
+  blocking issue, the drafter goes on in the same turn at high effort, told
+  the issues, and revises once; otherwise the draft stands.
 
 Everything a leg does is part of the turn and of the conversation's history:
 the follow-up message a repairer or reviser is given shows as the reader's
-message inside the turn, then its work. Drafts are written at medium effort,
-reviews and repairs at high effort, each within what the model takes. The
+message inside the turn, then its work. Each leg thinks at the effort its
+rule sets, within what the model takes, and the `Fusion` event tells it. The
 judge and critics get at most five minutes; one that fails, is late, or
 replies with something that cannot be read keeps the draft, so a review never
 fails a turn. A leg that runs the turn gets at most an hour. Cancelling the
@@ -109,19 +181,12 @@ model and the note `fallback after refusal`. Without a `review` model of
 another provider the refusal ends the turn as it does without fusion, and
 `/retry` asks again.
 
-### Roles and slots
+### Rule labels
 
-| Role               | Model                                                              |
-| ------------------ | ------------------------------------------------------------------ |
-| root               | The conversation's own model.                                      |
-| cheap              | The `routine` slot's model, else the root.                         |
-| judge, critic      | The `review` slot's model, else the root.                          |
-
-A critique at `max` asks the `review` slot's model and the root as critics,
-the one of another provider than the conversation's first, and each model
-once. Point `review` at another provider's model, such as
-`codex/gpt-6.2-sol` under a Claude conversation, to have work checked by a
-model that does not share the drafter's blind spots.
+Every `Fusion` event carries the `rule` that fired, the `level`, `sticky`
+when the plan was kept, and each leg's `effort`. Besides the table's ids,
+`fallback.root` marks a prompt that could not be rated and `health.single` a
+plan that fell back to one model.
 
 ### The prompt cache
 

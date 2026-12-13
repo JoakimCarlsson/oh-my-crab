@@ -206,6 +206,15 @@ pub enum Event {
         pattern: String,
         /// The legs of the plan, in the order they run.
         legs: Vec<FusionLeg>,
+        /// The id of the policy rule the plan came from, such as `high.codegen-cascade`; `fallback.root` when the prompt could not be rated, `health.single` when a model the rule named was not healthy. Added after `pattern` and `legs`; nothing from a harness that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<String>,
+        /// The level the plan was made at: `standard`, `high` or `max`. Added after `pattern` and `legs`; nothing from a harness that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        /// Whether the plan is the previous prompt's, kept because the task did not change. Added after `pattern` and `legs`; left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sticky: bool,
     },
 }
 
@@ -221,6 +230,9 @@ pub struct FusionLeg {
     /// What came of it, such as the judge's score; nothing when there is nothing to tell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The reasoning effort the model thinks at in the leg, such as `medium` or `high`; nothing when it takes none. Added after the other fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The kind of a block of the agent's reply.

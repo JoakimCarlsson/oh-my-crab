@@ -10,6 +10,9 @@ Environment:
         `~/.cache/crab-tbench` when unset.
     CRAB_TBENCH_BINARY: The static crab binary copied into containers; the musl release
         build at `build/musl/release/crab` in this repository when unset.
+    CRAB_TBENCH_POLICY: A Fusion policy file copied into each container as the user's
+        `fusion-policy.json`, so a variant of the rules runs without rebuilding crab; the
+        shipped rules when unset.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from harbor.models.agent.context import AgentContext, ModelUsage
 REPOSITORY = Path(__file__).resolve().parents[3]
 WORK = Path(os.environ.get("CRAB_TBENCH_DIR") or Path.home() / ".cache" / "crab-tbench").expanduser()
 CRAB_BINARY = Path(os.environ.get("CRAB_TBENCH_BINARY") or REPOSITORY / "build" / "musl" / "release" / "crab").expanduser()
+POLICY_FILE = os.environ.get("CRAB_TBENCH_POLICY")
 HOST_AUTH = Path.home() / ".config" / "oh-my-crab" / "auth.json"
 REFRESH_LOCK = WORK / "refresh.lock"
 REMOTE = "/opt/crab"
@@ -41,6 +45,8 @@ FUSION_SLOTS = {
     }
 }
 MIN_TOKEN_LIFE_S = 100 * 60
+REFRESH_ATTEMPTS = 6
+REFRESH_RETRY_S = 30
 
 DRIVER = """#!/bin/sh
 D=/opt/crab
@@ -77,6 +83,23 @@ def token_life(credentials: dict, provider: str) -> float:
     return entry.get("expires_at_ms", 0) / 1000 - time.time()
 
 
+def mark_expired(auth: dict, provider: str) -> None:
+    """Marks `provider`'s access token in the host auth.json as expired, so the next crab run refreshes it.
+
+    Crab refreshes a token only once it is about to expire; marking it expired makes the refresh happen now.
+    The file is replaced atomically.
+
+    Args:
+        auth: The parsed host auth.json, changed in place.
+        provider: The provider id, such as `claude` or `codex`.
+    """
+    auth["credentials"][provider]["expires_at_ms"] = int(time.time() * 1000) - 1000
+    staging = HOST_AUTH.with_suffix(".bench-tmp")
+    staging.write_text(json.dumps(auth, indent=2))
+    staging.chmod(HOST_AUTH.stat().st_mode & 0o777)
+    staging.replace(HOST_AUTH)
+
+
 def fresh_auth() -> dict:
     """Gives crab's auth.json reduced to the claude and codex logins, refreshing them on the host first when they expire soon.
 
@@ -96,13 +119,19 @@ def fresh_auth() -> dict:
         auth = json.loads(HOST_AUTH.read_text())
         for provider, model in (("claude", "claude-haiku-5-5"), ("codex", "gpt-6.2-sol")):
             if token_life(auth["credentials"], provider) < MIN_TOKEN_LIFE_S:
-                subprocess.run(
-                    [str(CRAB_BINARY), "exec", "--provider", provider, "--model", model, "--timeout", "120", "Reply with the word ok."],
-                    cwd=WORK,
-                    capture_output=True,
-                    timeout=180,
-                )
-                auth = json.loads(HOST_AUTH.read_text())
+                mark_expired(auth, provider)
+                for attempt in range(REFRESH_ATTEMPTS):
+                    if attempt:
+                        time.sleep(REFRESH_RETRY_S)
+                    subprocess.run(
+                        [str(CRAB_BINARY), "exec", "--provider", provider, "--model", model, "--timeout", "120", "Reply with the word ok."],
+                        cwd=WORK,
+                        capture_output=True,
+                        timeout=180,
+                    )
+                    auth = json.loads(HOST_AUTH.read_text())
+                    if token_life(auth["credentials"], provider) >= MIN_TOKEN_LIFE_S:
+                        break
                 if token_life(auth["credentials"], provider) < MIN_TOKEN_LIFE_S:
                     raise RuntimeError(f"{provider} login expires too soon even after refreshing")
     return {
@@ -212,6 +241,8 @@ class CrabAgent(BaseAgent):
                 "driver.sh": (DRIVER, f"{REMOTE}/driver.sh"),
                 "certs.pem": (Path("/etc/ssl/certs/ca-certificates.crt").read_text(), f"{REMOTE}/certs.pem"),
             }
+            if POLICY_FILE and self.fusion != "off":
+                files["fusion-policy.json"] = (Path(POLICY_FILE).expanduser().read_text(), f"{REMOTE}/config/oh-my-crab/fusion-policy.json")
             for name, (content, remote) in files.items():
                 local = staging / name
                 local.write_text(content)

@@ -1,35 +1,40 @@
 //! Fusion: answering a prompt with several models working together inside one turn.
 //!
-//! With the `fusion` setting on, a planner (the `fast` slot's model, else the conversation's) first rates what the prompt needs of a model. The level's decision table in `policy.json` turns the ratings into a plan: a pattern and the role each model plays. Roles resolve through the slots: the root is the conversation's own model, the cheap model the `routine` slot's, the judge and the critics the `review` slot's, each falling back to the root.
+//! With the `fusion` setting on, a planner (the `fast` slot's model, else the conversation's) first rates what the prompt needs of a model, shown the last few requests and the previous plan's rule, and says whether the task shifted. The level's rules in the policy table turn the ratings into a plan: a pattern, and for each role a tier of model and the effort it thinks at. Roles are staffed from the conversation provider's pool by tier ([`crate::recommended`]); the root is the conversation's own model, and a `routine` or `review` slot the reader set pins the drafter, or the judge and first critic. A plan is kept from one prompt to the next unless the task shifted or a rating moved by two or more, and every model is checked before it is given a role: one that cannot be used or fails half its recent requests is replaced by the next of its tier, else the plan falls back to one healthy model.
 //!
 //! - Single: one model runs the turn.
-//! - Cascade: the cheap model runs the turn; a tool-less judge scores the request, the diff of the turn's file changes and the final answer, and a score below [`ACCEPTED`] has the root model go on in the same turn to repair it.
+//! - Cascade: the drafter runs the turn; a tool-less judge scores the request, the diff of the turn's file changes and the final answer, and a score below [`ACCEPTED`] has the repairer go on in the same turn to repair it.
 //! - Critique: the drafter runs the turn; tool-less critics report blocking and non-blocking issues, and any blocking one has the drafter revise once in the same turn.
 //!
-//! The client is told the plan and each change of a leg with [`Event::Fusion`]. A planner that cannot be asked or read plans the root model alone; a judge or critic that fails or takes too long accepts the draft, so a review never fails a turn.
+//! The client is told the plan, the rule it came from and each change of a leg with [`Event::Fusion`]. A planner that cannot be asked or read plans the root model alone; a judge or critic that fails or takes too long accepts the draft, so a review never fails a turn.
 //!
 //! A leg that runs the turn and ends because its model declined to answer is played again, from where the turn stands, by the `review` slot's model when another provider serves it; the client is told this as one more leg of the same role. The judge and the critics are shown the output of the last commands the turn ran along with the diff and the answer, so that work left unchecked, or checked and failing, weighs against it.
 
+mod memory;
 mod policy;
 mod replies;
+mod staff;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use omc_providers::{ChatModel, Effort, Message, Provider, ToolCall, ToolResult};
-use omc_wire::{Event, FusionLeg};
+use omc_wire::{Event, FusionLeg, SlotSource};
+
+pub(crate) use memory::{Memory, PLAN_FACT, health_file};
 
 use crate::picker::SessionPicker;
-use crate::settings::default_effort;
+use crate::recommended::{self, PoolModel, split};
 use crate::shared::Shared;
 use crate::slots;
 use crate::snapshots::End;
 use crate::turn::{Ended, Job, Turn};
-use policy::{Pattern, Role, Rule};
+use policy::{FALLBACK_RULE, Pattern, Rule};
 use replies::{Critique, Judged};
+use staff::{Bench, Crew, Seat};
 
 /// The lowest judge's score a cascade's draft is accepted with.
 pub(crate) const ACCEPTED: u8 = 3;
@@ -61,6 +66,15 @@ const COMMAND_CHARS: usize = 2_000;
 /// The most characters of the command a reviewer is shown before its output.
 const COMMAND_LINE_CHARS: usize = 300;
 
+/// How many of the reader's earlier requests the planner is shown.
+const RECENT: usize = 3;
+
+/// The most characters of each earlier request the planner is shown.
+const RECENT_CHARS: usize = 600;
+
+/// What starts the messages Fusion adds to a turn to have a model repair or revise, which are not the reader's requests.
+const REVIEW_TAG: &str = "<fusion-review>";
+
 /// What the client is told of a leg played again on another provider's model after the first declined to answer.
 const FALLBACK_NOTE: &str = "fallback after refusal";
 
@@ -73,11 +87,11 @@ pub(crate) enum Level {
     /// The conversation's model answers alone, unplanned.
     #[default]
     Off,
-    /// Mostly one model, the cheap one for simple work; code-heavy work is cascaded.
+    /// One model per prompt, of the tier the prompt calls for.
     Standard,
-    /// As standard, with hard reasoning and debugging critiqued.
+    /// One model, a cascade, or a critique by up to two critics.
     High,
-    /// Most work critiqued by up to two critics or cascaded to the root model.
+    /// Up to three critics, of another family than the drafter's where the pool has one.
     Max,
 }
 
@@ -105,49 +119,27 @@ impl Level {
         match self {
             Level::Off => "Every prompt is answered by the conversation's own model alone",
             Level::Standard => {
-                "Each prompt is rated first: simple work goes to the routine slot's model, and code-heavy work is drafted by it, judged by the review slot's, and repaired by the conversation's model when judged poor"
+                "Each prompt is rated first and answered by exactly one model: a small one for trivial work, a mid one for routine work, the conversation's own for hard work"
             }
             Level::High => {
-                "As standard, and hard reasoning or debugging is drafted by the conversation's model, checked by a critic from the review slot, and revised once on blocking issues"
+                "Each prompt is rated first: one model, a cascade where a mid model drafts, a frontier model judges and the conversation's model repairs, or a critique of the conversation's draft by up to two critics"
             }
             Level::Max => {
-                "Most work is drafted by the conversation's model and checked by up to two critics, or drafted by the routine slot's model and repaired by the conversation's"
+                "Most work is drafted by the conversation's model and checked by up to three critics, of another model family where the provider offers one, or cascaded"
             }
         }
     }
 }
 
-/// A model a role resolved to.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Seat {
-    /// The provider that serves it.
-    provider: Provider,
-    /// Its id with that provider.
-    id: String,
-    /// The name the client is told: the id, after the provider's id and a `/` when another provider than the conversation's serves it.
-    name: String,
-}
-
-impl Seat {
-    /// The model served by `provider` as `id`, named against the conversation's provider `own`.
-    fn new(provider: Provider, id: String, own: Provider) -> Self {
-        let name = if provider == own {
-            id.clone()
-        } else {
-            format!("{}/{id}", provider.def().id)
-        };
-        Self { provider, id, name }
-    }
-
-    /// The effort the seat's model thinks at when `wanted` is asked: `wanted` when it takes it, else its default; nothing when it takes none.
-    fn effort(&self, wanted: Effort) -> Option<Effort> {
-        let efforts = omc_providers::efforts(self.provider, &self.id);
-        if efforts.contains(&wanted) {
-            Some(wanted)
-        } else {
-            default_effort(&efforts)
-        }
-    }
+/// What the client is told of the plan besides its legs.
+#[derive(Clone, Debug)]
+struct Label {
+    /// The id of the rule the plan came from.
+    rule: String,
+    /// The level it was planned at.
+    level: Level,
+    /// Whether it is the previous prompt's plan, kept.
+    sticky: bool,
 }
 
 /// The plan's legs as the client is told them.
@@ -156,26 +148,35 @@ struct Board {
     shared: Arc<Shared>,
     /// The plan's pattern.
     pattern: &'static str,
+    /// The rule, level and stickiness of the plan.
+    label: Label,
     /// Every leg, in the order the client is told them.
     legs: Vec<FusionLeg>,
     /// The key of each leg of `legs`: its place in the plan, or [`FALLBACK_KEY`] after the key of the leg it plays again.
     keys: Vec<usize>,
 }
 
+/// The leg of `role` played by `seat` in `state`, as the client is told it.
+fn told_leg(role: &str, seat: &Seat, state: &str, note: Option<String>) -> FusionLeg {
+    FusionLeg {
+        role: role.to_owned(),
+        model: seat.name.clone(),
+        state: state.to_owned(),
+        note,
+        effort: seat.effort.map(|effort| effort.as_str().to_owned()),
+    }
+}
+
 impl Board {
-    /// The legs of `pattern`, each played by `role` on the seat given, all pending, told to the client.
-    fn new(shared: Arc<Shared>, pattern: Pattern, legs: &[(&str, &Seat)]) -> Self {
+    /// The legs of `pattern`, each played by `role` on the seat given, all pending, labelled `label`, told to the client.
+    fn new(shared: Arc<Shared>, pattern: Pattern, label: Label, legs: &[(&str, &Seat)]) -> Self {
         let board = Self {
             shared,
             pattern: pattern.name(),
+            label,
             legs: legs
                 .iter()
-                .map(|(role, seat)| FusionLeg {
-                    role: (*role).to_owned(),
-                    model: seat.name.clone(),
-                    state: "pending".to_owned(),
-                    note: None,
-                })
+                .map(|(role, seat)| told_leg(role, seat, "pending", None))
                 .collect(),
             keys: (0..legs.len()).collect(),
         };
@@ -188,6 +189,9 @@ impl Board {
         self.shared.say(Event::Fusion {
             pattern: self.pattern.to_owned(),
             legs: self.legs.clone(),
+            rule: Some(self.label.rule.clone()),
+            level: Some(self.label.level.value().to_owned()),
+            sticky: self.label.sticky,
         });
     }
 
@@ -216,12 +220,7 @@ impl Board {
         let place = (at + 1).min(self.legs.len());
         self.legs.insert(
             place,
-            FusionLeg {
-                role,
-                model: seat.name.clone(),
-                state: "running".to_owned(),
-                note: Some(FALLBACK_NOTE.to_owned()),
-            },
+            told_leg(&role, seat, "running", Some(FALLBACK_NOTE.to_owned())),
         );
         self.keys.insert(place, added);
         self.tell();
@@ -254,51 +253,210 @@ pub(crate) async fn answer(turn: Turn, job: Job) -> Ended {
         provider: turn.provider,
         effort: turn.shared.effort_now(),
     };
-    let root = Seat::new(turn.provider, turn.model.clone(), turn.provider);
-    let rule = plan(&picker, &root, level, &request).await;
-    match rule.pattern {
-        Pattern::Single => single(turn, job, &picker, &root, &rule).await,
-        Pattern::Cascade => cascade(turn, job, &picker, &root, &rule, &request).await,
-        Pattern::Critique => critique(turn, job, &picker, &root, &rule, &request).await,
+    let bench = bench(&picker, &turn).await;
+    let (rule, sticky) = plan(&picker, &bench.root, level, &request, &turn.history).await;
+    let crew = bench.staff(&rule);
+    let label = Label {
+        rule: crew.rule.clone(),
+        level,
+        sticky,
+    };
+    match (crew.pattern, crew.judge.clone(), crew.repairer.clone()) {
+        (Pattern::Cascade, Some(judge), Some(repairer)) => {
+            cascade(
+                turn,
+                job,
+                &picker,
+                &crew,
+                label,
+                [&judge, &repairer],
+                &request,
+            )
+            .await
+        }
+        (Pattern::Critique, _, _) if !crew.critics.is_empty() => {
+            critique(turn, job, &picker, &crew, label, &request).await
+        }
+        _ => single(turn, job, &picker, &crew.drafter, label).await,
     }
 }
 
-/// The plan `level` makes for `request`, rated by the `fast` slot's model, else by `root`; the root model alone when the rating cannot be had or read.
-async fn plan(picker: &SessionPicker, root: &Seat, level: Level, request: &str) -> Rule {
+/// What a plan of `turn`'s conversation is staffed from: its own model at its effort, the provider's pool without the models that cannot be used, the models the reader pinned to the `routine` and `review` slots, and each model's health.
+async fn bench(picker: &SessionPicker, turn: &Turn) -> Bench {
+    let shared = &turn.shared;
+    let entries = recommended::bundled().pool(turn.provider.def().id);
+    let root = Seat::new(turn.provider, turn.model.clone(), turn.provider, entries)
+        .thinking(None, picker.effort);
+    let routine = pinned(picker, slots::ROUTINE, entries).await;
+    let review = pinned(picker, slots::REVIEW, entries).await;
+    let given = |seat: &Seat| {
+        seat.same(&root)
+            || routine.as_ref().is_some_and(|pin| pin.same(seat))
+            || review.as_ref().is_some_and(|pin| pin.same(seat))
+    };
+    let pool: Vec<Seat> = pooled(entries, turn.provider)
+        .into_iter()
+        .filter(|seat| given(seat) || usable(shared, turn.provider, seat))
+        .collect();
+    let mut sick = HashSet::new();
+    let mut errors = HashMap::new();
+    let seats = pool
+        .iter()
+        .chain(routine.iter())
+        .chain(review.iter())
+        .chain(std::iter::once(&root));
+    for seat in seats {
+        if let Some(rate) = shared.fusion_memory.error_rate(&seat.name) {
+            errors.insert(seat.name.clone(), rate);
+            if rate >= memory::SICK_RATE {
+                sick.insert(seat.name.clone());
+            }
+        }
+    }
+    Bench {
+        root,
+        pool,
+        routine,
+        review,
+        sick,
+        errors,
+    }
+}
+
+/// The models of the pool `entries`, of a conversation of the provider `own`, in order; an entry that names no provider is left out.
+fn pooled(entries: &[PoolModel], own: Provider) -> Vec<Seat> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (provider, model) = split(&entry.model)?;
+            let provider = Provider::from_id(provider)?;
+            Some(Seat::new(provider, model.to_owned(), own, entries))
+        })
+        .collect()
+}
+
+/// The model the reader set for `slot` in a slots file or the environment, described by its entry of `pool` when it has one; nothing when the slot is left to a recommendation or the conversation's model, or its model cannot be used.
+async fn pinned(picker: &SessionPicker, slot: &str, pool: &[PoolModel]) -> Option<Seat> {
+    let source = picker.shared.slot_layers().effective(slot).source;
+    if !matches!(
+        source,
+        Some(SlotSource::User | SlotSource::Project | SlotSource::Environment)
+    ) {
+        return None;
+    }
+    match picker.slot(slot).await {
+        Ok(Some((provider, id, _))) => Some(Seat::new(provider, id, picker.provider, pool)),
+        _ => None,
+    }
+}
+
+/// Whether the reader can use the model of `seat` in a conversation of the provider `own`: one the provider listed, or, when it listed none or `seat` is of another provider the reader is signed in to, one the model catalog knows.
+#[cfg(not(test))]
+fn usable(shared: &Shared, own: Provider, seat: &Seat) -> bool {
+    if seat.provider == own {
+        let listed = shared.models_listed();
+        if !listed.is_empty() {
+            let wanted = seat.id.to_ascii_lowercase();
+            return listed
+                .iter()
+                .any(|id| id.to_ascii_lowercase().starts_with(&wanted));
+        }
+    } else if !shared.usable_providers().contains(&seat.provider) {
+        return false;
+    }
+    omc_providers::model_info(seat.provider, &seat.id).is_some()
+}
+
+/// Whether the reader can use the model of `seat`: in tests, whether a scripted model answers its id.
+#[cfg(test)]
+fn usable(shared: &Shared, _own: Provider, seat: &Seat) -> bool {
+    shared
+        .named_models
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&seat.id)
+}
+
+/// The plan `level` makes for `request` after `history`, rated by the `fast` slot's model, else by `root`, and whether it is the previous prompt's plan kept; the root model alone when the rating cannot be had or read.
+async fn plan(
+    picker: &SessionPicker,
+    root: &Seat,
+    level: Level,
+    request: &str,
+    history: &[Message],
+) -> (Rule, bool) {
+    let memory = &picker.shared.fusion_memory;
+    let alone = || (Rule::single_root(FALLBACK_RULE), false);
+    let Ok(policy) = memory.policy() else {
+        return alone();
+    };
     let rater = match picker.slot(slots::FAST).await {
-        Ok(Some((provider, id, _))) => Seat::new(provider, id, root.provider),
+        Ok(Some((provider, id, _))) => Seat::new(provider, id, root.provider, &[]),
         _ => root.clone(),
     };
     let Ok(model) = asker(picker, &rater).await else {
-        return Rule::single_root();
+        return alone();
     };
+    let previous = memory.last().filter(|last| last.level == level);
     let asked = omc_agent::ask_once(
         model.as_ref(),
-        rater.effort(Effort::Low),
+        rater.thinking(Some(Effort::Low), None).effort,
         replies::PLANNER,
-        format!("<request>\n{}\n</request>", request.trim()),
+        rater_input(
+            request,
+            history,
+            previous.as_ref().map(|last| last.rule.id.as_str()),
+        ),
     );
-    let scores = match tokio::time::timeout(PLAN_WAIT, asked).await {
-        Ok(Ok(text)) => replies::planned(&text),
+    let reply = tokio::time::timeout(PLAN_WAIT, asked).await;
+    memory.record(&rater.name, matches!(reply, Ok(Ok(_))));
+    let rating = match reply {
+        Ok(Ok(text)) => replies::rated(&text),
         _ => None,
     };
-    scores
-        .zip(policy::shipped().ok())
-        .and_then(|(scores, policy)| policy.choose(level, &scores).cloned())
-        .unwrap_or_else(Rule::single_root)
+    let Some(rating) = rating else {
+        return alone();
+    };
+    let Some(chosen) = policy.choose(level, &rating.scores) else {
+        return alone();
+    };
+    let settled = memory.settle(chosen, &rating, level, &root.name);
+    picker.shared.save_fact(PLAN_FACT, &memory.saved());
+    settled
 }
 
-/// The model `role` resolves to: the conversation's own for the root, the `routine` slot's for the cheap model, the `review` slot's for a judge or critic, each falling back to `root` when the slot sets none or its model cannot be used.
-async fn seat(picker: &SessionPicker, root: &Seat, role: Role) -> Seat {
-    let slot = match role {
-        Role::Root => return root.clone(),
-        Role::Cheap => slots::ROUTINE,
-        Role::Judge | Role::Critic => slots::REVIEW,
+/// What the planner is shown: the id of the previous plan, or `none`, the reader's last [`RECENT`] requests in `history` before this one, oldest first and each cut to [`RECENT_CHARS`] characters, and `request`.
+fn rater_input(request: &str, history: &[Message], previous: Option<&str>) -> String {
+    let mut recent: Vec<String> = history
+        .iter()
+        .rev()
+        .filter_map(|message| match message {
+            Message::User(text) if !text.trim_start().starts_with(REVIEW_TAG) => Some(text.trim()),
+            _ => None,
+        })
+        .take(RECENT)
+        .map(|text| format!("<message>\n{}\n</message>", clip(text, RECENT_CHARS)))
+        .collect();
+    recent.reverse();
+    let recent = if recent.is_empty() {
+        "(none)".to_owned()
+    } else {
+        recent.join("\n")
     };
-    match picker.slot(slot).await {
-        Ok(Some((provider, id, _))) => Seat::new(provider, id, root.provider),
-        _ => root.clone(),
+    format!(
+        "<previous-plan>{}</previous-plan>\n\n<recent-requests>\n{recent}\n</recent-requests>\n\n<request>\n{}\n</request>",
+        previous.unwrap_or("none"),
+        request.trim()
+    )
+}
+
+/// At most the first `most` characters of `text`, with a note that the rest was cut when it was.
+fn clip(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_owned();
     }
+    let kept: String = text.chars().take(most).collect();
+    format!("{kept} (cut)")
 }
 
 /// The model of `seat` to ask without tools, its requests counted toward the conversation's spend.
@@ -329,7 +487,7 @@ async fn leg(turn: &Turn, seat: &Seat, job: Job, effort: Option<Effort>) -> Ende
     }
 }
 
-/// Runs `job` as the leg keyed `key` of `board` on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given, telling the client the leg as it goes.
+/// Runs `job` as the leg keyed `key` of `board` on the model of `seat` at its effort, from `turn` as it stands, telling the client the leg as it goes and recording how the model's request went.
 ///
 /// When the model declines to answer, the turn goes on from where it stood, kept prompt and finished steps included, on the `review` slot's model at high effort when another provider than `seat`'s serves it, told to the client as a leg of the same role after this one; without such a model the refusal ends the leg as it would without fusion.
 async fn play(
@@ -339,10 +497,10 @@ async fn play(
     key: usize,
     seat: &Seat,
     job: Job,
-    effort: Option<Effort>,
 ) -> Ended {
     board.set(key, "running", None);
-    let ended = leg(turn, seat, job, effort).await;
+    let ended = leg(turn, seat, job, seat.effort).await;
+    note_outcome(picker, seat, &ended);
     board.set(key, settled(&ended), None);
     let Ended::Unanswered(reason, history) = ended else {
         return ended;
@@ -355,12 +513,24 @@ async fn play(
     let Some(rescuer) = rescuer else {
         return Ended::Unanswered(reason, history);
     };
+    let rescuer = rescuer.thinking(Some(Effort::High), None);
     let added = board.add_fallback(key, &rescuer);
     let mut next = turn.clone();
     next.history = history;
-    let rescued = leg(&next, &rescuer, Job::Resume, rescuer.effort(Effort::High)).await;
+    let rescued = leg(&next, &rescuer, Job::Resume, rescuer.effort).await;
+    note_outcome(picker, &rescuer, &rescued);
     board.set(added, settled(&rescued), Some(FALLBACK_NOTE.to_owned()));
     rescued
+}
+
+/// Records for the model of `seat` whether the leg that `ended` so went through; a refusal says nothing of the model's health and is not recorded.
+fn note_outcome(picker: &SessionPicker, seat: &Seat, ended: &Ended) {
+    let ok = match ended {
+        Ended::Done(_) | Ended::HandedOff(_) => true,
+        Ended::Unanswered(reason, _) if refused(reason) => return,
+        _ => false,
+    };
+    picker.shared.fusion_memory.record(&seat.name, ok);
 }
 
 /// Whether a leg that failed for `reason` failed because its model declined to answer.
@@ -372,53 +542,59 @@ fn refused(reason: &str) -> bool {
 async fn rescuer(picker: &SessionPicker, seat: &Seat) -> Option<Seat> {
     match picker.slot(slots::REVIEW).await {
         Ok(Some((provider, id, _))) if provider != seat.provider => {
-            Some(Seat::new(provider, id, picker.provider))
+            Some(Seat::new(provider, id, picker.provider, &[]))
         }
         _ => None,
     }
 }
 
-/// Runs the turn on the drafter of `rule` alone, telling the client the leg as it goes; the conversation's own model keeps its effort, another drafts at medium effort.
-async fn single(turn: Turn, job: Job, picker: &SessionPicker, root: &Seat, rule: &Rule) -> Ended {
-    let solver = seat(picker, root, rule.drafter).await;
-    let mut board = Board::new(turn.shared.clone(), Pattern::Single, &[("solver", &solver)]);
-    let effort = (solver != *root)
-        .then(|| solver.effort(Effort::Medium))
-        .flatten();
-    play(&turn, picker, &mut board, 0, &solver, job, effort).await
+/// Runs the turn on `solver` alone, telling the client the leg, labelled `label`, as it goes.
+async fn single(
+    turn: Turn,
+    job: Job,
+    picker: &SessionPicker,
+    solver: &Seat,
+    label: Label,
+) -> Ended {
+    let mut board = Board::new(
+        turn.shared.clone(),
+        Pattern::Single,
+        label,
+        &[("solver", solver)],
+    );
+    play(&turn, picker, &mut board, 0, solver, job).await
 }
 
-/// Runs a cascade: the cheap drafter answers, the judge scores it, and the repairer goes on in the same turn when the score is below [`ACCEPTED`].
+/// Runs a cascade of `crew`: its drafter answers, the judge scores it, and the repairer goes on in the same turn when the score is below [`ACCEPTED`].
 async fn cascade(
     turn: Turn,
     job: Job,
     picker: &SessionPicker,
-    root: &Seat,
-    rule: &Rule,
+    crew: &Crew,
+    label: Label,
+    [judge, repairer]: [&Seat; 2],
     request: &str,
 ) -> Ended {
-    let drafter = seat(picker, root, rule.drafter).await;
-    let judge = seat(picker, root, rule.judge.unwrap_or(Role::Judge)).await;
-    let repairer = seat(picker, root, rule.repairer.unwrap_or(Role::Root)).await;
+    let drafter = &crew.drafter;
     let mut board = Board::new(
         turn.shared.clone(),
         Pattern::Cascade,
+        label,
         &[
-            ("drafter", &drafter),
-            ("judge", &judge),
-            ("repairer", &repairer),
+            ("drafter", drafter),
+            ("judge", judge),
+            ("repairer", repairer),
         ],
     );
     let start = turn.history.len();
-    let effort = drafter.effort(Effort::Medium);
-    let drafted = play(&turn, picker, &mut board, 0, &drafter, job, effort).await;
+    let drafted = play(&turn, picker, &mut board, 0, drafter, job).await;
     let Ended::Done(history) = drafted else {
         board.skip_rest(1);
         return drafted;
     };
     board.set(1, "running", None);
     let material = material(&turn, request, &history[start..]).await;
-    let verdict = review(picker, &judge, replies::JUDGE, material, replies::judged).await;
+    let verdict = review(picker, judge, replies::JUDGE, material, replies::judged).await;
     let judged = match verdict {
         Ok(judged) => judged,
         Err(reason) => {
@@ -435,29 +611,28 @@ async fn cascade(
     let mut next = turn;
     next.history = history;
     let notice = Job::Follow(repair_notice(&judged));
-    let effort = repairer.effort(Effort::High);
-    play(&next, picker, &mut board, 2, &repairer, notice, effort).await
+    play(&next, picker, &mut board, 2, repairer, notice).await
 }
 
-/// Runs a critique: the drafter answers, the critics look for issues side by side, and the drafter revises once in the same turn when any reports a blocking one.
+/// Runs a critique of `crew`: its drafter answers, the critics look for issues side by side, and the drafter revises once in the same turn when any reports a blocking one.
 async fn critique(
     turn: Turn,
     job: Job,
     picker: &SessionPicker,
-    root: &Seat,
-    rule: &Rule,
+    crew: &Crew,
+    label: Label,
     request: &str,
 ) -> Ended {
-    let drafter = seat(picker, root, rule.drafter).await;
-    let critics = critics(picker, root, &rule.critics).await;
-    let mut legs: Vec<(&str, &Seat)> = vec![("drafter", &drafter)];
+    let drafter = &crew.drafter;
+    let critics = &crew.critics;
+    let reviser = drafter.thinking(Some(Effort::High), drafter.effort);
+    let mut legs: Vec<(&str, &Seat)> = vec![("drafter", drafter)];
     legs.extend(critics.iter().map(|critic| ("critic", critic)));
-    legs.push(("repairer", &drafter));
-    let mut board = Board::new(turn.shared.clone(), Pattern::Critique, &legs);
+    legs.push(("repairer", &reviser));
+    let mut board = Board::new(turn.shared.clone(), Pattern::Critique, label, &legs);
     let revising = legs.len() - 1;
     let start = turn.history.len();
-    let effort = drafter.effort(Effort::Medium);
-    let drafted = play(&turn, picker, &mut board, 0, &drafter, job, effort).await;
+    let drafted = play(&turn, picker, &mut board, 0, drafter, job).await;
     let Ended::Done(history) = drafted else {
         board.skip_rest(1);
         return drafted;
@@ -493,28 +668,10 @@ async fn critique(
     let mut next = turn;
     next.history = history;
     let notice = Job::Follow(revise_notice(&blocking));
-    let effort = drafter.effort(Effort::High);
-    play(
-        &next, picker, &mut board, revising, &drafter, notice, effort,
-    )
-    .await
+    play(&next, picker, &mut board, revising, &reviser, notice).await
 }
 
-/// The models `roles` resolve to as critics, each once, those of another provider than the root's first, at most as many as `roles`.
-async fn critics(picker: &SessionPicker, root: &Seat, roles: &[Role]) -> Vec<Seat> {
-    let mut found: Vec<Seat> = Vec::new();
-    for role in roles {
-        let critic = seat(picker, root, *role).await;
-        if !found.contains(&critic) {
-            found.push(critic);
-        }
-    }
-    found.sort_by_key(|critic| critic.provider == root.provider);
-    found.truncate(roles.len().max(1));
-    found
-}
-
-/// Asks the model of `seat`, without tools and at high effort, with `system` about `material`, and reads its reply with `read`, within [`REVIEW_WAIT`].
+/// Asks the model of `seat`, without tools and at its effort, with `system` about `material`, and reads its reply with `read`, within [`REVIEW_WAIT`]; whether the request went through is recorded for the model.
 ///
 /// # Errors
 ///
@@ -527,8 +684,13 @@ async fn review<T>(
     read: fn(&str) -> Option<T>,
 ) -> Result<T, String> {
     let model = asker(picker, seat).await?;
-    let asked = omc_agent::ask_once(model.as_ref(), seat.effort(Effort::High), system, material);
-    match tokio::time::timeout(REVIEW_WAIT, asked).await {
+    let asked = omc_agent::ask_once(model.as_ref(), seat.effort, system, material);
+    let replied = tokio::time::timeout(REVIEW_WAIT, asked).await;
+    picker
+        .shared
+        .fusion_memory
+        .record(&seat.name, matches!(replied, Ok(Ok(_))));
+    match replied {
         Err(_) => Err(format!("no reply within {} seconds", REVIEW_WAIT.as_secs())),
         Ok(Err(error)) => Err(error.to_string()),
         Ok(Ok(text)) => read(&text).ok_or_else(|| "the reply could not be read".to_owned()),

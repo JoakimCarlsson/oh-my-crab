@@ -1,20 +1,23 @@
-//! Tests of fusion: the shipped table, reading the planner's, judge's and critics' replies, and the patterns run end to end with scripted models.
+//! Tests of fusion: the shipped table, staffing plans from the pool, stickiness and health, reading the planner's, judge's and critics' replies, and the patterns run end to end with scripted models.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use omc_context::{Discovered, Locations};
 use omc_providers::{
-    ChatModel, Message, Provider, ProviderError, REFUSAL, Reply, Request, Sink, ToolCall,
+    ChatModel, Effort, Message, Provider, ProviderError, REFUSAL, Reply, Request, Sink, ToolCall,
 };
 use omc_tools::Registry;
 use omc_wire::{Event, FusionLeg, SlotScope};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use super::policy::{Pattern, Policy, Role, Scores, shipped};
-use super::replies::{CRITIC, Critique, JUDGE, critiqued, judged, planned};
+use super::memory::Memory;
+use super::policy::{Part, Pattern, Policy, Rank, Rule, Scores, shipped};
+use super::replies::{CRITIC, Critique, JUDGE, Rating, critiqued, judged, planned, rated};
+use super::staff::{Bench, DEGRADED_RULE, Seat};
 use super::{ACCEPTED, Level};
+use crate::recommended::Tier;
 use crate::settings::Mode;
 use crate::shared::Shared;
 use crate::slots::{self, SlotFiles};
@@ -144,6 +147,32 @@ fn reviewed_by(
     models: &Models,
     review: &str,
 ) -> (Turn, Arc<Shared>, UnboundedReceiver<Event>) {
+    opened(
+        name,
+        level,
+        "m",
+        &[
+            (slots::ROUTINE, "cheap"),
+            (slots::REVIEW, review),
+            (slots::FAST, "fast"),
+        ],
+        &[
+            ("m", &models.root),
+            ("cheap", &models.cheap),
+            ("judge", &models.judge),
+            ("fast", &models.fast),
+        ],
+    )
+}
+
+/// A conversation open on Claude's model `root` at fusion `level`, its slots kept in a scratch folder `name` with each slot of `pins` set to its model in the user's file, and each id of `given` answered by its scripted model; with the turn to run in it and the events it sends.
+fn opened(
+    name: &str,
+    level: Level,
+    root: &str,
+    pins: &[(&str, &str)],
+    given: &[(&str, &Arc<Script>)],
+) -> (Turn, Arc<Shared>, UnboundedReceiver<Event>) {
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../build/tests/omc-session/fusion")
         .join(name);
@@ -151,11 +180,10 @@ fn reviewed_by(
     std::fs::create_dir_all(&dir).unwrap();
     let (out, events) = tokio::sync::mpsc::unbounded_channel();
     let shared = Shared::new(out);
-    let ids = ["m", "cheap", "judge", "fast"];
     shared.open(
         Provider::Claude,
-        ids.iter().map(|id| (*id).to_owned()).collect(),
-        "m".into(),
+        given.iter().map(|(id, _)| (*id).to_owned()).collect(),
+        root.into(),
         Mode::Yolo,
     );
     shared.set_fusion(level);
@@ -163,36 +191,26 @@ fn reviewed_by(
         user: Some(dir.join("slots.json")),
         project: None,
     };
-    for (slot, model) in [
-        (slots::ROUTINE, "cheap"),
-        (slots::REVIEW, review),
-        (slots::FAST, "fast"),
-    ] {
+    for (slot, model) in pins {
         files
             .set_slot(
                 SlotScope::User,
                 slot,
                 None,
-                Some(model.to_owned()),
+                Some((*model).to_owned()),
                 Vec::new(),
             )
             .unwrap();
     }
     shared.set_slot_files(files);
-    let given: [(&str, &Arc<Script>); 4] = [
-        ("m", &models.root),
-        ("cheap", &models.cheap),
-        ("judge", &models.judge),
-        ("fast", &models.fast),
-    ];
     shared.named_models.lock().unwrap().extend(
         given
-            .into_iter()
-            .map(|(id, model)| (id.to_owned(), model.clone() as Arc<dyn ChatModel>)),
+            .iter()
+            .map(|(id, model)| ((*id).to_owned(), (*model).clone() as Arc<dyn ChatModel>)),
     );
     let turn = Turn {
         provider: Provider::Claude,
-        model: "m".into(),
+        model: root.into(),
         base: Arc::new(Registry::builtin(&dir).unwrap()),
         denied: Arc::new(Vec::new()),
         discovered: Arc::new(Discovered::default()),
@@ -216,15 +234,23 @@ fn reviewed_by(
     (turn, shared, events)
 }
 
-/// The legs of the last `Fusion` event among `events`, with its pattern; nothing when none was sent.
-fn last_fusion(events: &mut UnboundedReceiver<Event>) -> Option<(String, Vec<FusionLeg>)> {
+/// The last `Fusion` event among `events`; nothing when none was sent.
+fn last_event(events: &mut UnboundedReceiver<Event>) -> Option<Event> {
     let mut last = None;
     while let Ok(event) = events.try_recv() {
-        if let Event::Fusion { pattern, legs } = event {
-            last = Some((pattern, legs));
+        if matches!(event, Event::Fusion { .. }) {
+            last = Some(event);
         }
     }
     last
+}
+
+/// The legs of the last `Fusion` event among `events`, with its pattern; nothing when none was sent.
+fn last_fusion(events: &mut UnboundedReceiver<Event>) -> Option<(String, Vec<FusionLeg>)> {
+    match last_event(events)? {
+        Event::Fusion { pattern, legs, .. } => Some((pattern, legs)),
+        _ => None,
+    }
 }
 
 /// Each leg of `legs` as its role, model and state.
@@ -253,24 +279,93 @@ const CODE_HEAVY: &str = "Sure:\n```json\n{\"reasoning\": 2, \"code_generation\"
 const HARD_THINKING: &str =
     "{\"reasoning\":5,\"code_generation\":2,\"debugging\":2,\"tool_use\":2}";
 
-/// The shipped table parses and passes its checks, and a table breaking each check is refused.
+/// A minimal valid table in which `standard` is the standard level's rules, written as JSON.
+fn table_with_standard(standard: &str) -> String {
+    format!(
+        r#"{{"version":1,"standard":{standard},"high":[{{"id":"h","pattern":"single","drafter":{{"tier":"root"}}}}],"max":[{{"id":"x","pattern":"single","drafter":{{"tier":"root"}}}}]}}"#
+    )
+}
+
+/// The shipped table parses and passes its checks, a small valid table parses, and a table breaking each check is refused: a wrong version, a level without rules or without a default rule last, a cascade without a repairer, too many critics for the level, a bound that is no score, an unknown need, tier or role, a standard rule that is not single, an effort that is no effort, a rule without an id, and two rules sharing an id.
 #[test]
-fn the_shipped_policy_is_valid() {
+fn policies_are_validated() {
     shipped().unwrap();
+    let single = r#"{"id":"s","pattern":"single","drafter":{"tier":"small","effort":"low"}}"#;
+    Policy::parse(&table_with_standard(&format!("[{single}]"))).unwrap();
     let broken = [
-        r#"{"standard":[],"high":[{"pattern":"single","drafter":"root"}],"max":[{"pattern":"single","drafter":"root"}]}"#,
-        r#"{"standard":[{"at_least":{"reasoning":3},"pattern":"single","drafter":"root"}],"high":[{"pattern":"single","drafter":"root"}],"max":[{"pattern":"single","drafter":"root"}]}"#,
-        r#"{"standard":[{"pattern":"cascade","drafter":"cheap","judge":"judge"}],"high":[{"pattern":"single","drafter":"root"}],"max":[{"pattern":"single","drafter":"root"}]}"#,
-        r#"{"standard":[{"pattern":"critique","drafter":"root","critics":["critic","critic","root"]}],"high":[{"pattern":"single","drafter":"root"}],"max":[{"pattern":"single","drafter":"root"}]}"#,
-        r#"{"standard":[{"at_least":{"reasoning":9},"pattern":"single","drafter":"root"},{"pattern":"single","drafter":"root"}],"high":[{"pattern":"single","drafter":"root"}],"max":[{"pattern":"single","drafter":"root"}]}"#,
-        r#"{"standard":[{"at_least":{"speed":3},"pattern":"single","drafter":"root"},{"pattern":"single","drafter":"root"}],"high":[{"pattern":"single","drafter":"root"}],"max":[{"pattern":"single","drafter":"root"}]}"#,
+        table_with_standard(&format!("[{single}]")).replace("\"version\":1", "\"version\":2"),
+        table_with_standard("[]"),
+        table_with_standard(
+            r#"[{"id":"s","at_least":{"reasoning":3},"pattern":"single","drafter":{"tier":"root"}}]"#,
+        ),
+        table_with_standard(
+            r#"[{"id":"c","pattern":"cascade","drafter":{"tier":"mid"},"judge":{"tier":"frontier"}}]"#,
+        ),
+        table_with_standard(
+            r#"[{"id":"c","pattern":"critique","drafter":{"tier":"root"},"critics":[{"tier":"mid"}]}]"#,
+        ),
+        table_with_standard(&format!(
+            r#"[{{"id":"b","at_least":{{"reasoning":9}},"pattern":"single","drafter":{{"tier":"root"}}}},{single}]"#
+        )),
+        table_with_standard(&format!(
+            r#"[{{"id":"b","at_least":{{"speed":3}},"pattern":"single","drafter":{{"tier":"root"}}}},{single}]"#
+        )),
+        table_with_standard(r#"[{"id":"s","pattern":"single","drafter":{"tier":"huge"}}]"#),
+        table_with_standard(
+            r#"[{"id":"s","pattern":"single","drafter":{"tier":"root"},"oracle":{"tier":"root"}}]"#,
+        ),
+        table_with_standard(r#"[{"id":"s","pattern":"single","drafter":{"tier":"root","effort":"hard"}}]"#),
+        table_with_standard(r#"[{"id":" ","pattern":"single","drafter":{"tier":"root"}}]"#),
+        table_with_standard(r#"[{"id":"h","pattern":"single","drafter":{"tier":"root"}}]"#),
+        r#"{"version":1,"standard":[{"id":"s","pattern":"single","drafter":{"tier":"root"}}],"high":[{"id":"h","pattern":"single","drafter":{"tier":"root"}}],"max":[{"id":"x","pattern":"critique","drafter":{"tier":"root"},"critics":[{"tier":"mid"},{"tier":"mid"},{"tier":"mid"},{"tier":"mid"}]}]}"#.to_owned(),
+        r#"{"version":1,"standard":[{"id":"s","pattern":"single","drafter":{"tier":"root"}}],"high":[{"id":"h","pattern":"critique","drafter":{"tier":"root"},"critics":[{"tier":"mid"},{"tier":"mid"},{"tier":"mid"}]}],"max":[{"id":"x","pattern":"single","drafter":{"tier":"root"}}]}"#.to_owned(),
     ];
-    for text in broken {
+    for text in &broken {
         assert!(Policy::parse(text).is_err(), "accepted: {text}");
     }
 }
 
-/// The shipped table sends simple work to the cheap model alone, code-heavy work through a cascade, and hard reasoning at high through a critique, with two critics at max.
+/// Every score at the standard level plans exactly one model, of the tier the scores call for.
+#[test]
+fn standard_always_plans_one_model() {
+    let policy = shipped().unwrap();
+    let range = 1..=5;
+    for reasoning in range.clone() {
+        for code_generation in range.clone() {
+            for debugging in range.clone() {
+                for tool_use in range.clone() {
+                    let scores = Scores {
+                        reasoning,
+                        code_generation,
+                        debugging,
+                        tool_use,
+                    };
+                    let rule = policy.choose(Level::Standard, &scores).unwrap();
+                    assert_eq!(rule.pattern, Pattern::Single, "{scores:?}");
+                    assert!(rule.id.starts_with("standard."), "{}", rule.id);
+                }
+            }
+        }
+    }
+    let tier = |reasoning, code_generation| {
+        let scores = Scores {
+            reasoning,
+            code_generation,
+            debugging: 1,
+            tool_use: 1,
+        };
+        let rule = policy.choose(Level::Standard, &scores).unwrap();
+        (rule.id.clone(), rule.drafter.tier)
+    };
+    assert_eq!(tier(1, 1), ("standard.trivial".to_owned(), Rank::Small));
+    assert_eq!(tier(3, 3), ("standard.default".to_owned(), Rank::Mid));
+    assert_eq!(
+        tier(5, 2),
+        ("standard.hard-reasoning".to_owned(), Rank::Root)
+    );
+}
+
+/// The shipped table cascades code-heavy work at high, critiques hard reasoning at high with one critic and at max with three, and plans nothing for off; efforts are the table's.
 #[test]
 fn the_shipped_policy_plans_sensibly() {
     let policy = shipped().unwrap();
@@ -280,26 +375,259 @@ fn the_shipped_policy_plans_sensibly() {
         debugging,
         tool_use,
     };
-    let trivial = scores(1, 1, 1, 1);
-    let chosen = policy.choose(Level::Standard, &trivial).unwrap();
-    assert_eq!(
-        (chosen.pattern, chosen.drafter),
-        (Pattern::Single, Role::Cheap)
-    );
     let coding = scores(2, 5, 1, 3);
-    let chosen = policy.choose(Level::Standard, &coding).unwrap();
+    let chosen = policy.choose(Level::High, &coding).unwrap();
+    assert_eq!(chosen.id, "high.codegen-cascade");
     assert_eq!(chosen.pattern, Pattern::Cascade);
-    assert_eq!(chosen.repairer, Some(Role::Root));
+    assert_eq!(chosen.drafter.effort(), Some(Effort::Medium));
+    assert_eq!(
+        chosen.repairer.as_ref().map(|part| part.tier),
+        Some(Rank::Root)
+    );
     let thinking = scores(5, 2, 2, 2);
-    assert_eq!(
-        policy.choose(Level::High, &thinking).unwrap().pattern,
-        Pattern::Critique
-    );
-    assert_eq!(
-        policy.choose(Level::Max, &thinking).unwrap().critics.len(),
-        2
-    );
+    let high = policy.choose(Level::High, &thinking).unwrap();
+    assert_eq!((high.pattern, high.critics.len()), (Pattern::Critique, 1));
+    let max = policy.choose(Level::Max, &thinking).unwrap();
+    assert_eq!(max.id, "max.reasoning-critique3");
+    assert_eq!(max.critics.len(), 3);
     assert!(policy.choose(Level::Off, &thinking).is_none());
+}
+
+/// A seat for the model `id` of `provider` made by `family`, of `tier` and `cost`, named as the conversation's provider names it when it is Copilot.
+fn seat(provider: Provider, id: &str, family: &str, tier: Tier, cost: u32) -> Seat {
+    Seat {
+        provider,
+        id: id.to_owned(),
+        name: id.to_owned(),
+        family: family.to_owned(),
+        tier,
+        cost,
+        effort: None,
+    }
+}
+
+/// A bench of a Copilot conversation on Claude Opus, with a pool mixing Anthropic and OpenAI models of every tier, nothing pinned and every model healthy.
+fn mixed_bench() -> Bench {
+    let copilot = |id: &str, family: &str, tier: Tier, cost: u32| {
+        seat(Provider::Copilot, id, family, tier, cost)
+    };
+    Bench {
+        root: copilot("claude-opus-5.5", "anthropic", Tier::Frontier, 5),
+        pool: vec![
+            copilot("claude-haiku-5.5", "anthropic", Tier::Small, 1),
+            copilot("gpt-6-luna", "openai", Tier::Small, 1),
+            copilot("claude-sonnet-5.5", "anthropic", Tier::Mid, 3),
+            copilot("gpt-6.1-terra", "openai", Tier::Mid, 3),
+            copilot("claude-opus-5.5", "anthropic", Tier::Frontier, 5),
+            copilot("gpt-6.1-sol", "openai", Tier::Frontier, 6),
+        ],
+        routine: None,
+        review: None,
+        sick: HashSet::new(),
+        errors: HashMap::new(),
+    }
+}
+
+/// The names of the critics `bench` staffs for the shipped max rule for hard reasoning.
+fn max_critics(bench: &Bench) -> Vec<String> {
+    let policy = shipped().unwrap();
+    let thinking = Scores {
+        reasoning: 5,
+        code_generation: 2,
+        debugging: 2,
+        tool_use: 2,
+    };
+    let rule = policy.choose(Level::Max, &thinking).unwrap();
+    bench
+        .staff(rule)
+        .critics
+        .iter()
+        .map(|critic| critic.name.clone())
+        .collect()
+}
+
+/// At max on a pool mixing families, the conversation's model drafts and three distinct critics of the other family review it, the frontier one first; on a pool of one family, the critics are the provider's other models, never the drafter.
+#[test]
+fn max_staffs_three_critics_of_another_family() {
+    let bench = mixed_bench();
+    assert_eq!(
+        max_critics(&bench),
+        ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]
+    );
+    let claude =
+        |id: &str, tier: Tier, cost: u32| seat(Provider::Claude, id, "anthropic", tier, cost);
+    let single_family = Bench {
+        root: claude("claude-opus-5-5", Tier::Frontier, 5),
+        pool: vec![
+            claude("claude-haiku-5-5", Tier::Small, 1),
+            claude("claude-sonnet-5-5", Tier::Mid, 3),
+            claude("claude-opus-5-5", Tier::Frontier, 5),
+        ],
+        ..mixed_bench()
+    };
+    assert_eq!(
+        max_critics(&single_family),
+        ["claude-sonnet-5-5", "claude-haiku-5-5"]
+    );
+    let alone = Bench {
+        pool: Vec::new(),
+        ..single_family
+    };
+    assert_eq!(max_critics(&alone), ["claude-opus-5-5"]);
+}
+
+/// A rule asking for the mid tier at medium effort as drafter and a frontier judge.
+fn cascade_rule() -> Rule {
+    Rule {
+        pattern: Pattern::Cascade,
+        drafter: Part::new(Rank::Mid, Some(Effort::Medium)),
+        judge: Some(Part::new(Rank::Frontier, Some(Effort::High))),
+        repairer: Some(Part::new(Rank::Root, Some(Effort::High))),
+        ..Rule::single_root("test.cascade")
+    }
+}
+
+/// A sick model is replaced by the next healthy one of its tier; when no model of a tier the plan needs is healthy, the plan falls back to one model, the conversation's own when it is healthy, else the healthy one of the highest tier with the lowest error rate.
+#[test]
+fn health_replaces_and_degrades() {
+    let mut bench = mixed_bench();
+    let crew = bench.staff(&cascade_rule());
+    assert_eq!(crew.drafter.name, "claude-sonnet-5.5");
+    bench.sick.insert("claude-sonnet-5.5".to_owned());
+    let crew = bench.staff(&cascade_rule());
+    assert_eq!(
+        (crew.rule.as_str(), crew.drafter.name.as_str()),
+        ("test.cascade", "gpt-6.1-terra")
+    );
+    bench.sick.insert("gpt-6.1-terra".to_owned());
+    let crew = bench.staff(&cascade_rule());
+    assert_eq!(crew.rule, DEGRADED_RULE);
+    assert_eq!(crew.pattern, Pattern::Single);
+    assert_eq!(crew.drafter.name, "claude-opus-5.5");
+    bench.sick.insert("claude-opus-5.5".to_owned());
+    bench.errors.insert("gpt-6.1-sol".to_owned(), 0.4);
+    bench.errors.insert("claude-haiku-5.5".to_owned(), 0.0);
+    assert_eq!(bench.ranked().name, "gpt-6.1-sol");
+    bench.sick.insert("gpt-6.1-sol".to_owned());
+    assert_eq!(bench.ranked().name, "claude-haiku-5.5");
+}
+
+/// A model the reader set for the `routine` slot drafts in place of the pool's, and one set for `review` judges and is the first critic.
+#[test]
+fn user_slots_pin_roles() {
+    let pinned = seat(Provider::Copilot, "my-drafter", "acme", Tier::Small, 1);
+    let reviewer = seat(Provider::Copilot, "my-reviewer", "acme", Tier::Small, 1);
+    let bench = Bench {
+        routine: Some(pinned),
+        review: Some(reviewer),
+        ..mixed_bench()
+    };
+    let crew = bench.staff(&cascade_rule());
+    assert_eq!(crew.drafter.name, "my-drafter");
+    assert_eq!(
+        crew.judge.map(|judge| judge.name).as_deref(),
+        Some("my-reviewer")
+    );
+    assert_eq!(max_critics(&bench)[0], "my-reviewer");
+}
+
+/// The last plan is kept when the ratings jitter by less than two and the task did not shift, and replaced when the task shifts, a rating moves by two, or the level changes.
+#[test]
+fn plans_stick_until_the_task_changes() {
+    let policy = shipped().unwrap();
+    let memory = Memory::default();
+    let rating = |reasoning, shift| Rating {
+        scores: Scores {
+            reasoning,
+            code_generation: 3,
+            debugging: 2,
+            tool_use: 2,
+        },
+        shift,
+    };
+    let settle = |rating: Rating, level: Level| {
+        let chosen = policy.choose(level, &rating.scores).unwrap();
+        let (rule, sticky) = memory.settle(chosen, &rating, level, "m");
+        (rule.id, sticky)
+    };
+    assert_eq!(
+        settle(rating(4, false), Level::High),
+        ("high.reasoning-critique".to_owned(), false)
+    );
+    assert_eq!(
+        settle(rating(3, false), Level::High),
+        ("high.reasoning-critique".to_owned(), true)
+    );
+    assert_eq!(
+        settle(rating(3, true), Level::High),
+        ("high.default".to_owned(), false)
+    );
+    assert_eq!(
+        settle(rating(5, false), Level::High),
+        ("high.reasoning-critique".to_owned(), false)
+    );
+    assert_eq!(
+        settle(rating(5, false), Level::Max),
+        ("max.reasoning-critique3".to_owned(), false)
+    );
+}
+
+/// A user's policy file replaces the shipped table when it is valid and the project's wins over it; one that is not valid is ignored with a warning.
+#[test]
+fn policy_files_override_the_shipped_table() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../build/tests/omc-session/fusion/policy-files");
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = dir.join("config");
+    let project = dir.join("project");
+    std::fs::create_dir_all(config.join("oh-my-crab")).unwrap();
+    std::fs::create_dir_all(project.join(".oh-my-crab")).unwrap();
+    let user = table_with_standard(
+        r#"[{"id":"user.only","pattern":"single","drafter":{"tier":"small"}}]"#,
+    );
+    std::fs::write(config.join("oh-my-crab/fusion-policy.json"), &user).unwrap();
+    let memory = Memory::default();
+    assert!(memory.load_policy(Some(&config), None).is_empty());
+    let scores = Scores {
+        reasoning: 5,
+        code_generation: 5,
+        debugging: 5,
+        tool_use: 5,
+    };
+    let chosen = |memory: &Memory| {
+        memory
+            .policy()
+            .unwrap()
+            .choose(Level::Standard, &scores)
+            .unwrap()
+            .id
+            .clone()
+    };
+    assert_eq!(chosen(&memory), "user.only");
+    let own = table_with_standard(
+        r#"[{"id":"project.only","pattern":"single","drafter":{"tier":"mid"}}]"#,
+    );
+    std::fs::write(project.join(".oh-my-crab/fusion-policy.json"), &own).unwrap();
+    assert!(memory.load_policy(Some(&config), Some(&project)).is_empty());
+    assert_eq!(chosen(&memory), "project.only");
+    std::fs::write(
+        project.join(".oh-my-crab/fusion-policy.json"),
+        "{\"version\":1}",
+    )
+    .unwrap();
+    std::fs::write(config.join("oh-my-crab/fusion-policy.json"), "not json").unwrap();
+    let warnings = memory.load_policy(Some(&config), Some(&project));
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("is not valid"), "{warnings:?}");
+    assert_eq!(chosen(&memory), "standard.hard-reasoning");
+}
+
+/// The planner's reply is read with the shift flag, which defaults to no shift.
+#[test]
+fn planner_replies_carry_the_shift() {
+    let reply = r#"{"reasoning":1,"code_generation":2,"debugging":3,"tool_use":4,"shift":"yes"}"#;
+    assert!(rated(reply).unwrap().shift);
+    assert!(!rated(HARD_THINKING).unwrap().shift);
 }
 
 /// The planner's reply is read from bare JSON, fenced JSON in prose, strings and fractions held to the score range; a reply missing a need or holding no object reads as nothing.
@@ -384,7 +712,7 @@ async fn a_cascade_accepts_a_good_score() {
         judge: Script::new(&[&format!("{{\"score\":{ACCEPTED},\"reasons\":[\"fine\"]}}")]),
         fast: Script::new(&[CODE_HEAVY]),
     };
-    let (turn, _shared, mut events) = conversation("cascade-accept", Level::Standard, &models);
+    let (turn, _shared, mut events) = conversation("cascade-accept", Level::High, &models);
     let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
         panic!("the turn failed");
     };
@@ -414,7 +742,7 @@ async fn a_cascade_escalates_a_poor_score() {
         judge: Script::new(&["{\"score\":2,\"reasons\":[\"the flag is never read\"]}"]),
         fast: Script::new(&[CODE_HEAVY]),
     };
-    let (turn, _shared, mut events) = conversation("cascade-escalate", Level::Standard, &models);
+    let (turn, _shared, mut events) = conversation("cascade-escalate", Level::High, &models);
     let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
         panic!("the turn failed");
     };
@@ -567,7 +895,7 @@ async fn a_refused_repairer_falls_back_to_another_provider() {
         fast: Script::new(&[CODE_HEAVY]),
     };
     let (turn, _shared, mut events) =
-        reviewed_by("refused-repairer", Level::Standard, &models, "openai/judge");
+        reviewed_by("refused-repairer", Level::High, &models, "openai/judge");
     let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
         panic!("the turn failed");
     };
@@ -627,7 +955,7 @@ async fn the_judge_is_shown_the_commands_the_turn_ran() {
         judge: Script::new(&["{\"score\":4,\"reasons\":[]}"]),
         fast: Script::new(&[CODE_HEAVY]),
     };
-    let (turn, _shared, _events) = conversation("judge-commands", Level::Standard, &models);
+    let (turn, _shared, _events) = conversation("judge-commands", Level::High, &models);
     let Ended::Done(_) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
         panic!("the turn failed");
     };
@@ -667,4 +995,288 @@ async fn critics_are_shown_the_commands_the_turn_ran() {
         "{shown}"
     );
     assert_eq!(super::commands(&[]), "(no commands were run in this turn)");
+}
+
+/// The rule, level and effort of each leg in the last `Fusion` event among `events`.
+fn labels(
+    events: &mut UnboundedReceiver<Event>,
+) -> (Option<String>, Option<String>, bool, Vec<FusionLeg>) {
+    match last_event(events) {
+        Some(Event::Fusion {
+            legs,
+            rule,
+            level,
+            sticky,
+            ..
+        }) => (rule, level, sticky, legs),
+        other => panic!("no Fusion event: {other:?}"),
+    }
+}
+
+/// A planner reply rating reasoning fairly high, as a hard design question is rated.
+const THINKING: &str = "{\"reasoning\":4,\"code_generation\":3,\"debugging\":2,\"tool_use\":2}";
+
+/// A planner reply rating reasoning one lower than [`THINKING`], the task unchanged.
+const JITTER: &str =
+    "{\"reasoning\":3,\"code_generation\":3,\"debugging\":2,\"tool_use\":2,\"shift\":false}";
+
+/// A critic's reply that finds nothing.
+const CLEAN: &str = "{\"blocking\":[],\"non_blocking\":[]}";
+
+/// The planner is shown the reader's last requests, cut short and without Fusion's own notices, and the previous plan's rule; a second prompt rated a little differently keeps the first plan and is told as sticky.
+#[tokio::test]
+async fn the_planner_is_shown_recent_requests_and_the_previous_plan() {
+    let models = Models {
+        root: Script::new(&["one", "two"]),
+        cheap: Script::new(&[]),
+        judge: Script::new(&[CLEAN, CLEAN]),
+        fast: Script::new(&[THINKING, JITTER]),
+    };
+    let (mut turn, _shared, mut events) = conversation("rater-input", Level::High, &models);
+    turn.history = vec![
+        Message::User("first ask about the parser".into()),
+        Message::Assistant(Reply {
+            text: "ok".into(),
+            ..Reply::default()
+        }),
+        Message::User("<fusion-review>\nnot a request".into()),
+        Message::User("y".repeat(2_000)),
+    ];
+    let again = turn.clone();
+    let Ended::Done(_) = turn.run(Job::Prompt("design it".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    let shown = models.fast.prompts();
+    assert!(
+        shown[0].contains("first ask about the parser"),
+        "{}",
+        shown[0]
+    );
+    assert!(
+        shown[0].contains("<previous-plan>none</previous-plan>"),
+        "{}",
+        shown[0]
+    );
+    assert!(!shown[0].contains("not a request"), "{}", shown[0]);
+    assert!(shown[0].contains(" (cut)") && !shown[0].contains(&"y".repeat(601)));
+    assert!(shown[0].contains("<request>\ndesign it\n</request>"));
+    let (rule, level, sticky, _) = labels(&mut events);
+    assert_eq!(
+        (rule.as_deref(), level.as_deref(), sticky),
+        (Some("high.reasoning-critique"), Some("high"), false)
+    );
+    let Ended::Done(_) = again
+        .run(Job::Prompt("and the lexer".into(), Vec::new()))
+        .await
+    else {
+        panic!("the turn failed");
+    };
+    let shown = models.fast.prompts();
+    assert!(
+        shown[1].contains("<previous-plan>high.reasoning-critique</previous-plan>"),
+        "{}",
+        shown[1]
+    );
+    let (rule, _, sticky, legs) = labels(&mut events);
+    assert_eq!(
+        (rule.as_deref(), sticky),
+        (Some("high.reasoning-critique"), true)
+    );
+    assert_eq!(states(&legs)[0], ("drafter", "m", "done"));
+}
+
+/// With nothing pinned, roles are staffed from the provider's pool by tier, and the event tells the rule that fired, the level and each leg's effort as the table sets it.
+#[tokio::test]
+async fn the_event_tells_the_rule_level_and_efforts() {
+    let opus = Script::new(&["{\"score\":4,\"reasons\":[]}"]);
+    let sonnet = Script::new(&["drafted"]);
+    let fast = Script::new(&[CODE_HEAVY]);
+    let (turn, _shared, mut events) = opened(
+        "event-labels",
+        Level::High,
+        "claude-opus-5-5",
+        &[(slots::FAST, "fast")],
+        &[
+            ("claude-opus-5-5", &opus),
+            ("claude-sonnet-5-5", &sonnet),
+            ("fast", &fast),
+        ],
+    );
+    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "drafted");
+    let (rule, level, sticky, legs) = labels(&mut events);
+    assert_eq!(
+        (rule.as_deref(), level.as_deref(), sticky),
+        (Some("high.codegen-cascade"), Some("high"), false)
+    );
+    let told: Vec<(&str, &str, Option<&str>)> = legs
+        .iter()
+        .map(|leg| (leg.role.as_str(), leg.model.as_str(), leg.effort.as_deref()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("drafter", "claude-sonnet-5-5", Some("medium")),
+            ("judge", "claude-opus-5-5", Some("high")),
+            ("repairer", "claude-opus-5-5", Some("high"))
+        ]
+    );
+    let wire = serde_json::to_string(&last_event_of(legs, rule)).unwrap();
+    assert!(
+        wire.contains("\"rule\":\"high.codegen-cascade\"")
+            && wire.contains("\"effort\":\"medium\""),
+        "{wire}"
+    );
+}
+
+/// A `Fusion` event with `legs` and `rule` at the high level, as the client reads it.
+fn last_event_of(legs: Vec<FusionLeg>, rule: Option<String>) -> Event {
+    Event::Fusion {
+        pattern: "cascade".into(),
+        legs,
+        rule,
+        level: Some("high".into()),
+        sticky: false,
+    }
+}
+
+/// A pinned model that failed half its recent requests is not given its role; with no other model of its tier usable, the plan falls back to the conversation's model alone and is told as `health.single`.
+#[tokio::test]
+async fn an_erroring_model_degrades_the_plan() {
+    let models = Models {
+        root: Script::new(&["answered"]),
+        cheap: Script::new(&[]),
+        judge: Script::new(&[]),
+        fast: Script::new(&[JITTER]),
+    };
+    let (turn, shared, mut events) = conversation("health", Level::Standard, &models);
+    shared.fusion_memory.record("cheap", true);
+    shared.fusion_memory.record("cheap", false);
+    let Ended::Done(history) = turn.run(Job::Prompt("tidy it".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "answered");
+    assert_eq!(models.cheap.asked(), 0);
+    let (rule, _, _, legs) = labels(&mut events);
+    assert_eq!(rule.as_deref(), Some(DEGRADED_RULE));
+    assert_eq!(states(&legs), [("solver", "m", "done")]);
+}
+
+/// A scratch folder named `name` under the workspace's `build/tests`, emptied first.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../build/tests/omc-session/fusion-persist")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The last plan saved with a conversation is taken back when the conversation is opened again, so the next prompt keeps it; a saved plan whose rule the table no longer has is dropped.
+#[test]
+fn a_restart_keeps_the_sticky_plan() {
+    let policy = shipped().unwrap();
+    let rating = |reasoning| Rating {
+        scores: Scores {
+            reasoning,
+            code_generation: 3,
+            debugging: 2,
+            tool_use: 2,
+        },
+        shift: false,
+    };
+    let path = scratch("sticky").join("conversation.jsonl");
+    {
+        let (journal, _) = omc_agent::Journal::open(&path, None).unwrap();
+        let memory = Memory::default();
+        let first = rating(4);
+        let chosen = policy.choose(Level::High, &first.scores).unwrap();
+        memory.settle(chosen, &first, Level::High, "m");
+        journal
+            .save_fact(super::PLAN_FACT, &memory.saved())
+            .unwrap();
+    }
+    let (journal, _) = omc_agent::Journal::open(&path, None).unwrap();
+    let memory = Memory::default();
+    memory.restore(journal.fact(super::PLAN_FACT));
+    let kept = memory.last().unwrap();
+    assert_eq!(kept.rule.id, "high.reasoning-critique");
+    assert_eq!(kept.level, Level::High);
+    assert_eq!(kept.root, "m");
+    assert_eq!(kept.scores.reasoning, 4);
+    let next = rating(3);
+    let chosen = policy.choose(Level::High, &next.scores).unwrap();
+    let (rule, sticky) = memory.settle(chosen, &next, Level::High, "m");
+    assert_eq!(
+        (rule.id.as_str(), sticky),
+        ("high.reasoning-critique", true)
+    );
+    memory.restore(Some(serde_json::json!({
+        "rule": "gone",
+        "level": "high",
+        "root": "m",
+        "scores": kept.scores,
+    })));
+    assert!(memory.last().is_none());
+}
+
+/// Each model's recent outcomes are saved after each one, the latest ten of each, without leaving a temporary file, and read back by a memory loaded from the same file.
+#[test]
+fn health_survives_a_reload() {
+    let path = scratch("health").join("fusion-health.json");
+    let memory = Memory::default();
+    memory.load_health(path.clone());
+    memory.record("flaky", false);
+    memory.record("flaky", false);
+    memory.record("fine", true);
+    let reloaded = Memory::default();
+    reloaded.load_health(path.clone());
+    assert_eq!(reloaded.error_rate("flaky"), Some(1.0));
+    assert_eq!(reloaded.error_rate("fine"), None);
+    for _ in 0..12 {
+        reloaded.record("fine", true);
+    }
+    let saved: HashMap<String, Vec<serde_json::Value>> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["fine"].len(), 10);
+    assert_eq!(saved["flaky"].len(), 2);
+    let left = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+    assert_eq!(left, 1);
+}
+
+/// Outcomes saved more than an hour ago are dropped when the file is read back.
+#[test]
+fn stale_outcomes_are_dropped() {
+    let path = scratch("stale").join("fusion-health.json");
+    let memory = Memory::default();
+    memory.load_health(path.clone());
+    let old = super::memory::now() - super::memory::HEALTH_TTL - 60;
+    memory.record_at("old", false, old);
+    memory.record_at("old", false, old);
+    memory.record_at("mixed", false, old);
+    memory.record_at("mixed", false, old);
+    memory.record("mixed", true);
+    memory.record("mixed", true);
+    assert_eq!(memory.error_rate("old"), Some(1.0));
+    let reloaded = Memory::default();
+    reloaded.load_health(path);
+    assert_eq!(reloaded.error_rate("old"), None);
+    assert_eq!(reloaded.error_rate("mixed"), Some(0.0));
+}
+
+/// A health file that is not valid is ignored: the outcomes start empty and the next one replaces it.
+#[test]
+fn a_corrupt_health_file_is_ignored() {
+    let path = scratch("corrupt").join("fusion-health.json");
+    std::fs::write(&path, "{ not json").unwrap();
+    let memory = Memory::default();
+    memory.load_health(path.clone());
+    assert_eq!(memory.error_rate("any"), None);
+    memory.record("any", true);
+    memory.record("any", false);
+    let reloaded = Memory::default();
+    reloaded.load_health(path);
+    assert_eq!(reloaded.error_rate("any"), Some(0.5));
 }

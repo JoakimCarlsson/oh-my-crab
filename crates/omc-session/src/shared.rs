@@ -107,6 +107,8 @@ pub(crate) struct Shared {
     pub(crate) reviews: crate::review::Reviews,
     /// How far each prompt is planned across several models; off until the reader picks a level.
     fusion: Mutex<crate::fusion::Level>,
+    /// What Fusion keeps between prompts: the policy table, the last plan and each model's recent outcomes.
+    pub(crate) fusion_memory: crate::fusion::Memory,
     /// What the conversation cost so far.
     pub(crate) ledger: crate::spend::Ledger,
     /// Where the model slots are kept: the user's file, and the project's once a trusted project is open.
@@ -198,6 +200,7 @@ impl Shared {
             goals: crate::goal::Goals::default(),
             reviews: crate::review::Reviews::default(),
             fusion: Mutex::new(crate::fusion::Level::Off),
+            fusion_memory: crate::fusion::Memory::default(),
             ledger: crate::spend::Ledger::default(),
             slot_files: Mutex::new(if cfg!(test) {
                 crate::slots::SlotFiles::default()
@@ -397,6 +400,7 @@ impl Shared {
         self.plans.set_autosave(false);
         self.jobs.set_waking(true);
         self.set_fusion(crate::fusion::Level::Off);
+        self.fusion_memory.forget();
         self.approvals.set_yolo(mode == Mode::Yolo);
     }
 

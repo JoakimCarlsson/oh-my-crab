@@ -7,13 +7,18 @@ use serde_json::Value;
 use super::policy::{HIGHEST, LOWEST, Need, Scores};
 
 /// What the planner is told it does.
-pub(crate) const PLANNER: &str = "You plan how a coding agent answers a request. Rate how much \
-the request needs of each capability, from 1 (hardly at all) to 5 (it is the heart of the task): \
-reasoning (design, tradeoffs, proofs, thinking a hard problem through), code_generation (writing \
-or changing code), debugging (finding why something fails), tool_use (many searches, commands and \
-edits across the project). A question about the code needs little code_generation; a one-line \
-fix needs little of anything. Reply with only a JSON object and nothing else, for example \
-{\"reasoning\":2,\"code_generation\":4,\"debugging\":1,\"tool_use\":3}.";
+pub(crate) const PLANNER: &str = "You plan how a coding agent answers a request. You are given \
+the last few requests of the conversation, oldest first, the id of the plan the previous request \
+was answered with, and the request to plan. Rate how much the request needs of each capability, \
+from 1 (hardly at all) to 5 (it is the heart of the task): reasoning (design, tradeoffs, proofs, \
+thinking a hard problem through), code_generation (writing or changing code), debugging (finding \
+why something fails), tool_use (many searches, commands and edits across the project). A \
+question about the code needs little code_generation; a one-line fix needs little of anything; a \
+short follow-up such as \"go on\" or \"also do X\" needs what the task it follows needs. Say \
+whether the request starts a different task from the previous requests with shift: true for a \
+new task, false when it goes on with the same one or there were none. Reply with only a JSON \
+object and nothing else, for example \
+{\"reasoning\":2,\"code_generation\":4,\"debugging\":1,\"tool_use\":3,\"shift\":false}.";
 
 /// What the judge of a cascade is told it does.
 pub(crate) const JUDGE: &str = "You judge the work a coding agent did in one turn against what \
@@ -38,6 +43,15 @@ that was never checked). Cite the failing command when you report one. Never rep
 naming, formatting, comments or taste. Reply with only a JSON object and nothing else: \
 {\"blocking\":[\"issue\", ...],\"non_blocking\":[\"issue\", ...]}; use empty lists when there is \
 nothing to report.";
+
+/// The planner's reading of a request: what it needs, and whether it starts another task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Rating {
+    /// What the request needs of a model.
+    pub(crate) scores: Scores,
+    /// Whether the request starts a different task from the ones before it.
+    pub(crate) shift: bool,
+}
 
 /// The judge's verdict on a draft.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,14 +117,31 @@ fn texts(value: Option<&Value>) -> Vec<String> {
 }
 
 /// The scores the planner's reply `text` gives every need; nothing when one is missing or the reply holds no object.
+#[cfg(test)]
 pub(crate) fn planned(text: &str) -> Option<Scores> {
+    rated(text).map(|rating| rating.scores)
+}
+
+/// The rating the planner's reply `text` gives: a score for every need and whether the task shifted, read as `true`, `"true"`, `"yes"` or a nonzero number, and as no shift when it is missing; nothing when a score is missing or the reply holds no object.
+pub(crate) fn rated(text: &str) -> Option<Rating> {
     let found = object(text)?;
     let of = |need: Need| found.get(need.key()).and_then(score);
-    Some(Scores {
-        reasoning: of(Need::Reasoning)?,
-        code_generation: of(Need::CodeGeneration)?,
-        debugging: of(Need::Debugging)?,
-        tool_use: of(Need::ToolUse)?,
+    let shift = match found.get("shift") {
+        Some(Value::Bool(shift)) => *shift,
+        Some(Value::String(text)) => {
+            matches!(text.trim().to_ascii_lowercase().as_str(), "true" | "yes")
+        }
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|number| number != 0.0),
+        _ => false,
+    };
+    Some(Rating {
+        scores: Scores {
+            reasoning: of(Need::Reasoning)?,
+            code_generation: of(Need::CodeGeneration)?,
+            debugging: of(Need::Debugging)?,
+            tool_use: of(Need::ToolUse)?,
+        },
+        shift,
     })
 }
 
