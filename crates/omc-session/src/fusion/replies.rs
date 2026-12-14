@@ -35,8 +35,12 @@ bug, a missing part of the request or broken behaviour; 1 wrong or not done. Wei
 commands as evidence: when the work could have been checked (built, tested or run) and was not, \
 score one lower than you otherwise would; when a check failed and the answer neither fixes nor \
 explains it, score at most 2; when the checks that matter pass and the diff does what was \
-asked, accept it with 3 or more. Ignore style and naming. Reply with only a JSON object and \
-nothing else: {\"score\":<1-5>,\"reasons\":[\"short reason\", ...]}.";
+asked, accept it with 3 or more. Hold the work to every explicit requirement of the request, to \
+the letter: a count, a name, a path, a format, a limit. When the answer itself says a \
+requirement was skipped, worked around, met only in spirit, or met by a margin so thin that it \
+may not hold when run again, score at most 2 and name the requirement. Ignore style and naming. \
+Reply with only a JSON object and nothing else: \
+{\"score\":<1-5>,\"reasons\":[\"short reason\", ...]}.";
 
 /// What a critic of a critique is told it does.
 pub(crate) const CRITIC: &str = "You review the work a coding agent did in one turn, read-only. \

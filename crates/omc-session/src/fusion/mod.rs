@@ -18,6 +18,7 @@ mod staff;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +76,9 @@ const LAST_ANSWER_CHARS: usize = 1_500;
 /// How many tokens the conversation must hold for a move to a weaker model to be weighed against its cost while its cache is warm: above what a new conversation's first request sends.
 const LONG_CONTEXT: u64 = 30_000;
 
+/// The variable that names a file each plan is appended to as one line of JSON, for measuring how the planner rates requests and which rules fire; unset, nothing is written.
+pub const TRACE_VARIABLE: &str = "OMC_FUSION_TRACE";
+
 /// What starts the messages Fusion adds to a turn to have a model repair or revise, which are not the reader's requests.
 const REVIEW_TAG: &str = "<fusion-review>";
 
@@ -92,9 +96,9 @@ pub(crate) enum Level {
     Off,
     /// One model per prompt, of the tier the prompt calls for.
     Standard,
-    /// One model, a cascade, or a critique by up to two critics.
+    /// One model, its answer critiqued by one critic.
     High,
-    /// Up to three critics, of another family than the drafter's where the pool has one.
+    /// One model, its answer critiqued by two critics, or three for the hardest work, of another family than the drafter's where the pool has one.
     Max,
 }
 
@@ -122,13 +126,13 @@ impl Level {
         match self {
             Level::Off => "Every prompt is answered by the conversation's own model alone",
             Level::Standard => {
-                "Each prompt is rated first and answered by exactly one model: a small one for trivial work, a mid one for routine work, the conversation's own for hard work"
+                "Each prompt is rated first and answered by exactly one model: a mid one for nearly all work, a small one for trivial work, the conversation's own for the hardest reasoning or debugging"
             }
             Level::High => {
-                "Each prompt is rated first: one model, a cascade where a mid model drafts, a frontier model judges and the conversation's model repairs, or a critique of the conversation's draft by up to two critics"
+                "As standard, and each answer is checked by a critic before it is given: the drafter revises once when the critic finds a blocking issue"
             }
             Level::Max => {
-                "Most work is drafted by the conversation's model and checked by up to three critics, of another model family where the provider offers one, or cascaded"
+                "As high, with two critics checking each answer, three for the hardest work: slower, and the most accurate"
             }
         }
     }
@@ -435,7 +439,34 @@ async fn plan(
     });
     let settled = memory.settle(chosen, &rating, level, &root.name, hold);
     picker.shared.save_fact(PLAN_FACT, &memory.saved());
+    trace(level, &rating, &chosen.id, &settled);
     settled
+}
+
+/// Appends the plan made at `level` to the file [`TRACE_VARIABLE`] names, as one line of JSON: the level, the scores and shift of `rating`, the id of the rule the table chose as `chosen`, and from `settled` the id of the rule answered with and whether it was kept. Does nothing when the variable is unset or empty; a file that cannot be written is reported on standard error and the turn goes on.
+fn trace(level: Level, rating: &replies::Rating, chosen: &str, settled: &(Rule, bool)) {
+    let Some(path) = std::env::var_os(TRACE_VARIABLE).filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let line = serde_json::json!({
+        "level": level.value(),
+        "scores": rating.scores,
+        "shift": rating.shift,
+        "chosen": chosen,
+        "rule": settled.0.id,
+        "sticky": settled.1,
+    });
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if let Err(error) = written {
+        eprintln!(
+            "cannot write the fusion trace to {}: {error}",
+            std::path::Path::new(&path).display()
+        );
+    }
 }
 
 /// Whether moving a conversation whose cache is warm from the drafter `kept` to the weaker drafter `chosen` costs more for its history than staying, over the requests a turn rated `tool_use` is expected to take, two for the lowest rating and twice as many for each step above it: `kept` reads the history from its cache each time, while `chosen` writes it to its cache once and reads it after. False when `chosen` is not of a lower tier, or a price is not known.
@@ -534,7 +565,7 @@ async fn leg(turn: &Turn, seat: &Seat, job: Job, effort: Option<Effort>) -> Ende
 
 /// Runs `job` as the leg keyed `key` of `board` on the model of `seat` at its effort, from `turn` as it stands, telling the client the leg as it goes and recording how the model's request went.
 ///
-/// When the model declines to answer, the turn goes on from where it stood, kept prompt and finished steps included, on the `review` slot's model at high effort when another provider than `seat`'s serves it, told to the client as a leg of the same role after this one; without such a model the refusal ends the leg as it would without fusion.
+/// When the model declines to answer, the turn goes on from where it stood, kept prompt and finished steps included, on each model [`rescuers`] gives in turn, at high effort, until one answers; each is told to the client as a leg of the same role after the one before. When every one declines, or there is none, the refusal ends the leg as it would without fusion.
 async fn play(
     turn: &Turn,
     picker: &SessionPicker,
@@ -544,28 +575,29 @@ async fn play(
     job: Job,
 ) -> Ended {
     board.set(key, "running", None);
-    let ended = leg(turn, seat, job, seat.effort).await;
+    let mut ended = leg(turn, seat, job, seat.effort).await;
     note_outcome(picker, seat, &ended);
     board.set(key, settled(&ended), None);
-    let Ended::Unanswered(reason, history) = ended else {
+    if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
         return ended;
-    };
-    let rescuer = if refused(&reason) {
-        rescuer(picker, seat).await
-    } else {
-        None
-    };
-    let Some(rescuer) = rescuer else {
-        return Ended::Unanswered(reason, history);
-    };
-    let rescuer = rescuer.thinking(Some(Effort::High), None);
-    let added = board.add_fallback(key, &rescuer);
-    let mut next = turn.clone();
-    next.history = history;
-    let rescued = leg(&next, &rescuer, Job::Resume, rescuer.effort).await;
-    note_outcome(picker, &rescuer, &rescued);
-    board.set(added, settled(&rescued), Some(FALLBACK_NOTE.to_owned()));
-    rescued
+    }
+    let mut last = key;
+    for rescuer in rescuers(picker, seat).await {
+        let Ended::Unanswered(reason, history) = ended else {
+            return ended;
+        };
+        if !refused(&reason) {
+            return Ended::Unanswered(reason, history);
+        }
+        let rescuer = rescuer.thinking(Some(Effort::High), None);
+        last = board.add_fallback(last, &rescuer);
+        let mut next = turn.clone();
+        next.history = history;
+        ended = leg(&next, &rescuer, Job::Resume, rescuer.effort).await;
+        note_outcome(picker, &rescuer, &ended);
+        board.set(last, settled(&ended), Some(FALLBACK_NOTE.to_owned()));
+    }
+    ended
 }
 
 /// Records for the model of `seat` whether the leg that `ended` so went through; a refusal says nothing of the model's health and is not recorded.
@@ -583,14 +615,26 @@ fn refused(reason: &str) -> bool {
     reason.contains(omc_providers::REFUSAL)
 }
 
-/// The model that plays a leg again after the model of `seat` declined to answer: the `review` slot's, when it sets one that another provider than `seat`'s serves; nothing otherwise.
-async fn rescuer(picker: &SessionPicker, seat: &Seat) -> Option<Seat> {
-    match picker.slot(slots::REVIEW).await {
-        Ok(Some((provider, id, _))) if provider != seat.provider => {
-            Some(Seat::new(provider, id, picker.provider, &[]))
-        }
-        _ => None,
+/// The models that play a leg again, in order, after the model of `seat` declined to answer: the `review` slot's, when it sets one that another provider than `seat`'s serves, then every other usable model of the conversation provider's pool, the most capable tier first, since models of one provider do not all decline the same requests.
+async fn rescuers(picker: &SessionPicker, seat: &Seat) -> Vec<Seat> {
+    let mut found = Vec::new();
+    if let Ok(Some((provider, id, _))) = picker.slot(slots::REVIEW).await
+        && provider != seat.provider
+    {
+        found.push(Seat::new(provider, id, picker.provider, &[]));
     }
+    let entries = recommended::bundled().pool(picker.provider.def().id);
+    let mut pool: Vec<Seat> = pooled(entries, picker.provider)
+        .into_iter()
+        .filter(|other| !other.same(seat) && usable(&picker.shared, picker.provider, other))
+        .collect();
+    pool.sort_by_key(|other| std::cmp::Reverse(other.tier));
+    for other in pool {
+        if !found.iter().any(|kept| kept.same(&other)) {
+            found.push(other);
+        }
+    }
+    found
 }
 
 /// Runs the turn on `solver` alone, telling the client the leg, labelled `label`, as it goes.

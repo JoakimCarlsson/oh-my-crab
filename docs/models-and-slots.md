@@ -77,9 +77,13 @@ The last rule of each level has no bounds: it is the level's default.
 
 | Level      | Plans                                                                                                                                 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `standard` | Exactly one model per prompt: a small model at low effort for trivial work, a mid model at medium effort for routine work, the conversation's own for hard reasoning, debugging or code generation. |
-| `high`     | Hard reasoning or debugging is drafted by the conversation's model and critiqued by one frontier critic; code-heavy work is cascaded (mid drafter, frontier judge, the conversation's model repairing); heavy tool use goes to the conversation's model; the rest to one small or mid model. |
-| `max`      | Hard reasoning or debugging is critiqued by three critics, code-heavy work by two; lighter code work is cascaded, moderate reasoning critiqued once, trivial work goes to a small model and the rest to the conversation's model. |
+| `standard` | Exactly one model per prompt: a mid model at medium effort for nearly all work, a small model at low effort for trivial work, and the conversation's own only when reasoning or debugging is rated 5. |
+| `high`     | As `standard`, and every answer but a trivial one is critiqued by one frontier critic; the drafter revises once when the critic finds a blocking issue. |
+| `max`      | As `high` with two critics, and three for work whose reasoning or debugging is rated 5; only work rated 1 throughout goes to the small model unchecked. The slowest level and the most accurate. |
+
+The shipped tables were tuned against a benchmark, where each level solved
+more tasks than the conversation's frontier model alone for less money; see
+[Benchmark](benchmark.md) for the measurements.
 
 The table ships with crab as `version` 1 and is checked when a conversation
 opens: an unknown field, role, tier, need or effort, a level without rules or
@@ -191,15 +195,18 @@ fails a turn. A leg that runs the turn gets at most an hour. Cancelling the
 turn stops whichever leg is running.
 
 When the model of a leg that runs the turn (solver, drafter, repairer or
-reviser) declines to answer, the leg is played again by the `review` slot's
-model when another provider serves it. That model goes on with the same
-turn from where it stood: the prompt, or the repairer's or reviser's
-message, and every step finished before the refusal stay in the history,
-and the refused request leaves nothing behind. The `Fusion` event shows it
-as one more leg of the same role, right after the refused one, with that
-model and the note `fallback after refusal`. Without a `review` model of
-another provider the refusal ends the turn as it does without fusion, and
-`/retry` asks again.
+reviser) declines to answer, the leg is played again by another model: the
+`review` slot's when another provider serves it, then each other usable
+model of the conversation provider's pool, the most capable first, until one
+answers. Models of one provider do not all decline the same requests, so a
+smaller model often answers what a larger one refused. The next model goes
+on with the same turn from where it stood: the prompt, or the repairer's or
+reviser's message, and every step finished before the refusal stay in the
+history, and the refused request leaves nothing behind. The `Fusion` event
+shows each as one more leg of the same role, right after the refused one,
+with that model and the note `fallback after refusal`. When every one
+declines, the refusal ends the turn as it does without fusion, and `/retry`
+asks again.
 
 ### Rule labels
 
@@ -207,6 +214,16 @@ Every `Fusion` event carries the `rule` that fired, the `level`, `sticky`
 when the plan was kept, and each leg's `effort`. Besides the table's ids,
 `fallback.root` marks a prompt that could not be rated and `health.single` a
 plan that fell back to one model.
+
+With `OMC_FUSION_TRACE` set to a file's path, crab also appends one line of
+JSON to that file for every prompt it rates: the `level`, the planner's
+`scores` and `shift`, the rule the table `chosen`, the `rule` answered with
+and whether it was `sticky`. It is what a benchmark reads to see how the
+planner rated each task:
+
+```json
+{"level":"standard","scores":{"reasoning":2,"code_generation":4,"debugging":1,"tool_use":3},"shift":false,"chosen":"standard.default","rule":"standard.default","sticky":false}
+```
 
 ### The prompt cache
 

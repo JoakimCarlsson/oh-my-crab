@@ -166,7 +166,10 @@ fn reviewed_by(
     )
 }
 
-/// A conversation open on Claude's model `root` at fusion `level`, its slots kept in a scratch folder `name` with each slot of `pins` set to its model in the user's file, and each id of `given` answered by its scripted model; with the turn to run in it and the events it sends.
+/// The table the conversations of these tests plan with, kept apart from the shipped one so that tuning the shipped table does not change what the tests of the patterns run: it cascades code-heavy work and critiques hard reasoning at high.
+const TEST_POLICY: &str = include_str!("tests_policy.json");
+
+/// A conversation open on Claude's model `root` at fusion `level`, planning with [`TEST_POLICY`] as its project's policy file, its slots kept in a scratch folder `name` with each slot of `pins` set to its model in the user's file, and each id of `given` answered by its scripted model; with the turn to run in it and the events it sends.
 fn opened(
     name: &str,
     level: Level,
@@ -188,6 +191,14 @@ fn opened(
         Mode::Yolo,
     );
     shared.set_fusion(level);
+    std::fs::create_dir_all(dir.join(".oh-my-crab")).unwrap();
+    std::fs::write(dir.join(".oh-my-crab/fusion-policy.json"), TEST_POLICY).unwrap();
+    assert!(
+        shared
+            .fusion_memory
+            .load_policy(None, Some(&dir))
+            .is_empty()
+    );
     let files = SlotFiles {
         user: Some(dir.join("slots.json")),
         project: None,
@@ -366,7 +377,7 @@ fn standard_always_plans_one_model() {
     );
 }
 
-/// The shipped table cascades code-heavy work at high, critiques hard reasoning at high with one critic and at max with three, and plans nothing for off; efforts are the table's.
+/// The shipped table critiques a mid model's draft of ordinary work at high with one critic and at max with two, has the conversation's model draft the hardest reasoning, critiqued at max by three, and plans nothing for off; efforts are the table's.
 #[test]
 fn the_shipped_policy_plans_sensibly() {
     let policy = shipped().unwrap();
@@ -378,16 +389,18 @@ fn the_shipped_policy_plans_sensibly() {
     };
     let coding = scores(2, 5, 1, 3);
     let chosen = policy.choose(Level::High, &coding).unwrap();
-    assert_eq!(chosen.id, "high.codegen-cascade");
-    assert_eq!(chosen.pattern, Pattern::Cascade);
+    assert_eq!(chosen.id, "high.default");
+    assert_eq!(chosen.pattern, Pattern::Critique);
+    assert_eq!(chosen.drafter.tier, Rank::Mid);
     assert_eq!(chosen.drafter.effort(), Some(Effort::Medium));
-    assert_eq!(
-        chosen.repairer.as_ref().map(|part| part.tier),
-        Some(Rank::Root)
-    );
+    assert_eq!(chosen.critics.len(), 1);
+    assert_eq!(policy.choose(Level::Max, &coding).unwrap().critics.len(), 2);
     let thinking = scores(5, 2, 2, 2);
     let high = policy.choose(Level::High, &thinking).unwrap();
-    assert_eq!((high.pattern, high.critics.len()), (Pattern::Critique, 1));
+    assert_eq!(
+        (high.pattern, high.drafter.tier, high.critics.len()),
+        (Pattern::Critique, Rank::Root, 1)
+    );
     let max = policy.choose(Level::Max, &thinking).unwrap();
     assert_eq!(max.id, "max.reasoning-critique3");
     assert_eq!(max.critics.len(), 3);
@@ -552,11 +565,11 @@ fn plans_stick_until_the_task_changes() {
         (rule.id, sticky)
     };
     assert_eq!(
-        settle(rating(4, false), Level::High),
+        settle(rating(5, false), Level::High),
         ("high.reasoning-critique".to_owned(), false)
     );
     assert_eq!(
-        settle(rating(3, false), Level::High),
+        settle(rating(4, false), Level::High),
         ("high.reasoning-critique".to_owned(), true)
     );
     assert_eq!(
@@ -945,6 +958,40 @@ async fn a_refusal_without_another_provider_ends_the_turn() {
     assert_eq!(states(&legs), [("solver", "m", "failed")]);
 }
 
+/// A refusal by the conversation's model is played again by the other models of the provider's pool, the most capable first, until one answers: here the mid model declines too and the small one answers.
+#[tokio::test]
+async fn a_refusal_falls_back_through_the_pool() {
+    let opus = Script::new(&[REFUSE]);
+    let sonnet = Script::new(&[REFUSE]);
+    let haiku = Script::new(&["answered"]);
+    let fast = Script::new(&[HARD_THINKING]);
+    let (turn, _shared, mut events) = opened(
+        "refused-pool",
+        Level::Standard,
+        "claude-opus-5-5",
+        &[(slots::FAST, "fast")],
+        &[
+            ("claude-opus-5-5", &opus),
+            ("claude-sonnet-5-5", &sonnet),
+            ("claude-haiku-5-5", &haiku),
+            ("fast", &fast),
+        ],
+    );
+    let Ended::Done(history) = turn.run(Job::Prompt("find it".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "answered");
+    let (_, legs) = last_fusion(&mut events).unwrap();
+    assert_eq!(
+        states(&legs),
+        [
+            ("solver", "claude-opus-5-5", "failed"),
+            ("solver", "claude-sonnet-5-5", "failed"),
+            ("solver", "claude-haiku-5-5", "done")
+        ]
+    );
+}
+
 /// The judge of a cascade is told to weigh the commands the turn ran and is shown the last of them with their output, never more than three.
 #[tokio::test]
 async fn the_judge_is_shown_the_commands_the_turn_ran() {
@@ -1201,7 +1248,7 @@ fn a_restart_keeps_the_sticky_plan() {
     {
         let (journal, _) = omc_agent::Journal::open(&path, None).unwrap();
         let memory = Memory::default();
-        let first = rating(4);
+        let first = rating(5);
         let chosen = policy.choose(Level::High, &first.scores).unwrap();
         memory.settle(chosen, &first, Level::High, "m", false);
         journal
@@ -1215,8 +1262,8 @@ fn a_restart_keeps_the_sticky_plan() {
     assert_eq!(kept.rule.id, "high.reasoning-critique");
     assert_eq!(kept.level, Level::High);
     assert_eq!(kept.root, "m");
-    assert_eq!(kept.scores.reasoning, 4);
-    let next = rating(3);
+    assert_eq!(kept.scores.reasoning, 5);
+    let next = rating(4);
     let chosen = policy.choose(Level::High, &next.scores).unwrap();
     let (rule, sticky) = memory.settle(chosen, &next, Level::High, "m", false);
     assert_eq!(

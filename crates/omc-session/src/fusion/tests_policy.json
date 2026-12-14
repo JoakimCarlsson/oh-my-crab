@@ -1,0 +1,277 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "standard.hard-reasoning",
+      "at_least": {
+        "reasoning": 4
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "standard.hard-debugging",
+      "at_least": {
+        "debugging": 4
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "standard.hard-codegen",
+      "at_least": {
+        "code_generation": 5
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "standard.trivial",
+      "at_most": {
+        "reasoning": 2,
+        "code_generation": 2,
+        "debugging": 2,
+        "tool_use": 2
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "small",
+        "effort": "low"
+      }
+    },
+    {
+      "id": "standard.default",
+      "pattern": "single",
+      "drafter": {
+        "tier": "mid",
+        "effort": "medium"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "high.reasoning-critique",
+      "at_least": {
+        "reasoning": 4
+      },
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        }
+      ]
+    },
+    {
+      "id": "high.debugging-critique",
+      "at_least": {
+        "debugging": 4
+      },
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        }
+      ]
+    },
+    {
+      "id": "high.codegen-cascade",
+      "at_least": {
+        "code_generation": 4
+      },
+      "pattern": "cascade",
+      "drafter": {
+        "tier": "mid",
+        "effort": "medium"
+      },
+      "judge": {
+        "tier": "frontier",
+        "effort": "high"
+      },
+      "repairer": {
+        "tier": "root",
+        "effort": "high"
+      }
+    },
+    {
+      "id": "high.tool-heavy",
+      "at_least": {
+        "tool_use": 4
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "high.trivial",
+      "at_most": {
+        "reasoning": 2,
+        "code_generation": 2,
+        "debugging": 2,
+        "tool_use": 2
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "small",
+        "effort": "low"
+      }
+    },
+    {
+      "id": "high.default",
+      "pattern": "single",
+      "drafter": {
+        "tier": "mid",
+        "effort": "medium"
+      }
+    }
+  ],
+  "max": [
+    {
+      "id": "max.tool-heavy",
+      "at_least": {
+        "tool_use": 4
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "max.reasoning-critique3",
+      "at_least": {
+        "reasoning": 4
+      },
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        },
+        {
+          "tier": "frontier",
+          "effort": "high"
+        },
+        {
+          "tier": "mid",
+          "effort": "high"
+        }
+      ]
+    },
+    {
+      "id": "max.debugging-critique3",
+      "at_least": {
+        "debugging": 4
+      },
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        },
+        {
+          "tier": "frontier",
+          "effort": "high"
+        },
+        {
+          "tier": "mid",
+          "effort": "high"
+        }
+      ]
+    },
+    {
+      "id": "max.codegen-critique2",
+      "at_least": {
+        "code_generation": 4
+      },
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        },
+        {
+          "tier": "mid",
+          "effort": "medium"
+        }
+      ]
+    },
+    {
+      "id": "max.codegen-cascade",
+      "at_least": {
+        "code_generation": 2
+      },
+      "pattern": "cascade",
+      "drafter": {
+        "tier": "mid",
+        "effort": "medium"
+      },
+      "judge": {
+        "tier": "frontier",
+        "effort": "high"
+      },
+      "repairer": {
+        "tier": "root",
+        "effort": "high"
+      }
+    },
+    {
+      "id": "max.reasoning-critique",
+      "at_least": {
+        "reasoning": 3
+      },
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        }
+      ]
+    },
+    {
+      "id": "max.trivial",
+      "at_most": {
+        "reasoning": 1,
+        "code_generation": 1,
+        "debugging": 1
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "small",
+        "effort": "low"
+      }
+    },
+    {
+      "id": "max.default",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ]
+}

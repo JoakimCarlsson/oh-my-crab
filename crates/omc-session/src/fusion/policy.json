@@ -4,7 +4,7 @@
     {
       "id": "standard.hard-reasoning",
       "at_least": {
-        "reasoning": 4
+        "reasoning": 5
       },
       "pattern": "single",
       "drafter": {
@@ -14,17 +14,7 @@
     {
       "id": "standard.hard-debugging",
       "at_least": {
-        "debugging": 4
-      },
-      "pattern": "single",
-      "drafter": {
-        "tier": "root"
-      }
-    },
-    {
-      "id": "standard.hard-codegen",
-      "at_least": {
-        "code_generation": 5
+        "debugging": 5
       },
       "pattern": "single",
       "drafter": {
@@ -58,7 +48,7 @@
     {
       "id": "high.reasoning-critique",
       "at_least": {
-        "reasoning": 4
+        "reasoning": 5
       },
       "pattern": "critique",
       "drafter": {
@@ -74,7 +64,7 @@
     {
       "id": "high.debugging-critique",
       "at_least": {
-        "debugging": 4
+        "debugging": 5
       },
       "pattern": "critique",
       "drafter": {
@@ -86,35 +76,6 @@
           "effort": "high"
         }
       ]
-    },
-    {
-      "id": "high.codegen-cascade",
-      "at_least": {
-        "code_generation": 4
-      },
-      "pattern": "cascade",
-      "drafter": {
-        "tier": "mid",
-        "effort": "medium"
-      },
-      "judge": {
-        "tier": "frontier",
-        "effort": "high"
-      },
-      "repairer": {
-        "tier": "root",
-        "effort": "high"
-      }
-    },
-    {
-      "id": "high.tool-heavy",
-      "at_least": {
-        "tool_use": 4
-      },
-      "pattern": "single",
-      "drafter": {
-        "tier": "root"
-      }
     },
     {
       "id": "high.trivial",
@@ -132,28 +93,24 @@
     },
     {
       "id": "high.default",
-      "pattern": "single",
+      "pattern": "critique",
       "drafter": {
         "tier": "mid",
         "effort": "medium"
-      }
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        }
+      ]
     }
   ],
   "max": [
     {
-      "id": "max.tool-heavy",
-      "at_least": {
-        "tool_use": 4
-      },
-      "pattern": "single",
-      "drafter": {
-        "tier": "root"
-      }
-    },
-    {
       "id": "max.reasoning-critique3",
       "at_least": {
-        "reasoning": 4
+        "reasoning": 5
       },
       "pattern": "critique",
       "drafter": {
@@ -177,7 +134,7 @@
     {
       "id": "max.debugging-critique3",
       "at_least": {
-        "debugging": 4
+        "debugging": 5
       },
       "pattern": "critique",
       "drafter": {
@@ -194,61 +151,6 @@
         },
         {
           "tier": "mid",
-          "effort": "high"
-        }
-      ]
-    },
-    {
-      "id": "max.codegen-critique2",
-      "at_least": {
-        "code_generation": 4
-      },
-      "pattern": "critique",
-      "drafter": {
-        "tier": "root"
-      },
-      "critics": [
-        {
-          "tier": "frontier",
-          "effort": "high"
-        },
-        {
-          "tier": "mid",
-          "effort": "medium"
-        }
-      ]
-    },
-    {
-      "id": "max.codegen-cascade",
-      "at_least": {
-        "code_generation": 2
-      },
-      "pattern": "cascade",
-      "drafter": {
-        "tier": "mid",
-        "effort": "medium"
-      },
-      "judge": {
-        "tier": "frontier",
-        "effort": "high"
-      },
-      "repairer": {
-        "tier": "root",
-        "effort": "high"
-      }
-    },
-    {
-      "id": "max.reasoning-critique",
-      "at_least": {
-        "reasoning": 3
-      },
-      "pattern": "critique",
-      "drafter": {
-        "tier": "root"
-      },
-      "critics": [
-        {
-          "tier": "frontier",
           "effort": "high"
         }
       ]
@@ -268,10 +170,21 @@
     },
     {
       "id": "max.default",
-      "pattern": "single",
+      "pattern": "critique",
       "drafter": {
-        "tier": "root"
-      }
+        "tier": "mid",
+        "effort": "medium"
+      },
+      "critics": [
+        {
+          "tier": "frontier",
+          "effort": "high"
+        },
+        {
+          "tier": "mid",
+          "effort": "high"
+        }
+      ]
     }
   ]
 }

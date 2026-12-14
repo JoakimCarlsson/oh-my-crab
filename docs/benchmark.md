@@ -1,0 +1,200 @@
+# Benchmark
+
+The scripts in `bench/` run crab on tasks of a public benchmark through
+[Harbor](https://www.harborframework.com/) and tune the Fusion policy against
+the results. They answer one question with measurements: which is the
+cheapest model that still solves a task, and does the policy table send the
+task there?
+
+Each task runs in its own container and ends with the benchmark's own check,
+so a result is solved or not solved, with what it cost at the models' list
+prices.
+
+## What is needed
+
+- Docker, and Harbor on the `PATH` (`uv tool install harbor`).
+- A crab login on the host for the provider used, `claude` by default. The
+  login is copied into each task container. One that expires, such as a
+  subscription login, is refreshed on the host, never in a container, once
+  before a job starts (`bench/login.py`); refreshing revokes the token that
+  running trials hold, so run one job at a time.
+- The static crab binary, built in a container with `sh bench/build.sh`. It
+  is written to `build/bench/crab`; build it again after changing crab.
+
+Everything the benchmark writes goes under the git-ignored `build/bench/`.
+
+## The tasks
+
+`bench/tasks.txt` lists the tasks tuning is done on: 30 of the 89 tasks of
+Terminal-Bench 2.1, sampled in proportion to the dataset's difficulties with
+a fixed seed. `bench/tasks-more.txt` lists the 57 other tasks of the dataset
+whose time limit is an hour or less, kept apart so that a table tuned on the
+first list is checked on tasks it was not tuned on; `--list` gives `run.py`
+another list than the first. `python3 bench/pick.py` writes a list again:
+`--dataset`, `--count` and `--seed` change what is sampled, `--out` where it
+is written, and `--without` names a list whose tasks are left out.
+Terminal-Bench 2.1 runs on a machine without a GPU, and its tasks are spread
+from ones a small model solves to ones the strongest model fails, which is
+what tuning a choice between models needs.
+
+## Running a job
+
+```sh
+python3 bench/run.py NAME [--fusion LEVEL] [--policy FILE] [--model PROVIDER/MODEL] [--after JOB ...] [--skip JOB ...] [-n 3] [-k 1]
+```
+
+One call runs the tasks as one Harbor job named `NAME`, kept in
+`build/bench/jobs/NAME`.
+
+| Option      | Meaning                                                                                                   |
+| ----------- | --------------------------------------------------------------------------------------------------------- |
+| `--fusion`  | `off` (the default), `standard`, `high` or `max`.                                                         |
+| `--policy`  | A Fusion policy file to run with, by path or by the name of one in `bench/policies`.                      |
+| `--model`   | The conversation's model, `claude/claude-opus-5-5` by default.                                            |
+| `--after`   | Earlier jobs: only the tasks none of them solved are run.                                                 |
+| `--skip`    | Earlier jobs: the tasks they ran to a result, solved or not, are left out.                                |
+| `--tasks`   | Run only the first N tasks left, to try something out.                                                    |
+| `-n`, `-k`  | How many trials run at once, and how many attempts each task gets.                                        |
+
+Each trial keeps, in its `agent` folder, every event crab sent
+(`events.jsonl`), every plan Fusion made with the planner's scores
+(`fusion_trace.jsonl`, see [Rule labels](models-and-slots.md#rule-labels))
+and a summary (`crab_summary.json`).
+
+`python3 bench/results.py [JOB...]` prints one line per job (trials, solved,
+broken, cost, minutes per task) and writes one row per trial to
+`build/bench/results.jsonl`.
+
+## Baselines
+
+A baseline shows what one model does alone. The policies `only-small`,
+`only-mid` and `only-root` in `bench/policies` send every request to one
+tier, with Fusion on, so that the planner still rates each task and the
+rating is recorded beside the result:
+
+```sh
+python3 bench/run.py small --fusion standard --policy only-small
+python3 bench/run.py mid   --fusion standard --policy only-mid  --after small
+python3 bench/run.py root  --fusion standard --policy only-root --after small mid
+```
+
+`--after` makes this a ladder: the mid model runs only the tasks the small
+one failed, and the conversation's model only those both failed. A task a
+weaker model solved is taken as solved by the stronger ones. That is not
+always true, and it is what keeps the baselines cheap. To measure every tier
+on every task, leave `--after` out, or complete a ladder's job later with
+`python3 bench/run.py mid+rest --fusion standard --policy only-mid --skip mid`.
+A job named `NAME+SUFFIX` continues the job `NAME`: `results.py` and
+`tune.py` count its trials as that job's, and a trial that broke is left out
+once its task has one that did not. Broken trials are run again the same
+way, with `python3 bench/run.py NAME+again --skip NAME`.
+
+## Tuning
+
+```sh
+python3 bench/tune.py --small small --mid mid --root root
+```
+
+The standard level sends a request to the conversation's model when a need's
+score reaches that need's bound, to the small model when every score is at or
+under its cap, and to the mid model otherwise. `tune.py` tries every
+combination of bounds and caps on the measured tasks, without a model call: a
+task counts as solved when the tier a table sends it to solved it, at that
+tier's cost. The best table solves the most tasks, then costs the least, then
+differs the least from the shipped one.
+
+It prints how always using one tier, the cheapest solving tier, the shipped
+table and the tuned table do, and how the tuning does on tasks it did not see
+(each task in turn left out and the table tuned on the rest). That last line
+is the one to trust: with 30 tasks a table can fit them by luck. The tuned
+table is written to `build/bench/tuned-policy.json` as a whole policy file.
+
+Confirm it with a real run before shipping it, and compare with the
+conversation's model alone:
+
+```sh
+python3 bench/run.py tuned --fusion standard --policy build/bench/tuned-policy.json
+python3 bench/results.py tuned root
+```
+
+To ship it, copy its `standard` level into
+`crates/omc-session/src/fusion/policy.json`.
+
+## Results of 2026-12-14
+
+Opus 5.5 as the conversation's model, Sonnet 5.5 as the mid model and Haiku
+5.5 as the small one and the planner, at list prices. Time is what the agent
+ran, in minutes.
+
+All 87 tasks of both lists, the shipped tables against Opus alone (fusion
+off). A task with two attempts counts as their mean. The last three columns
+are over the tasks both the row and Opus alone solved, where time compares
+like with like: Opus alone ends ten trials within seconds by declining to
+answer, and a trial that goes on to the task's time limit costs half an
+hour.
+
+| What ran        | Solved | Cost   | Total min | Both solved | Min there, row / Opus | Median there, row / Opus |
+| --------------- | ------ | ------ | --------- | ----------- | --------------------- | ------------------------ |
+| Opus alone      | 69     | $27.12 | 266       |             |                       |                          |
+| Fusion standard | 72.5   | $15.68 | 371       | 64          | 189 / 197             | 0.55 / 0.79              |
+| Fusion high     | 70     | $16.26 | 307       | 59          | 194 / 183             | 0.79 / 0.82              |
+| Fusion max      | 75     | $22.44 | 379       | 64          | 268 / 210             | 0.90 / 0.80              |
+
+The 30 tasks of the first list, two attempts each, per 30 tasks:
+
+| What ran                                        | Solved | Cost  | Mean min | Median min |
+| ----------------------------------------------- | ------ | ----- | -------- | ---------- |
+| Fusion standard, shipped table                  | 28.5   | $5.47 | 3.9      | 0.6        |
+| Opus alone (fusion off, and `only-root`)        | 27     | $8.81 | 4.6      | 0.9        |
+| Fusion standard, the table before this tuning   | 27     | $8.64 | 4.6      | 0.9        |
+
+And one attempt each of what was tried on the way:
+
+| What ran                                        | Solved | Cost  | Mean min |
+| ----------------------------------------------- | ------ | ----- | -------- |
+| Sonnet alone (`only-mid`)                       | 26     | $4.37 | 3.5      |
+| Haiku alone (`only-small`)                      | 19     | $0.49 | 2.7      |
+| Cascade: Sonnet drafts, Opus judges and repairs | 25     | $6.81 | 4.5      |
+| Cascade: Haiku drafts, Opus judges and repairs  | 24     | $7.42 | 5.3      |
+| Standard with the mid model at low effort       | 28     | $5.47 | 4.2      |
+
+What they show, and what was changed for it:
+
+- The planner's scores say little about which model a task needs: Haiku
+  solved tasks rated 5 for reasoning and code generation and failed tasks
+  rated 2 or lower, and searching the bounds with `tune.py` found no table
+  that held up when run. The earlier table sent nearly every task to the
+  conversation's model, so it did what Opus alone does at Opus's price.
+- Sonnet alone solves about as many of these tasks as Opus for half the
+  cost. Every level therefore now drafts with the mid model unless reasoning
+  or debugging is rated 5.
+- On eight of the 87 tasks Opus declines to answer, and on most of them
+  another model of the provider answers. A refused leg is now played again
+  by the provider's other models. This is where most of the tasks gained
+  over Opus alone come from.
+- Cascades did not pay: the judge accepted work the benchmark failed and
+  rejected work it passed, so they cost more time and solved no more. The
+  high and max levels therefore critique, with no judge's score.
+- One frontier critic rarely finds a blocking issue, so high solves about
+  what standard does. A second, smaller critic at max reports more, the
+  drafter revises on about half the tasks, and more are solved, at the price
+  of time.
+- Standard is cheaper and solves more than Opus alone, and on the tasks both
+  solve it is a little faster. It is not faster over all 87 tasks: it goes on
+  working where Opus declines at once, and five of its trials ran to the
+  time limit.
+- High and max are cheaper and solve more than Opus alone, and are not
+  faster: the review comes after the draft.
+- Lower effort for the mid model made nothing faster: the time goes to the
+  commands a task runs, not to the model.
+- A difference of two or three tasks between rows is within the noise of one
+  or two attempts per task.
+
+## What it does not measure
+
+- Follow-up prompts: every task is one prompt.
+- The high and max tables before this tuning, which were never run.
+- Other kinds of work than long terminal tasks.
+- Run-to-run noise beyond what two attempts show: one task that passes by
+  luck moves a 30-task result by about three points. `-k 3` measures it, at
+  three times the cost.
