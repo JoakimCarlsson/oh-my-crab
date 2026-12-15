@@ -10,6 +10,9 @@ Agent options, given to Harbor with `--ak name=value`:
     policy: A Fusion policy file installed as the user's `fusion-policy.json` in the container,
         so a variant of the rules runs without rebuilding crab; the shipped rules when not given.
     limit_s: Seconds after which crab is killed inside the container; 3600 when not given.
+    handover: Seconds a weaker model's leg may run before the conversation's model goes on
+        with it, given to crab as `OMC_FUSION_HANDOVER`; crab's own when not given, and `0`
+        never hands a leg over.
 
 The conversation's model is the one Harbor is given with `-m`, as `provider/model`;
 `claude/claude-opus-5-5` when none is given.
@@ -47,6 +50,7 @@ E=$L/events.jsonl
 export XDG_CONFIG_HOME=$D/config XDG_DATA_HOME=$D/data XDG_STATE_HOME=$D/state XDG_CACHE_HOME=$D/cache
 export OMC_SLOTS_FILE=$D/slots.json OMC_FUSION_TRACE=$L/fusion_trace.jsonl
 export HOME=${HOME:-/root} SSL_CERT_FILE=$D/certs.pem
+if [ -n "$2" ]; then export OMC_FUSION_HANDOVER="$2"; fi
 rm -f $D/in "$E" $L/fusion_trace.jsonl
 mkfifo $D/in
 timeout -s KILL "$1" $D/bin/crab serve < $D/in > "$E" 2> $L/crab.stderr &
@@ -143,6 +147,7 @@ class CrabAgent(BaseAgent):
         fusion: str = "off",
         policy: str = "",
         limit_s: int = 3600,
+        handover: str = "",
         *args,
         **kwargs,
     ):
@@ -153,6 +158,7 @@ class CrabAgent(BaseAgent):
             fusion: `off`, `standard`, `high` or `max`.
             policy: The path of a Fusion policy file to run with; empty for the shipped rules.
             limit_s: Seconds after which crab is killed inside the container.
+            handover: Seconds before a weaker model's leg is handed over; empty for crab's own.
             *args: Passed on to `BaseAgent`.
             **kwargs: Passed on to `BaseAgent`.
         """
@@ -160,6 +166,7 @@ class CrabAgent(BaseAgent):
         self.fusion = fusion
         self.policy = Path(policy).expanduser() if policy else None
         self.limit_s = int(limit_s)
+        self.handover = str(handover)
         provider, _, model = (self.model_name or DEFAULT_MODEL).partition("/")
         self.provider = provider
         self.model = model
@@ -256,7 +263,8 @@ class CrabAgent(BaseAgent):
         await environment.upload_file(local, f"{REMOTE}/commands.jsonl")
         started = time.time()
         try:
-            await environment.exec(f"sh {REMOTE}/driver.sh {self.limit_s}", timeout_sec=self.limit_s + 120)
+            command = f"sh {REMOTE}/driver.sh {self.limit_s} {shlex.quote(self.handover)}"
+            await environment.exec(command, timeout_sec=self.limit_s + 120)
         finally:
             for name in KEPT_FILES:
                 if (self.logs_dir / name).exists():

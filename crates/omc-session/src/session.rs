@@ -946,6 +946,7 @@ impl Session {
             leg: crate::turn::Leg {
                 changes: self.snapshots.clone().zip(self.turn_id.clone()),
                 effort: None,
+                until: None,
             },
         };
         let ended = self.ended.clone();

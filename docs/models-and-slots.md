@@ -45,9 +45,10 @@ signed in to, after its id and a `/`.
 
 Fusion answers a prompt with several models working together inside one
 turn. It is set per conversation with the `fusion` setting: `off` (the
-default), `standard`, `high` or `max`. With it `off` nothing below happens:
-no prompt is rated, no `Fusion` event is sent, and the conversation's own
-model answers every prompt.
+default), `standard`, `high` or `max`. With it `off` no prompt is rated, no
+`Fusion` event is sent, and the conversation's own model answers every
+prompt; only a [refusal](#refusals-and-long-legs) is still played again by
+another model.
 
 ### The planner
 
@@ -191,8 +192,11 @@ message inside the turn, then its work. Each leg thinks at the effort its
 rule sets, within what the model takes, and the `Fusion` event tells it. The
 judge and critics get at most five minutes; one that fails, is late, or
 replies with something that cannot be read keeps the draft, so a review never
-fails a turn. A leg that runs the turn gets at most an hour. Cancelling the
-turn stops whichever leg is running.
+fails a turn. A turn that changed no file and ran no command has nothing to
+review: its answer is given as it is, and the judge, critics and repairer
+are told as skipped. Cancelling the turn stops whichever leg is running.
+
+### Refusals and long legs
 
 When the model of a leg that runs the turn (solver, drafter, repairer or
 reviser) declines to answer, the leg is played again by another model: the
@@ -207,6 +211,23 @@ shows each as one more leg of the same role, right after the refused one,
 with that model and the note `fallback after refusal`. When every one
 declines, the refusal ends the turn as it does without fusion, and `/retry`
 asks again.
+
+A refusal is played again in the same way with fusion `off`. No `Fusion`
+event is sent then; each change of model is told as a `ModelFallback` of
+the `main` slot.
+
+A prompt is rated before any work is done, and the rating can be wrong.
+With `OMC_FUSION_HANDOVER` set to a number of seconds, a leg of a model
+weaker than the conversation's that is still running after that time is
+taken as harder than it was rated: it stops at its next step, and the
+conversation's model goes on with the same turn from there, at the
+conversation's effort. The `Fusion` event shows the first leg as done and
+the conversation's model as one more leg of the same role, both with the
+note `handed over after running long`. A leg of the conversation's own
+model, or of one as capable, runs as long as it takes. This is off unless
+the variable is set: in the three benchmark trials where a leg was handed
+over after ten minutes, the conversation's model solved none of them, so it
+is not shown to help.
 
 ### Rule labels
 

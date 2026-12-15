@@ -20,7 +20,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use omc_providers::{ChatModel, Effort, Message, Provider, ToolCall, ToolResult};
 use omc_wire::{Event, FusionLeg, SlotSource};
@@ -32,7 +32,7 @@ use crate::recommended::{self, PoolModel, split};
 use crate::shared::Shared;
 use crate::slots;
 use crate::snapshots::End;
-use crate::turn::{Ended, Job, Turn};
+use crate::turn::{Ended, Job, OVERTIME, Turn};
 use policy::{FALLBACK_RULE, Pattern, Rule};
 use replies::{Critique, Judged};
 use staff::{Bench, Crew, Seat};
@@ -82,8 +82,17 @@ pub const TRACE_VARIABLE: &str = "OMC_FUSION_TRACE";
 /// What starts the messages Fusion adds to a turn to have a model repair or revise, which are not the reader's requests.
 const REVIEW_TAG: &str = "<fusion-review>";
 
-/// What the client is told of a leg played again on another provider's model after the first declined to answer.
+/// What the client is told of a leg played again on another model after the first declined to answer.
 const FALLBACK_NOTE: &str = "fallback after refusal";
+
+/// What the client is told of a leg the conversation's model goes on with after a weaker model ran past the time [`Memory::handover_after`] gives.
+const HANDOVER_NOTE: &str = "handed over after running long";
+
+/// What a reviewer is shown for the diff of a turn that changed no files.
+const NO_CHANGES: &str = "(no files were changed)";
+
+/// What a reviewer is shown for the commands of a turn that ran none.
+const NO_COMMANDS: &str = "(no commands were run in this turn)";
 
 /// What is added to a leg's key to key the leg that plays it again after a refusal, above every leg a plan starts with.
 const FALLBACK_KEY: usize = 1_000;
@@ -212,8 +221,8 @@ impl Board {
         self.tell();
     }
 
-    /// Adds, right after the leg keyed `key`, a running leg of the same role played by `seat` after that one's model declined to answer, tells the client, and returns the new leg's key.
-    fn add_fallback(&mut self, key: usize, seat: &Seat) -> usize {
+    /// Adds, right after the leg keyed `key`, a running leg of the same role played by `seat` for the reason `note` gives, tells the client, and returns the new leg's key.
+    fn add_fallback(&mut self, key: usize, seat: &Seat, note: &str) -> usize {
         let at = self
             .keys
             .iter()
@@ -227,7 +236,7 @@ impl Board {
         let place = (at + 1).min(self.legs.len());
         self.legs.insert(
             place,
-            told_leg(&role, seat, "running", Some(FALLBACK_NOTE.to_owned())),
+            told_leg(&role, seat, "running", Some(note.to_owned())),
         );
         self.keys.insert(place, added);
         self.tell();
@@ -245,21 +254,21 @@ impl Board {
     }
 }
 
-/// Answers the prompt of `job` with `turn` as the `fusion` setting plans it; a job that is not a prompt, or a conversation with fusion off, runs as it would without it.
+/// Answers the prompt of `job` with `turn` as the `fusion` setting plans it; a job that is not a prompt runs as it would without it, and so does a prompt of a conversation with fusion off, except that a refusal is still played again by other models.
 pub(crate) async fn answer(turn: Turn, job: Job) -> Ended {
     let level = turn.shared.fusion();
     let Job::Prompt(prompt, _) = &job else {
         return turn.run_alone(job).await;
     };
-    if level == Level::Off {
-        return turn.run_alone(job).await;
-    }
     let request = prompt.clone();
     let picker = SessionPicker {
         shared: turn.shared.clone(),
         provider: turn.provider,
         effort: turn.shared.effort_now(),
     };
+    if level == Level::Off {
+        return alone(turn, job, &picker).await;
+    }
     let bench = bench(&picker, &turn).await;
     let (rule, sticky) = plan(&picker, &bench, level, &request, &turn.history).await;
     let crew = bench.staff(&rule);
@@ -552,20 +561,93 @@ async fn asker(picker: &SessionPicker, seat: &Seat) -> Result<Arc<dyn ChatModel>
         .map(|(_, _, picked)| picked.model)
 }
 
-/// Runs `job` as one leg on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given, and notes when it ended. A leg is never cut off by time: it runs until it ends or the reader stops it.
-async fn leg(turn: &Turn, seat: &Seat, job: Job, effort: Option<Effort>) -> Ended {
+/// Answers the prompt of `job` with the conversation's own model alone, unplanned and with no `Fusion` event, as a conversation with fusion off does. When the model declines to answer, the turn goes on with each model [`rescuers`] gives until one answers, and the client is told each change of model as a [`Event::ModelFallback`] of the `main` slot.
+async fn alone(turn: Turn, job: Job, picker: &SessionPicker) -> Ended {
+    let seat = Seat::new(turn.provider, turn.model.clone(), turn.provider, &[]);
+    let ended = turn.clone().run_alone(job).await;
+    if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
+        return ended;
+    }
+    let shared = turn.shared.clone();
+    let mut from = seat.name.clone();
+    let mut told = |change: Change<'_>| {
+        if let Change::Starts(rescuer, reason) = change {
+            shared.say(Event::ModelFallback {
+                slot: slots::MAIN.to_owned(),
+                from: std::mem::replace(&mut from, rescuer.name.clone()),
+                to: rescuer.name.clone(),
+                reason: reason.to_owned(),
+            });
+        }
+    };
+    rescue(&turn, picker, &seat, ended, &mut told).await
+}
+
+/// Runs `job` as one leg on the model of `seat`, from `turn` as it stands, thinking at `effort` when one is given, and notes when it ended. The leg runs until it ends or the reader stops it, or, when `until` is given, until the first step after that time, where it ends unanswered with [`OVERTIME`].
+async fn leg(
+    turn: &Turn,
+    seat: &Seat,
+    job: Job,
+    effort: Option<Effort>,
+    until: Option<Instant>,
+) -> Ended {
     let mut leg = turn.clone();
     leg.provider = seat.provider;
     leg.model.clone_from(&seat.id);
     leg.leg.effort = effort;
+    leg.leg.until = until;
     let ended = leg.run_alone(job).await;
     turn.shared.fusion_memory.touch();
     ended
 }
 
+/// What [`rescue`] tells its caller as it goes.
+enum Change<'a> {
+    /// This model starts playing the leg again, after the one before declined for this reason.
+    Starts(&'a Seat, &'a str),
+    /// The model that last started ended the leg so.
+    Ends(&'a Ended),
+}
+
+/// Plays again a leg that `ended` with the model of `seat` declining to answer: the turn goes on from where it stood, kept prompt and finished steps included, on each model [`rescuers`] gives in turn, at high effort, until one answers, with `told` told each start and end. Gives how the leg ended at last: as `ended` when it was no refusal or there is no other model, and the refusal when every model declines.
+async fn rescue(
+    turn: &Turn,
+    picker: &SessionPicker,
+    seat: &Seat,
+    mut ended: Ended,
+    told: &mut (dyn FnMut(Change<'_>) + Send),
+) -> Ended {
+    if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
+        return ended;
+    }
+    for rescuer in rescuers(picker, seat).await {
+        let Ended::Unanswered(reason, history) = ended else {
+            return ended;
+        };
+        if !refused(&reason) {
+            return Ended::Unanswered(reason, history);
+        }
+        let rescuer = rescuer.thinking(Some(Effort::High), None);
+        told(Change::Starts(&rescuer, &reason));
+        let mut next = turn.clone();
+        next.history = history;
+        ended = leg(&next, &rescuer, Job::Resume, rescuer.effort, None).await;
+        note_outcome(picker, &rescuer, &ended);
+        told(Change::Ends(&ended));
+    }
+    ended
+}
+
+/// The conversation's own model when it is of a higher tier than the model of `seat`, thinking at the conversation's effort: the model a leg of `seat` that runs long is handed to. Nothing when `seat` is that model or one as capable.
+fn stronger(turn: &Turn, picker: &SessionPicker, seat: &Seat) -> Option<Seat> {
+    let entries = recommended::bundled().pool(turn.provider.def().id);
+    let root = Seat::new(turn.provider, turn.model.clone(), turn.provider, entries);
+    (!root.same(seat) && root.tier > seat.tier).then(|| root.thinking(None, picker.effort))
+}
+
 /// Runs `job` as the leg keyed `key` of `board` on the model of `seat` at its effort, from `turn` as it stands, telling the client the leg as it goes and recording how the model's request went.
 ///
-/// When the model declines to answer, the turn goes on from where it stood, kept prompt and finished steps included, on each model [`rescuers`] gives in turn, at high effort, until one answers; each is told to the client as a leg of the same role after the one before. When every one declines, or there is none, the refusal ends the leg as it would without fusion.
+/// A leg of a model weaker than the conversation's that is still running after the time [`Memory::handover_after`] gives is harder than it was rated: it stops at its next step and the conversation's model goes on from there, told to the client as a leg of the same role noted [`HANDOVER_NOTE`]. When a model declines to answer, [`rescue`] plays the leg again on other models, each told as a leg of the same role noted [`FALLBACK_NOTE`].
 async fn play(
     turn: &Turn,
     picker: &SessionPicker,
@@ -575,36 +657,42 @@ async fn play(
     job: Job,
 ) -> Ended {
     board.set(key, "running", None);
-    let mut ended = leg(turn, seat, job, seat.effort).await;
+    let wait = picker.shared.fusion_memory.handover_after();
+    let root = wait.and_then(|_| stronger(turn, picker, seat));
+    let until = root.as_ref().and(wait).map(|wait| Instant::now() + wait);
+    let mut ended = leg(turn, seat, job, seat.effort, until).await;
     note_outcome(picker, seat, &ended);
-    board.set(key, settled(&ended), None);
-    if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
-        return ended;
-    }
     let mut last = key;
-    for rescuer in rescuers(picker, seat).await {
-        let Ended::Unanswered(reason, history) = ended else {
-            return ended;
-        };
-        if !refused(&reason) {
-            return Ended::Unanswered(reason, history);
+    let mut playing = seat.clone();
+    ended = match (ended, root) {
+        (Ended::Unanswered(reason, history), Some(root)) if reason.contains(OVERTIME) => {
+            board.set(key, "done", Some(HANDOVER_NOTE.to_owned()));
+            last = board.add_fallback(key, &root, HANDOVER_NOTE);
+            let mut next = turn.clone();
+            next.history = history;
+            let handed = leg(&next, &root, Job::Resume, root.effort, None).await;
+            note_outcome(picker, &root, &handed);
+            board.set(last, settled(&handed), Some(HANDOVER_NOTE.to_owned()));
+            playing = root;
+            handed
         }
-        let rescuer = rescuer.thinking(Some(Effort::High), None);
-        last = board.add_fallback(last, &rescuer);
-        let mut next = turn.clone();
-        next.history = history;
-        ended = leg(&next, &rescuer, Job::Resume, rescuer.effort).await;
-        note_outcome(picker, &rescuer, &ended);
-        board.set(last, settled(&ended), Some(FALLBACK_NOTE.to_owned()));
-    }
-    ended
+        (ended, _) => {
+            board.set(key, settled(&ended), None);
+            ended
+        }
+    };
+    let mut told = |change: Change<'_>| match change {
+        Change::Starts(rescuer, _) => last = board.add_fallback(last, rescuer, FALLBACK_NOTE),
+        Change::Ends(ended) => board.set(last, settled(ended), Some(FALLBACK_NOTE.to_owned())),
+    };
+    rescue(turn, picker, &playing, ended, &mut told).await
 }
 
-/// Records for the model of `seat` whether the leg that `ended` so went through; a refusal says nothing of the model's health and is not recorded.
+/// Records for the model of `seat` whether the leg that `ended` so went through; a refusal or a leg handed over for running long says nothing of the model's health and is not recorded.
 fn note_outcome(picker: &SessionPicker, seat: &Seat, ended: &Ended) {
     let ok = match ended {
         Ended::Done(_) | Ended::HandedOff(_) => true,
-        Ended::Unanswered(reason, _) if refused(reason) => return,
+        Ended::Unanswered(reason, _) if refused(reason) || reason.contains(OVERTIME) => return,
         _ => false,
     };
     picker.shared.fusion_memory.record(&seat.name, ok);
@@ -681,8 +769,12 @@ async fn cascade(
         board.skip_rest(1);
         return drafted;
     };
-    board.set(1, "running", None);
     let material = material(&turn, request, &history[start..]).await;
+    if !reviewable(&material) {
+        board.skip_rest(1);
+        return Ended::Done(history);
+    }
+    board.set(1, "running", None);
     let verdict = review(picker, judge, replies::JUDGE, material, replies::judged).await;
     let judged = match verdict {
         Ok(judged) => judged,
@@ -726,10 +818,14 @@ async fn critique(
         board.skip_rest(1);
         return drafted;
     };
+    let material = material(&turn, request, &history[start..]).await;
+    if !reviewable(&material) {
+        board.skip_rest(1);
+        return Ended::Done(history);
+    }
     for at in 1..revising {
         board.set(at, "running", None);
     }
-    let material = material(&turn, request, &history[start..]).await;
     let asked = critics.iter().map(|critic| {
         review(
             picker,
@@ -803,6 +899,11 @@ fn tally(critique: &Critique) -> String {
     )
 }
 
+/// Whether a turn a reviewer would be shown as `material` did anything to review: it changed a file or ran a command, or what it changed cannot be told. An answer that only says something is given as it is.
+fn reviewable(material: &str) -> bool {
+    !(material.contains(NO_CHANGES) && material.contains(NO_COMMANDS))
+}
+
 /// What a reviewer is shown of the turn of `turn` that answered `request` with the messages `added`: the request, the diff of the files it changed, the last commands it ran with their output, and its final answer.
 async fn material(turn: &Turn, request: &str, added: &[Message]) -> String {
     let answer: String = added
@@ -845,7 +946,7 @@ fn commands(added: &[Message]) -> String {
         .filter(|result| COMMAND_TOOLS.contains(&result.name.as_str()))
         .collect();
     if results.is_empty() {
-        return "(no commands were run in this turn)".to_owned();
+        return NO_COMMANDS.to_owned();
     }
     let skipped = results.len().saturating_sub(COMMANDS_SHOWN);
     results[skipped..]
@@ -901,7 +1002,7 @@ async fn diff(turn: &Turn) -> String {
         Err(error) => return format!("(the file changes cannot be told: {error})"),
     };
     if changes.is_empty() {
-        return "(no files were changed)".to_owned();
+        return NO_CHANGES.to_owned();
     }
     let mut shown = String::new();
     for change in changes {

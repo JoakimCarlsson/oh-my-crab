@@ -992,6 +992,104 @@ async fn a_refusal_falls_back_through_the_pool() {
     );
 }
 
+/// With fusion off a refusal by the conversation's model is still played again by another model of the pool: the client is told the change of model as a fallback of the `main` slot, and no `Fusion` event is sent.
+#[tokio::test]
+async fn a_refusal_is_rescued_with_fusion_off() {
+    let opus = Script::new(&[REFUSE]);
+    let sonnet = Script::new(&["answered"]);
+    let (turn, _shared, mut events) = opened(
+        "off-refused",
+        Level::Off,
+        "claude-opus-5-5",
+        &[],
+        &[("claude-opus-5-5", &opus), ("claude-sonnet-5-5", &sonnet)],
+    );
+    let Ended::Done(history) = turn.run(Job::Prompt("find it".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "answered");
+    let mut changes = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::ModelFallback { slot, from, to, .. } => changes.push((slot, from, to)),
+            Event::Fusion { .. } => panic!("a Fusion event was sent with fusion off"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        changes,
+        [(
+            "main".to_owned(),
+            "claude-opus-5-5".to_owned(),
+            "claude-sonnet-5-5".to_owned()
+        )]
+    );
+}
+
+/// A leg of a model weaker than the conversation's that runs past its time stops at its next step, and the conversation's model goes on with the turn: the client is told both legs, noted as handed over, and the weaker model is asked nothing after its time.
+#[tokio::test]
+async fn a_long_leg_is_handed_to_the_conversations_model() {
+    let opus = Script::new(&["finished"]);
+    let sonnet = Script::new(&["never asked"]);
+    let fast = Script::new(&[JITTER]);
+    let (turn, shared, mut events) = opened(
+        "handover",
+        Level::Standard,
+        "claude-opus-5-5",
+        &[(slots::FAST, "fast")],
+        &[
+            ("claude-opus-5-5", &opus),
+            ("claude-sonnet-5-5", &sonnet),
+            ("fast", &fast),
+        ],
+    );
+    shared.fusion_memory.set_handover(std::time::Duration::ZERO);
+    let Ended::Done(history) = turn.run(Job::Prompt("build it".into(), Vec::new())).await else {
+        panic!("the turn failed");
+    };
+    assert_eq!(last_reply(&history), "finished");
+    assert_eq!(sonnet.asked(), 0);
+    assert!(opus.prompts()[0].contains("build it"));
+    let (_, legs) = last_fusion(&mut events).unwrap();
+    assert_eq!(
+        noted(&legs),
+        [
+            (
+                "solver",
+                "claude-sonnet-5-5",
+                "done",
+                Some("handed over after running long")
+            ),
+            (
+                "solver",
+                "claude-opus-5-5",
+                "done",
+                Some("handed over after running long")
+            )
+        ]
+    );
+}
+
+/// Only a turn that changed a file or ran a command, or whose changes cannot be told, is reviewed.
+#[test]
+fn only_work_is_reviewed() {
+    let shown = |diff: &str, commands: &str| {
+        format!("<diff>\n{diff}\n</diff>\n\n<commands>\n{commands}\n</commands>")
+    };
+    let no_changes = "(no files were changed)";
+    let no_commands = "(no commands were run in this turn)";
+    assert!(!super::reviewable(&shown(no_changes, no_commands)));
+    assert!(super::reviewable(&shown(
+        "--- a.rs (modified)",
+        no_commands
+    )));
+    assert!(super::reviewable(&shown(no_changes, "$ make test\nok")));
+    assert!(super::reviewable(&shown(
+        "(the file changes cannot be told: no files were kept before the turn)",
+        no_commands
+    )));
+}
+
 /// The judge of a cascade is told to weigh the commands the turn ran and is shown the last of them with their output, never more than three.
 #[tokio::test]
 async fn the_judge_is_shown_the_commands_the_turn_ran() {

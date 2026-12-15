@@ -40,7 +40,7 @@ what tuning a choice between models needs.
 ## Running a job
 
 ```sh
-python3 bench/run.py NAME [--fusion LEVEL] [--policy FILE] [--model PROVIDER/MODEL] [--after JOB ...] [--skip JOB ...] [-n 3] [-k 1]
+python3 bench/run.py NAME [--fusion LEVEL] [--policy FILE] [--model PROVIDER/MODEL] [--handover SECONDS] [--after JOB ...] [--skip JOB ...] [--list FILE] [-n 3] [-k 1]
 ```
 
 One call runs the tasks as one Harbor job named `NAME`, kept in
@@ -51,6 +51,8 @@ One call runs the tasks as one Harbor job named `NAME`, kept in
 | `--fusion`  | `off` (the default), `standard`, `high` or `max`.                                                         |
 | `--policy`  | A Fusion policy file to run with, by path or by the name of one in `bench/policies`.                      |
 | `--model`   | The conversation's model, `claude/claude-opus-5-5` by default.                                            |
+| `--handover` | Seconds after which a weaker model's leg is handed to the conversation's model (`OMC_FUSION_HANDOVER`); never, when left out. |
+| `--list`    | The task list to run, `bench/tasks.txt` by default.                                                       |
 | `--after`   | Earlier jobs: only the tasks none of them solved are run.                                                 |
 | `--skip`    | Earlier jobs: the tasks they ran to a result, solved or not, are left out.                                |
 | `--tasks`   | Run only the first N tasks left, to try something out.                                                    |
@@ -189,6 +191,24 @@ What they show, and what was changed for it:
   commands a task runs, not to the model.
 - A difference of two or three tasks between rows is within the noise of one
   or two attempts per task.
+
+## Results of 2026-12-15
+
+Two changes made after the tables above, each measured on the tasks it is
+about, one attempt each:
+
+- **Refusals with fusion off.** A refused turn is now played again by the
+  provider's other models with fusion off too. On the eight tasks Opus alone
+  had declined, fusion off solved none before and six after, for $1.14.
+- **Handing a long leg over.** With a ten-minute handover, three trials had
+  their Sonnet leg handed to Opus (`extract-moves-from-video`,
+  `install-windows-3.11`, `make-doom-for-mips`). Opus solved none of them,
+  and one had been solved by Sonnet alone before. The handover is therefore
+  off unless `--handover` or `OMC_FUSION_HANDOVER` sets it.
+
+A job starts by removing the containers and networks a stopped job left
+behind. Start long jobs detached from the terminal, and run heavy tasks one
+at a time (`-n 1`) on a machine that is also used for other work.
 
 ## What it does not measure
 

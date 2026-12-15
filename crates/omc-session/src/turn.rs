@@ -134,6 +134,9 @@ pub(crate) enum Job {
     Follow(String),
 }
 
+/// What a request fails with, inside [`ProviderError::Stream`], when the leg it belongs to has run past the time it was given: the turn stops there, its prompt and finished steps kept, for another model to go on with.
+pub(crate) const OVERTIME: &str = "the leg ran past the time it was given";
+
 /// What a turn is given when it runs as one leg of a fusion plan.
 #[derive(Clone, Default)]
 pub(crate) struct Leg {
@@ -141,6 +144,48 @@ pub(crate) struct Leg {
     pub(crate) changes: Option<(crate::snapshots::Snapshots, String)>,
     /// The effort the turn thinks at instead of the conversation's, when the leg asks for one.
     pub(crate) effort: Option<Effort>,
+    /// When the leg has run long enough: its model is asked nothing after this, so the turn stops at the next step with [`OVERTIME`]; nothing lets it run as long as it takes.
+    pub(crate) until: Option<std::time::Instant>,
+}
+
+/// A model that answers until a time and declines every request after it with [`OVERTIME`], so that a turn asking it stops between two steps, where its history is whole.
+struct Timed {
+    /// The model asked.
+    inner: Arc<dyn ChatModel>,
+    /// When it stops answering.
+    until: std::time::Instant,
+}
+
+#[async_trait]
+impl ChatModel for Timed {
+    /// Sends `request` to the model, or fails with [`OVERTIME`] once the time has passed.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        if std::time::Instant::now() >= self.until {
+            return Err(ProviderError::Stream(OVERTIME.to_owned()));
+        }
+        self.inner.complete(request, sink).await
+    }
+
+    /// Sends `request` to the model without writing to its prompt cache, whatever the time: such a request is a summary the turn needs to go on at all.
+    async fn complete_uncached(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        self.inner.complete_uncached(request, sink).await
+    }
+
+    /// Warms the model's prompt cache with `request`, whatever the time.
+    async fn warm(
+        &self,
+        request: Request<'_>,
+    ) -> Result<Option<omc_providers::Tokens>, ProviderError> {
+        self.inner.warm(request).await
+    }
 }
 
 /// Everything one turn needs.
@@ -185,6 +230,13 @@ impl Turn {
         let model = match connect(&self.shared, self.provider, &self.model).await {
             Ok(model) => model,
             Err(ended) => return ended,
+        };
+        let model: Arc<dyn ChatModel> = match self.leg.until {
+            Some(until) => Arc::new(Timed {
+                inner: model,
+                until,
+            }),
+            None => model,
         };
         let planner = self.planner().await;
         self.run_planned(model, planner, job).await

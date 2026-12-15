@@ -1,8 +1,8 @@
 """Runs the benchmark's tasks with crab as one Harbor job.
 
 Usage: python3 bench/run.py NAME [--fusion LEVEL] [--policy FILE] [--model PROVIDER/MODEL]
-                                 [--after JOB ...] [--skip JOB ...] [--tasks N] [--list FILE]
-                                 [-n TRIALS_AT_ONCE] [-k ATTEMPTS]
+                                 [--handover SECONDS] [--after JOB ...] [--skip JOB ...]
+                                 [--tasks N] [--list FILE] [-n TRIALS_AT_ONCE] [-k ATTEMPTS]
 
 The job is named NAME and kept under `build/bench/jobs`; a name `JOB+SUFFIX` continues the job
 `JOB`. The tasks are those of `bench/tasks.txt`, or of the file `--list` names; with `--after`,
@@ -10,9 +10,11 @@ only the tasks none of the named earlier jobs solved, which is how a ladder of m
 the small one on everything, the next only where it failed. With `--skip`, the tasks the named
 jobs already ran to a result are left out, which is how broken trials are run again
 (`run.py JOB+again --skip JOB`). `--policy` names a Fusion policy file, by path or by the name
-of one in `bench/policies`. The login is refreshed once before the job starts, so that it
-outlasts the job. Run one job at a time. Exits with Harbor's status, or 0 at once when no task
-is left to run.
+of one in `bench/policies`, and `--handover` sets after how many seconds a weaker model's leg
+is handed to the conversation's model, `0` for never. The login is refreshed once before the
+job starts, so that it outlasts the job, and the containers and networks an earlier job that
+was stopped left behind are removed. Run one job at a time. Exits with Harbor's status, or 0 at
+once when no task is left to run.
 """
 
 from __future__ import annotations
@@ -69,19 +71,27 @@ def remaining(tasks: list[str], after: list[str], skip: list[str]) -> list[str]:
 
 
 def swept() -> int:
-    """Removes the Docker networks that trials of a stopped job left behind, which would otherwise use up Docker's address pools.
+    """Removes the Docker containers and networks that trials of a stopped job left behind.
 
-    Only networks named as Harbor names a trial's, ending in `__env_default`, are tried, and Docker
-    refuses to remove one a container still uses, so the networks of a trial that still has a
-    container stay.
+    Left alone they keep running their task, and their networks use up Docker's address pools
+    until no trial can start. Only containers and networks named as Harbor names a trial's are
+    removed, ending in `__env-main-1` and `__env_default`; since one job runs at a time, any that
+    exist when a job starts are left over.
 
     Returns:
-        How many networks were removed.
+        How many containers and networks were removed.
     """
-    listed = subprocess.run(["docker", "network", "ls", "--format", "{{.Name}}"], capture_output=True, text=True)
-    names = [name for name in listed.stdout.split() if name.endswith("__env_default")]
-    removed = [subprocess.run(["docker", "network", "rm", name], capture_output=True).returncode for name in names]
-    return removed.count(0)
+    removed = 0
+    for kind, listing, ending in (
+        ("container", ["docker", "ps", "-a", "--format", "{{.Names}}"], "__env-main-1"),
+        ("network", ["docker", "network", "ls", "--format", "{{.Name}}"], "__env_default"),
+    ):
+        listed = subprocess.run(listing, capture_output=True, text=True)
+        for name in listed.stdout.split():
+            if name.endswith(ending):
+                gone = subprocess.run(["docker", kind, "rm", "-f", name], capture_output=True)
+                removed += gone.returncode == 0
+    return removed
 
 
 def command(options: argparse.Namespace, dataset: str, tasks: list[str], policy: Path | None) -> list[str]:
@@ -100,6 +110,8 @@ def command(options: argparse.Namespace, dataset: str, tasks: list[str], policy:
     line += ["--ak", f"fusion={options.fusion}"]
     if policy:
         line += ["--ak", f"policy={policy}"]
+    if options.handover:
+        line += ["--ak", f"handover={options.handover}"]
     for task in tasks:
         line += ["-i", task]
     line += ["-o", str(JOBS), "--job-name", options.name]
@@ -118,6 +130,7 @@ def main() -> int:
     parser.add_argument("--fusion", default="off", choices=["off", "standard", "high", "max"])
     parser.add_argument("--policy", default="")
     parser.add_argument("--model", default="claude/claude-opus-5-5")
+    parser.add_argument("--handover", default="", help="seconds before a weaker model's leg is handed over")
     parser.add_argument("--after", nargs="*", default=[])
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument("--tasks", type=int, default=0, help="run only the first N tasks left")

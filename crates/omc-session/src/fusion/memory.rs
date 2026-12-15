@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::Level;
 use super::policy::{self, HELD_RULE, Policy, Rule, Scores};
@@ -24,6 +25,9 @@ const ROSE: u8 = 2;
 
 /// How long, in seconds, after a leg's last request the provider still holds the conversation in its cache.
 const CACHE_WARM: u64 = 5 * 60;
+
+/// The variable that sets, in seconds, how long a leg of a model weaker than the conversation's may run before the conversation's model goes on with it; unset or `0`, no leg is handed over.
+pub const HANDOVER_VARIABLE: &str = "OMC_FUSION_HANDOVER";
 
 /// The name of the file that replaces the shipped table, in the user's config folder and in a project's `.oh-my-crab` folder.
 const POLICY_FILE: &str = "fusion-policy.json";
@@ -85,6 +89,8 @@ pub(crate) struct Memory {
     health: Mutex<Option<PathBuf>>,
     /// When the last leg that ran a turn ended, in seconds since the Unix epoch; nothing before the first.
     touched: Mutex<Option<u64>>,
+    /// How long a leg of a weaker model may run before it is handed over, when a test set it; nothing takes the variable's or the default.
+    handover: Mutex<Option<Duration>>,
 }
 
 /// The time now, in seconds since the Unix epoch.
@@ -231,6 +237,31 @@ impl Memory {
             .lock()
             .unwrap_or_else(|held| held.into_inner())
             .is_some_and(|at| now().saturating_sub(at) <= CACHE_WARM)
+    }
+
+    /// How long a leg of a model weaker than the conversation's may run before the conversation's model goes on with it: what [`Memory::set_handover`] set, else the seconds [`HANDOVER_VARIABLE`] gives; nothing when the variable is unset, `0` or no number, which never hands a leg over.
+    pub(crate) fn handover_after(&self) -> Option<Duration> {
+        let set = *self
+            .handover
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if set.is_some() {
+            return set;
+        }
+        std::env::var(HANDOVER_VARIABLE)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs)
+    }
+
+    /// Sets how long a leg of a weaker model may run before it is handed over, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_handover(&self, after: Duration) {
+        *self
+            .handover
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = Some(after);
     }
 
     /// The plan to answer with when the table chose `chosen` for `rating` at `level` for the conversation's model `root`, and whether the last plan or its drafter is kept.
