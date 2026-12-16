@@ -169,6 +169,11 @@ fn reviewed_by(
 /// The table the conversations of these tests plan with, kept apart from the shipped one so that tuning the shipped table does not change what the tests of the patterns run: it cascades code-heavy work and critiques hard reasoning at high.
 const TEST_POLICY: &str = include_str!("tests_policy.json");
 
+/// [`TEST_POLICY`], parsed.
+fn fixture() -> Policy {
+    Policy::parse(TEST_POLICY).unwrap()
+}
+
 /// A conversation open on Claude's model `root` at fusion `level`, planning with [`TEST_POLICY`] as its project's policy file, its slots kept in a scratch folder `name` with each slot of `pins` set to its model in the user's file, and each id of `given` answered by its scripted model; with the turn to run in it and the events it sends.
 fn opened(
     name: &str,
@@ -377,7 +382,7 @@ fn standard_always_plans_one_model() {
     );
 }
 
-/// The shipped table critiques a mid model's draft of ordinary work at high with one critic and at max with two, has the conversation's model draft the hardest reasoning, critiqued at max by three, and plans nothing for off; efforts are the table's.
+/// The shipped table has the conversation's model draft at high and at max whatever the scores, critiqued by one critic at high and by two at max, and plans nothing for off.
 #[test]
 fn the_shipped_policy_plans_sensibly() {
     let policy = shipped().unwrap();
@@ -387,24 +392,22 @@ fn the_shipped_policy_plans_sensibly() {
         debugging,
         tool_use,
     };
-    let coding = scores(2, 5, 1, 3);
-    let chosen = policy.choose(Level::High, &coding).unwrap();
-    assert_eq!(chosen.id, "high.default");
-    assert_eq!(chosen.pattern, Pattern::Critique);
-    assert_eq!(chosen.drafter.tier, Rank::Mid);
-    assert_eq!(chosen.drafter.effort(), Some(Effort::Medium));
-    assert_eq!(chosen.critics.len(), 1);
-    assert_eq!(policy.choose(Level::Max, &coding).unwrap().critics.len(), 2);
-    let thinking = scores(5, 2, 2, 2);
-    let high = policy.choose(Level::High, &thinking).unwrap();
-    assert_eq!(
-        (high.pattern, high.drafter.tier, high.critics.len()),
-        (Pattern::Critique, Rank::Root, 1)
-    );
-    let max = policy.choose(Level::Max, &thinking).unwrap();
-    assert_eq!(max.id, "max.reasoning-critique3");
-    assert_eq!(max.critics.len(), 3);
-    assert!(policy.choose(Level::Off, &thinking).is_none());
+    for rated in [scores(1, 1, 1, 1), scores(2, 5, 1, 3), scores(5, 2, 5, 5)] {
+        let high = policy.choose(Level::High, &rated).unwrap();
+        assert_eq!(high.id, "high.default");
+        assert_eq!(
+            (high.pattern, high.drafter.tier, high.critics.len()),
+            (Pattern::Critique, Rank::Root, 1)
+        );
+        assert_eq!(high.critics[0].effort(), Some(Effort::High));
+        let max = policy.choose(Level::Max, &rated).unwrap();
+        assert_eq!(max.id, "max.default");
+        assert_eq!(
+            (max.pattern, max.drafter.tier, max.critics.len()),
+            (Pattern::Critique, Rank::Root, 2)
+        );
+        assert!(policy.choose(Level::Off, &rated).is_none());
+    }
 }
 
 /// A seat for the model `id` of `provider` made by `family`, of `tier` and `cost`, named as the conversation's provider names it when it is Copilot.
@@ -442,9 +445,9 @@ fn mixed_bench() -> Bench {
     }
 }
 
-/// The names of the critics `bench` staffs for the shipped max rule for hard reasoning.
+/// The names of the critics `bench` staffs for the max rule of [`TEST_POLICY`] for hard reasoning, which asks for three.
 fn max_critics(bench: &Bench) -> Vec<String> {
-    let policy = shipped().unwrap();
+    let policy = fixture();
     let thinking = Scores {
         reasoning: 5,
         code_generation: 2,
@@ -548,7 +551,7 @@ fn user_slots_pin_roles() {
 /// The last plan is kept when the task did not shift and no rating rose by two, however far the ratings fell, and replaced when the task shifts, a rating rises by two, or the level changes.
 #[test]
 fn plans_stick_until_the_task_changes() {
-    let policy = shipped().unwrap();
+    let policy = fixture();
     let memory = Memory::default();
     let rating = |reasoning, shift| Rating {
         scores: Scores {
@@ -565,11 +568,11 @@ fn plans_stick_until_the_task_changes() {
         (rule.id, sticky)
     };
     assert_eq!(
-        settle(rating(5, false), Level::High),
+        settle(rating(4, false), Level::High),
         ("high.reasoning-critique".to_owned(), false)
     );
     assert_eq!(
-        settle(rating(4, false), Level::High),
+        settle(rating(3, false), Level::High),
         ("high.reasoning-critique".to_owned(), true)
     );
     assert_eq!(
@@ -1347,8 +1350,8 @@ fn a_restart_keeps_the_sticky_plan() {
         let (journal, _) = omc_agent::Journal::open(&path, None).unwrap();
         let memory = Memory::default();
         let first = rating(5);
-        let chosen = policy.choose(Level::High, &first.scores).unwrap();
-        memory.settle(chosen, &first, Level::High, "m", false);
+        let chosen = policy.choose(Level::Standard, &first.scores).unwrap();
+        memory.settle(chosen, &first, Level::Standard, "m", false);
         journal
             .save_fact(super::PLAN_FACT, &memory.saved())
             .unwrap();
@@ -1357,20 +1360,20 @@ fn a_restart_keeps_the_sticky_plan() {
     let memory = Memory::default();
     memory.restore(journal.fact(super::PLAN_FACT));
     let kept = memory.last().unwrap();
-    assert_eq!(kept.rule.id, "high.reasoning-critique");
-    assert_eq!(kept.level, Level::High);
+    assert_eq!(kept.rule.id, "standard.hard-reasoning");
+    assert_eq!(kept.level, Level::Standard);
     assert_eq!(kept.root, "m");
     assert_eq!(kept.scores.reasoning, 5);
     let next = rating(4);
-    let chosen = policy.choose(Level::High, &next.scores).unwrap();
-    let (rule, sticky) = memory.settle(chosen, &next, Level::High, "m", false);
+    let chosen = policy.choose(Level::Standard, &next.scores).unwrap();
+    let (rule, sticky) = memory.settle(chosen, &next, Level::Standard, "m", false);
     assert_eq!(
         (rule.id.as_str(), sticky),
-        ("high.reasoning-critique", true)
+        ("standard.hard-reasoning", true)
     );
     memory.restore(Some(serde_json::json!({
         "rule": "gone",
-        "level": "high",
+        "level": "standard",
         "root": "m",
         "scores": kept.scores,
     })));

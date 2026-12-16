@@ -13,6 +13,9 @@ Agent options, given to Harbor with `--ak name=value`:
     handover: Seconds a weaker model's leg may run before the conversation's model goes on
         with it, given to crab as `OMC_FUSION_HANDOVER`; crab's own when not given, and `0`
         never hands a leg over.
+    review: A model for the `review` slot, as `provider/model`, which Fusion asks first as a
+        critic or judge; that provider's login is copied into the container too. None when not
+        given.
 
 The conversation's model is the one Harbor is given with `-m`, as `provider/model`;
 `claude/claude-opus-5-5` when none is given.
@@ -148,6 +151,7 @@ class CrabAgent(BaseAgent):
         policy: str = "",
         limit_s: int = 3600,
         handover: str = "",
+        review: str = "",
         *args,
         **kwargs,
     ):
@@ -159,6 +163,7 @@ class CrabAgent(BaseAgent):
             policy: The path of a Fusion policy file to run with; empty for the shipped rules.
             limit_s: Seconds after which crab is killed inside the container.
             handover: Seconds before a weaker model's leg is handed over; empty for crab's own.
+            review: The `review` slot's model as `provider/model`; empty for none.
             *args: Passed on to `BaseAgent`.
             **kwargs: Passed on to `BaseAgent`.
         """
@@ -167,6 +172,7 @@ class CrabAgent(BaseAgent):
         self.policy = Path(policy).expanduser() if policy else None
         self.limit_s = int(limit_s)
         self.handover = str(handover)
+        self.review = str(review)
         provider, _, model = (self.model_name or DEFAULT_MODEL).partition("/")
         self.provider = provider
         self.model = model
@@ -193,14 +199,22 @@ class CrabAgent(BaseAgent):
         """Gives what is installed in the container besides the crab binary.
 
         Returns:
-            For each local file name, its content and the path it is installed at: the login, the
-            slots (the planner's model while Fusion is on), the driver script, the host's
-            certificates, and the policy file when one is given and Fusion is on.
+            For each local file name, its content and the path it is installed at: the logins of
+            the conversation's provider and of the review model's, the slots (the planner's model
+            and the review model while Fusion is on), the driver script, the host's certificates,
+            and the policy file when one is given and Fusion is on.
         """
-        slots = {"fast": {"providers": {self.provider: {"model": PLANNER_MODEL}}}} if self.fusion != "off" else {}
+        slots = {}
+        auth = fresh_auth(self.provider)
+        if self.fusion != "off":
+            slots["fast"] = {"providers": {self.provider: {"model": PLANNER_MODEL}}}
+            if self.review:
+                slots["review"] = {"providers": {self.provider: {"model": self.review}}}
+                reviewer = self.review.partition("/")[0]
+                auth["credentials"].update(fresh_auth(reviewer)["credentials"])
         config = f"{REMOTE}/config/oh-my-crab"
         files = {
-            "auth.json": (json.dumps(fresh_auth(self.provider)), f"{config}/auth.json"),
+            "auth.json": (json.dumps(auth), f"{config}/auth.json"),
             "slots.json": (json.dumps({"slots": slots}), f"{REMOTE}/slots.json"),
             "driver.sh": (DRIVER, f"{REMOTE}/driver.sh"),
             "certs.pem": (Path("/etc/ssl/certs/ca-certificates.crt").read_text(), f"{REMOTE}/certs.pem"),

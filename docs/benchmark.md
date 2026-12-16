@@ -52,6 +52,7 @@ One call runs the tasks as one Harbor job named `NAME`, kept in
 | `--policy`  | A Fusion policy file to run with, by path or by the name of one in `bench/policies`.                      |
 | `--model`   | The conversation's model, `claude/claude-opus-5-5` by default.                                            |
 | `--handover` | Seconds after which a weaker model's leg is handed to the conversation's model (`OMC_FUSION_HANDOVER`); never, when left out. |
+| `--review`  | A model for the `review` slot, as `provider/model`, asked first as a critic; that provider's login is copied into the container too. |
 | `--list`    | The task list to run, `bench/tasks.txt` by default.                                                       |
 | `--after`   | Earlier jobs: only the tasks none of them solved are run.                                                 |
 | `--skip`    | Earlier jobs: the tasks they ran to a result, solved or not, are left out.                                |
@@ -121,6 +122,50 @@ python3 bench/results.py tuned root
 
 To ship it, copy its `standard` level into
 `crates/omc-session/src/fusion/policy.json`.
+
+## Results of 2026-12-16: what Fusion is worth
+
+These are the numbers to go by; the sections after this one are the history
+that led to them, and some of what they concluded did not hold up.
+
+All 87 tasks of both lists, one attempt each, run within two days on one
+build, Opus 5.5 as the conversation's model, at list prices. Opus alone here
+already plays a refused turn again on another model.
+
+| What ran                                             | Solved | Cost   | Total min |
+| ---------------------------------------------------- | ------ | ------ | --------- |
+| Opus alone (fusion off)                              | 78     | $28.44 | 324       |
+| Fusion standard: Sonnet first                        | 67     | $19.39 | 357       |
+| Opus drafts, Sonnet critiques (shipped `high`)       | 73     | $27.48 | 312       |
+| Opus drafts, Sonnet and Haiku critique (shipped `max`) | 81   | $33.31 | 417       |
+| Opus drafts, GPT-6.2 Sol critiques (`--review`)      | 73     | $42.21 | 327       |
+
+What they show:
+
+- **Runs of the same thing differ by about four tasks.** The four rows with
+  Opus drafting are the same process until the review: 78, 73, 81 and 73.
+  Twelve of the failures in the `high` row were drafts Opus failed on its
+  own, with no revision. No difference between these rows is beyond that
+  noise.
+- **Review is not shown to help.** Looking only at the trials a critic sent
+  back for revision: with two critics, 27 were revised and one task was
+  gained that Opus alone failed; with one Sonnet critic, 11 were revised and
+  at least one was lost, when the revision ran into the time limit; with a
+  critic of another family, 19 were revised, none was gained and two that
+  every other run solved were lost. Review costs up to a fifth more, and half
+  as much again with a critic of another provider.
+- **Sonnet first is cheaper and solves less.** Standard cost 32% less than
+  Opus alone and solved 11 fewer tasks here; a day earlier the same table
+  solved 72.5. Over every run of both models on the 75 tasks they share,
+  Sonnet solves about six fewer than Opus for under half the cost. The
+  earlier finding that Sonnet solves as much as Opus was a lucky run.
+- **What did help is not Fusion.** Playing a refused turn again on another
+  model gained six tasks, and it now happens with fusion off too.
+
+So on these tasks no mix of these models solves more than the strongest one
+alone. Fusion standard is a way to spend a third less for about a tenth
+fewer hard tasks solved; high and max are the conversation's model with a
+review that is not shown to pay for itself.
 
 ## Results of 2026-12-14
 
@@ -213,8 +258,7 @@ at a time (`-n 1`) on a machine that is also used for other work.
 ## What it does not measure
 
 - Follow-up prompts: every task is one prompt.
-- The high and max tables before this tuning, which were never run.
-- Other kinds of work than long terminal tasks.
-- Run-to-run noise beyond what two attempts show: one task that passes by
-  luck moves a 30-task result by about three points. `-k 3` measures it, at
-  three times the cost.
+- Other kinds of work than long terminal tasks, where review may be worth
+  more or less than here.
+- Small effects: with one attempt per task, a level would have to gain five
+  tasks or more of 87 to show. `-k 3` narrows that, at three times the cost.

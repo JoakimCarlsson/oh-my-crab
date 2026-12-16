@@ -69,8 +69,8 @@ conversation's model alone, labelled `fallback.root`.
 
 The policy table turns the scores into a plan. Each level holds rules tried
 in order; the first whose bounds the scores meet fires. A rule has a stable
-`id`, such as `standard.trivial`, `high.codegen-cascade` or
-`max.reasoning-critique3`, a pattern, and for each role a tier (`small`,
+`id`, such as `standard.trivial`, `standard.default` or `max.default`, a
+pattern, and for each role a tier (`small`,
 `mid`, `frontier`, or `root` for the conversation's own model) and the
 reasoning effort it thinks at. A role without an effort keeps the
 conversation's effort on its own model and the model's default on another.
@@ -78,13 +78,16 @@ The last rule of each level has no bounds: it is the level's default.
 
 | Level      | Plans                                                                                                                                 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `standard` | Exactly one model per prompt: a mid model at medium effort for nearly all work, a small model at low effort for trivial work, and the conversation's own only when reasoning or debugging is rated 5. |
-| `high`     | As `standard`, and every answer but a trivial one is critiqued by one frontier critic; the drafter revises once when the critic finds a blocking issue. |
-| `max`      | As `high` with two critics, and three for work whose reasoning or debugging is rated 5; only work rated 1 throughout goes to the small model unchecked. The slowest level and the most accurate. |
+| `standard` | The economy level. Exactly one model per prompt: a mid model at medium effort for nearly all work, a small model at low effort for trivial work, and the conversation's own only when reasoning or debugging is rated 5. |
+| `high`     | The conversation's own model answers every prompt, and one mid critic checks work that changed files or ran commands; the model revises once when the critic finds a blocking issue. |
+| `max`      | As `high` with two critics, a mid and a small one. The slowest level. |
 
-The shipped tables were tuned against a benchmark, where each level solved
-more tasks than the conversation's frontier model alone for less money; see
-[Benchmark](benchmark.md) for the measurements.
+What the levels are worth was measured on a benchmark; see
+[Benchmark](benchmark.md). In short: `standard` costs about a third less
+than the conversation's frontier model alone and solves about a tenth fewer
+hard tasks; `high` and `max` solve what the frontier model alone does,
+within the noise of a run, and cost up to a fifth more, so the review is not
+shown to pay for itself.
 
 The table ships with crab as `version` 1 and is checked when a conversation
 opens: an unknown field, role, tier, need or effort, a level without rules or

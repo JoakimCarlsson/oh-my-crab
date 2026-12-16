@@ -103,11 +103,11 @@ pub(crate) enum Level {
     /// The conversation's model answers alone, unplanned.
     #[default]
     Off,
-    /// One model per prompt, of the tier the prompt calls for.
+    /// One cheaper model per prompt, of the tier the prompt calls for: costs less than the conversation's model and solves somewhat less.
     Standard,
-    /// One model, its answer critiqued by one critic.
+    /// The conversation's model answers and one critic checks its work.
     High,
-    /// One model, its answer critiqued by two critics, or three for the hardest work, of another family than the drafter's where the pool has one.
+    /// The conversation's model answers and two critics check its work, of another family than its own where the pool has one.
     Max,
 }
 
@@ -135,13 +135,13 @@ impl Level {
         match self {
             Level::Off => "Every prompt is answered by the conversation's own model alone",
             Level::Standard => {
-                "Each prompt is rated first and answered by exactly one model: a mid one for nearly all work, a small one for trivial work, the conversation's own for the hardest reasoning or debugging"
+                "The economy level. Each prompt is rated first and answered by exactly one model: a mid one for nearly all work, a small one for trivial work, the conversation's own for the hardest reasoning or debugging. Costs about a third less than the conversation's model alone and solves somewhat fewer hard tasks"
             }
             Level::High => {
-                "As standard, and each answer is checked by a critic before it is given: the drafter revises once when the critic finds a blocking issue"
+                "The conversation's model answers, as with fusion off, and one critic checks work that changed files or ran commands: the model revises once when the critic finds a blocking issue"
             }
             Level::Max => {
-                "As high, with two critics checking each answer, three for the hardest work: slower, and the most accurate"
+                "As high with two critics: the most thorough level, and the slowest and most expensive"
             }
         }
     }

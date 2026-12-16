@@ -46,61 +46,14 @@
   ],
   "high": [
     {
-      "id": "high.reasoning-critique",
-      "at_least": {
-        "reasoning": 5
-      },
-      "pattern": "critique",
-      "drafter": {
-        "tier": "root"
-      },
-      "critics": [
-        {
-          "tier": "frontier",
-          "effort": "high"
-        }
-      ]
-    },
-    {
-      "id": "high.debugging-critique",
-      "at_least": {
-        "debugging": 5
-      },
-      "pattern": "critique",
-      "drafter": {
-        "tier": "root"
-      },
-      "critics": [
-        {
-          "tier": "frontier",
-          "effort": "high"
-        }
-      ]
-    },
-    {
-      "id": "high.trivial",
-      "at_most": {
-        "reasoning": 2,
-        "code_generation": 2,
-        "debugging": 2,
-        "tool_use": 2
-      },
-      "pattern": "single",
-      "drafter": {
-        "tier": "small",
-        "effort": "low"
-      }
-    },
-    {
       "id": "high.default",
       "pattern": "critique",
       "drafter": {
-        "tier": "mid",
-        "effort": "medium"
+        "tier": "root"
       },
       "critics": [
         {
-          "tier": "frontier",
+          "tier": "mid",
           "effort": "high"
         }
       ]
@@ -108,80 +61,18 @@
   ],
   "max": [
     {
-      "id": "max.reasoning-critique3",
-      "at_least": {
-        "reasoning": 5
-      },
-      "pattern": "critique",
-      "drafter": {
-        "tier": "root"
-      },
-      "critics": [
-        {
-          "tier": "frontier",
-          "effort": "high"
-        },
-        {
-          "tier": "frontier",
-          "effort": "high"
-        },
-        {
-          "tier": "mid",
-          "effort": "high"
-        }
-      ]
-    },
-    {
-      "id": "max.debugging-critique3",
-      "at_least": {
-        "debugging": 5
-      },
-      "pattern": "critique",
-      "drafter": {
-        "tier": "root"
-      },
-      "critics": [
-        {
-          "tier": "frontier",
-          "effort": "high"
-        },
-        {
-          "tier": "frontier",
-          "effort": "high"
-        },
-        {
-          "tier": "mid",
-          "effort": "high"
-        }
-      ]
-    },
-    {
-      "id": "max.trivial",
-      "at_most": {
-        "reasoning": 1,
-        "code_generation": 1,
-        "debugging": 1
-      },
-      "pattern": "single",
-      "drafter": {
-        "tier": "small",
-        "effort": "low"
-      }
-    },
-    {
       "id": "max.default",
       "pattern": "critique",
       "drafter": {
-        "tier": "mid",
-        "effort": "medium"
+        "tier": "root"
       },
       "critics": [
         {
-          "tier": "frontier",
+          "tier": "mid",
           "effort": "high"
         },
         {
-          "tier": "mid",
+          "tier": "small",
           "effort": "high"
         }
       ]

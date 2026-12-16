@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "root-critique.standard",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "root-critique.high",
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "mid",
+          "effort": "high"
+        }
+      ]
+    }
+  ],
+  "max": [
+    {
+      "id": "root-critique.max",
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "mid",
+          "effort": "high"
+        },
+        {
+          "tier": "small",
+          "effort": "high"
+        }
+      ]
+    }
+  ]
+}
