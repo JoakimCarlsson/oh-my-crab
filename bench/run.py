@@ -114,6 +114,8 @@ def command(options: argparse.Namespace, dataset: str, tasks: list[str], policy:
         line += ["--ak", f"handover={options.handover}"]
     if options.review:
         line += ["--ak", f"review={options.review}"]
+    if options.lead:
+        line += ["--ak", f"lead={Path(options.lead).resolve()}"]
     for task in tasks:
         line += ["-i", task]
     line += ["-o", str(JOBS), "--job-name", options.name]
@@ -134,6 +136,7 @@ def main() -> int:
     parser.add_argument("--model", default="claude/claude-opus-5-5")
     parser.add_argument("--handover", default="", help="seconds before a weaker model's leg is handed over")
     parser.add_argument("--review", default="", help="the review slot's model, as provider/model")
+    parser.add_argument("--lead", default="", help="instructions appended to the system prompt, with worker slots set")
     parser.add_argument("--after", nargs="*", default=[])
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument("--tasks", type=int, default=0, help="run only the first N tasks left")

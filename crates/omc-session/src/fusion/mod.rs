@@ -290,6 +290,9 @@ pub(crate) async fn answer(turn: Turn, job: Job) -> Ended {
             )
             .await
         }
+        (Pattern::Check, _, Some(checker)) => {
+            check(turn, job, &picker, &crew, label, &checker, &request).await
+        }
         (Pattern::Critique, _, _) if !crew.critics.is_empty() => {
             critique(turn, job, &picker, &crew, label, &request).await
         }
@@ -793,6 +796,60 @@ async fn cascade(
     next.history = history;
     let notice = Job::Follow(repair_notice(&judged));
     play(&next, picker, &mut board, 2, repairer, notice).await
+}
+
+/// Runs a check of `crew`: its drafter answers; when the turn changed files or ran commands, `checker` judges the work, and when it scores below [`ACCEPTED`] the checker answers the request itself from a fresh start, the drafter's work left in the files but not in its context.
+async fn check(
+    turn: Turn,
+    job: Job,
+    picker: &SessionPicker,
+    crew: &Crew,
+    label: Label,
+    checker: &Seat,
+    request: &str,
+) -> Ended {
+    let drafter = &crew.drafter;
+    let mut board = Board::new(
+        turn.shared.clone(),
+        Pattern::Check,
+        label,
+        &[
+            ("drafter", drafter),
+            ("judge", checker),
+            ("repairer", checker),
+        ],
+    );
+    let start = turn.history.len();
+    let fresh = turn.clone();
+    let restart = match &job {
+        Job::Prompt(text, files) => Job::Prompt(text.clone(), files.clone()),
+        _ => Job::Resume,
+    };
+    let drafted = play(&turn, picker, &mut board, 0, drafter, job).await;
+    let Ended::Done(history) = drafted else {
+        board.skip_rest(1);
+        return drafted;
+    };
+    let material = material(&turn, request, &history[start..]).await;
+    if !reviewable(&material) {
+        board.skip_rest(1);
+        return Ended::Done(history);
+    }
+    board.set(1, "running", None);
+    let judged = match review(picker, checker, replies::JUDGE, material, replies::judged).await {
+        Ok(judged) => judged,
+        Err(reason) => {
+            board.set(1, "failed", Some(reason));
+            board.skip_rest(2);
+            return Ended::Done(history);
+        }
+    };
+    board.set(1, "done", Some(format!("score {}/5", judged.score)));
+    if judged.score >= ACCEPTED {
+        board.skip_rest(2);
+        return Ended::Done(history);
+    }
+    play(&fresh, picker, &mut board, 2, checker, restart).await
 }
 
 /// Runs a critique of `crew`: its drafter answers, the critics look for issues side by side, and the drafter revises once in the same turn when any reports a blocking one.

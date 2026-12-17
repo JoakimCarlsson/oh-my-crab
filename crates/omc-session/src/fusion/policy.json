@@ -25,8 +25,8 @@
       "id": "standard.trivial",
       "at_most": {
         "reasoning": 2,
-        "code_generation": 2,
-        "debugging": 2,
+        "code_generation": 1,
+        "debugging": 1,
         "tool_use": 2
       },
       "pattern": "single",
@@ -40,7 +40,7 @@
       "pattern": "single",
       "drafter": {
         "tier": "mid",
-        "effort": "medium"
+        "effort": "high"
       }
     }
   ],

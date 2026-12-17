@@ -58,8 +58,11 @@ tools at low effort. It is shown the prompt, the reader's last three requests
 before it (each cut to 600 characters, Fusion's own repair notices left out),
 the last answer before it (cut to 1,500 characters) and the id of the rule
 the previous prompt was planned with. A follow-up, a question about the last
-answer and a complaint about the work are rated as the task they belong to. It scores what
-the request needs of a model, each from 1 to 5: `reasoning`,
+answer and a complaint about the work are rated as the task they belong to.
+It scores how hard the request is in each of four ways, not how much of the
+request each is: 3 is ordinary work, which is most requests, planning or
+talking through an ordinary feature included, and 5 only what most engineers
+would struggle with. The scores, each from 1 to 5, are `reasoning`,
 `code_generation`, `debugging` and `tool_use`, and says with `shift` whether
 the prompt starts a different task, replying with a small JSON object. A
 rating that cannot be had or read, or takes longer than a minute, plans the

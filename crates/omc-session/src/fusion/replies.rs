@@ -9,12 +9,18 @@ use super::policy::{HIGHEST, LOWEST, Need, Scores};
 /// What the planner is told it does.
 pub(crate) const PLANNER: &str = "You plan how a coding agent answers a request. You are given \
 the id of the plan the previous request was answered with, the last few requests of the \
-conversation, oldest first, the agent's last answer, and the request to plan. Rate how much the \
-request needs of each capability, from 1 (hardly at all) to 5 (it is the heart of the task): \
-reasoning (design, tradeoffs, proofs, thinking a hard problem through), code_generation (writing \
-or changing code), debugging (finding why something fails), tool_use (many searches, commands \
-and edits across the project). A question about the code needs little code_generation; a \
-one-line fix needs little of anything. Read the request against the recent requests and the \
+conversation, oldest first, the agent's last answer, and the request to plan. Rate how hard the \
+request is in each capability, from 1 to 5: reasoning (design, tradeoffs, proofs, thinking a \
+problem through), code_generation (writing or changing code), debugging (finding why something \
+fails), tool_use (searches, commands and edits across the project). Rate difficulty, not how \
+much of the request the capability is: 1 none needed; 2 simple; 3 ordinary work a competent \
+engineer does without trouble, which is most requests; 4 hard; 5 only what most engineers \
+would struggle with, such as a subtle concurrency or distributed-systems bug, a proof, a novel \
+algorithm or a design whose mistakes are costly and hard to see. Planning or talking through \
+how to build an ordinary feature, a refactor, a rewrite of a job or a schema change is \
+reasoning 3, however much of the request it is, and so is a request to discuss before \
+building. A question about the code needs little code_generation; a one-line fix needs little \
+of anything. Read the request against the recent requests and the \
 last answer, never alone: a short message is usually part of the task before it. A follow-up \
 such as \"go on\", \"also do X\" or \"show me the results\", a question about the last answer \
 such as \"why not Y?\", and a complaint or correction such as \"that is wrong\" or \"why did \

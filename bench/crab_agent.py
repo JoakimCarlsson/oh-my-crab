@@ -16,6 +16,10 @@ Agent options, given to Harbor with `--ak name=value`:
     review: A model for the `review` slot, as `provider/model`, which Fusion asks first as a
         critic or judge; that provider's login is copied into the container too. None when not
         given.
+    lead: A file of instructions added to the end of crab's system prompt, installed as the
+        user's `APPEND_SYSTEM.md`, with the `fast` slot set to Haiku and the `routine` slot to
+        Sonnet, so that the conversation's model leads and hands subtasks to cheaper subagents.
+        None when not given.
 
 The conversation's model is the one Harbor is given with `-m`, as `provider/model`;
 `claude/claude-opus-5-5` when none is given.
@@ -42,6 +46,7 @@ from login import CRAB_BINARY, REPOSITORY, fresh_auth
 
 DEFAULT_MODEL = "claude/claude-opus-5-5"
 PLANNER_MODEL = "claude/claude-haiku-5-5"
+WORKER_MODEL = "claude/claude-sonnet-5-5"
 REMOTE = "/opt/crab"
 LOGS = "/logs/agent"
 KEPT_FILES = ("events.jsonl", "fusion_trace.jsonl")
@@ -152,6 +157,7 @@ class CrabAgent(BaseAgent):
         limit_s: int = 3600,
         handover: str = "",
         review: str = "",
+        lead: str = "",
         *args,
         **kwargs,
     ):
@@ -164,6 +170,7 @@ class CrabAgent(BaseAgent):
             limit_s: Seconds after which crab is killed inside the container.
             handover: Seconds before a weaker model's leg is handed over; empty for crab's own.
             review: The `review` slot's model as `provider/model`; empty for none.
+            lead: A file of instructions appended to the system prompt, with worker slots set; empty for none.
             *args: Passed on to `BaseAgent`.
             **kwargs: Passed on to `BaseAgent`.
         """
@@ -173,6 +180,7 @@ class CrabAgent(BaseAgent):
         self.limit_s = int(limit_s)
         self.handover = str(handover)
         self.review = str(review)
+        self.lead = Path(lead).expanduser() if lead else None
         provider, _, model = (self.model_name or DEFAULT_MODEL).partition("/")
         self.provider = provider
         self.model = model
@@ -221,6 +229,11 @@ class CrabAgent(BaseAgent):
         }
         if self.policy and self.fusion != "off":
             files["fusion-policy.json"] = (self.policy.read_text(), f"{config}/fusion-policy.json")
+        if self.lead:
+            files["APPEND_SYSTEM.md"] = (self.lead.read_text(), f"{config}/APPEND_SYSTEM.md")
+            slots["fast"] = {"providers": {self.provider: {"model": PLANNER_MODEL}}}
+            slots["routine"] = {"providers": {self.provider: {"model": WORKER_MODEL}}}
+            files["slots.json"] = (json.dumps({"slots": slots}), f"{REMOTE}/slots.json")
         return files
 
     async def setup(self, environment: BaseEnvironment) -> None:

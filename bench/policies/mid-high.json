@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "mid-high.standard",
+      "pattern": "single",
+      "drafter": {
+        "tier": "mid",
+        "effort": "high"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "mid-high.high",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "max": [
+    {
+      "id": "mid-high.max",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ]
+}

@@ -73,6 +73,8 @@ pub(crate) enum Pattern {
     Cascade,
     /// A model answers, critics look for blocking issues, and it revises once when they find some.
     Critique,
+    /// A model answers, then a stronger one goes on in the same turn to check the work by running it and finish what is wrong or missing.
+    Check,
 }
 
 impl Pattern {
@@ -82,6 +84,7 @@ impl Pattern {
             Pattern::Single => "single",
             Pattern::Cascade => "cascade",
             Pattern::Critique => "critique",
+            Pattern::Check => "check",
         }
     }
 }
@@ -234,8 +237,8 @@ impl Rule {
         {
             return Err(format!("{bad} is not an effort"));
         }
-        if level == Level::Standard && self.pattern != Pattern::Single {
-            return Err("a standard rule runs one model, so its pattern is single".to_owned());
+        if level == Level::Standard && !matches!(self.pattern, Pattern::Single | Pattern::Check) {
+            return Err("a standard rule runs single or check".to_owned());
         }
         let most = most_critics(level);
         let reviewed = self.judge.is_some() || self.repairer.is_some();
@@ -248,6 +251,12 @@ impl Rule {
             }
             Pattern::Cascade if !self.critics.is_empty() => {
                 Err("a cascade rule names no critics".to_owned())
+            }
+            Pattern::Check if self.judge.is_some() || !self.critics.is_empty() => {
+                Err("a check rule names no judge or critics".to_owned())
+            }
+            Pattern::Check if self.repairer.is_none() => {
+                Err("a check rule names a repairer".to_owned())
             }
             Pattern::Critique if reviewed => {
                 Err("a critique rule names no judge or repairer".to_owned())

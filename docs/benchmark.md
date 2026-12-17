@@ -123,6 +123,30 @@ python3 bench/results.py tuned root
 To ship it, copy its `standard` level into
 `crates/omc-session/src/fusion/policy.json`.
 
+## Results of 2026-12-17: no regression, and a planner that rates difficulty
+
+`bench/tasks-quick.txt` holds the 63 tasks no run took longer than seven
+minutes on, cheap enough to run twice per arm. Each row is 126 trials, run
+the same day, alternating arms:
+
+| What ran                                          | Solved | Cost   | Min per task |
+| ------------------------------------------------- | ------ | ------ | ------------ |
+| Standard, build of 2026-12-14                     | 107    | $12.08 | 1.0          |
+| Standard, build of 2026-12-16                     | 108    | $11.57 | 0.9          |
+| Standard, planner rating difficulty               | 108    | $10.96 | 0.8          |
+| Opus alone (fusion off)                           | 118    | $22.43 | 1.0          |
+
+- Fusion standard did not get worse between the builds: the earlier,
+  better-looking results were a lucky run and an Opus alone that still gave
+  up on refusals.
+- The planner now rates how hard a request is, not how much of it each
+  capability is, so planning or discussing an ordinary feature goes to the
+  mid model, not the conversation's: on these tasks it sent 1 of 126 to the
+  conversation's model for reasoning, down from 7, at the same solve count
+  and 5% less cost.
+- Standard costs about half of Opus alone and solves 8% fewer of these tasks.
+
+
 ## Results of 2026-12-16: what Fusion is worth
 
 These are the numbers to go by; the sections after this one are the history
