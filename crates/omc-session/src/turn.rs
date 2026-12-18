@@ -130,9 +130,66 @@ pub(crate) enum Job {
     Resume,
     /// Write the prompt that hands the conversation over to a new one, toward this goal when it is given.
     Handoff(Option<String>),
+    /// Go on with the turn the history ends with, told this message, as a later leg of a fusion plan does; no hooks or notices are run for it.
+    Follow(String),
+}
+
+/// What a request fails with, inside [`ProviderError::Stream`], when the leg it belongs to has run past the time it was given: the turn stops there, its prompt and finished steps kept, for another model to go on with.
+pub(crate) const OVERTIME: &str = "the leg ran past the time it was given";
+
+/// What a turn is given when it runs as one leg of a fusion plan.
+#[derive(Clone, Default)]
+pub(crate) struct Leg {
+    /// Where the files were kept before the turn started, and the turn's id there, so that its changes can be told; nothing when they were not kept.
+    pub(crate) changes: Option<(crate::snapshots::Snapshots, String)>,
+    /// The effort the turn thinks at instead of the conversation's, when the leg asks for one.
+    pub(crate) effort: Option<Effort>,
+    /// When the leg has run long enough: its model is asked nothing after this, so the turn stops at the next step with [`OVERTIME`]; nothing lets it run as long as it takes.
+    pub(crate) until: Option<std::time::Instant>,
+}
+
+/// A model that answers until a time and declines every request after it with [`OVERTIME`], so that a turn asking it stops between two steps, where its history is whole.
+struct Timed {
+    /// The model asked.
+    inner: Arc<dyn ChatModel>,
+    /// When it stops answering.
+    until: std::time::Instant,
+}
+
+#[async_trait]
+impl ChatModel for Timed {
+    /// Sends `request` to the model, or fails with [`OVERTIME`] once the time has passed.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        if std::time::Instant::now() >= self.until {
+            return Err(ProviderError::Stream(OVERTIME.to_owned()));
+        }
+        self.inner.complete(request, sink).await
+    }
+
+    /// Sends `request` to the model without writing to its prompt cache, whatever the time: such a request is a summary the turn needs to go on at all.
+    async fn complete_uncached(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        self.inner.complete_uncached(request, sink).await
+    }
+
+    /// Warms the model's prompt cache with `request`, whatever the time.
+    async fn warm(
+        &self,
+        request: Request<'_>,
+    ) -> Result<Option<omc_providers::Tokens>, ProviderError> {
+        self.inner.warm(request).await
+    }
 }
 
 /// Everything one turn needs.
+#[derive(Clone)]
 pub(crate) struct Turn {
     /// The provider that serves the model.
     pub(crate) provider: Provider,
@@ -158,36 +215,39 @@ pub(crate) struct Turn {
     pub(crate) isolation: Option<Arc<omc_agent::Isolation>>,
     /// The hooks that run, when there are any.
     pub(crate) hooks: Option<Arc<Engine>>,
+    /// What it is given as a leg of a fusion plan.
+    pub(crate) leg: Leg,
 }
 
 impl Turn {
-    /// Does `job` with the hosted model and says how it ended; a prompt the routing rates routine goes to the `routine` slot's model instead.
-    pub(crate) async fn run(mut self, job: Job) -> Ended {
-        if let Job::Prompt(prompt, _) = &job
-            && let Some((provider, id, _)) =
-                crate::router::route(&self.shared, self.provider, &self.model, prompt).await
-        {
-            self.provider = provider;
-            self.model = id;
-        }
+    /// Does `job` with the hosted model and says how it ended; a prompt is answered as the `fusion` setting plans it when that is on.
+    pub(crate) async fn run(self, job: Job) -> Ended {
+        crate::fusion::answer(self, job).await
+    }
+
+    /// Does `job` with the turn's own model alone and says how it ended.
+    pub(crate) async fn run_alone(self, job: Job) -> Ended {
         let model = match connect(&self.shared, self.provider, &self.model).await {
             Ok(model) => model,
             Err(ended) => return ended,
+        };
+        let model: Arc<dyn ChatModel> = match self.leg.until {
+            Some(until) => Arc::new(Timed {
+                inner: model,
+                until,
+            }),
+            None => model,
         };
         let planner = self.planner().await;
         self.run_planned(model, planner, job).await
     }
 
-    /// The model the plan model setting names, else the `plan` slot's when it sets one, when plan mode is on and it is other than the conversation's; when it cannot be used, the client is told why and the conversation's model plans.
+    /// The model the plan model setting names, when plan mode is on and the setting names one other than the conversation's; otherwise, and when it cannot be used, which the client is told, the conversation's own model plans.
     async fn planner(&self) -> Option<Planner> {
         if self.shared.mode() != Mode::Plan {
             return None;
         }
-        let slotted = || {
-            matches!(self.shared.slot_layers().model_of(slots::PLAN), Ok(Some(_)))
-                .then(|| format!("@{}", slots::PLAN))
-        };
-        let wanted = self.shared.plan_model().or_else(slotted)?;
+        let wanted = self.shared.plan_model()?;
         let picker = SessionPicker {
             shared: self.shared.clone(),
             provider: self.provider,
@@ -210,7 +270,7 @@ impl Turn {
         }
     }
 
-    /// The other models the turn asks: the `fast` slot's for summaries and hand-off prompts when it sets one, and the backups of the slot the turn's model was chosen for, `plan` when `planning` with the plan model `planner`, else `main`. A `fast` model that cannot be used is told to the client, and the turn's own model summarizes.
+    /// The other models the turn asks: the `fast` slot's for summaries and hand-off prompts when it sets one, and the backups of the `main` slot, falling back from the plan model `planner` when `planning` with it, else from the conversation's model. A `fast` model that cannot be used is told to the client, and the turn's own model summarizes.
     async fn routing(
         &self,
         picker: &Arc<SessionPicker>,
@@ -228,10 +288,10 @@ impl Turn {
                 None
             }
         };
-        let (slot, from) = match planner.filter(|_| planning) {
-            Some(id) => (slots::PLAN, id.to_owned()),
-            None => (slots::MAIN, self.model.clone()),
-        };
+        let slot = slots::MAIN;
+        let from = planner
+            .filter(|_| planning)
+            .map_or_else(|| self.model.clone(), str::to_owned);
         let backups = layers.backups_of(slot);
         let picker: Arc<dyn omc_agent::ModelPicker> = picker.clone();
         Routing {
@@ -334,7 +394,7 @@ impl Turn {
             }),
             None => helper,
         };
-        let effort = self.shared.effort_now();
+        let effort = self.leg.effort.or_else(|| self.shared.effort_now());
         let out = self.shared.out.clone();
         let lifecycle = self.shared.lifecycle.clone();
         let named = self.model.clone();
@@ -411,7 +471,6 @@ impl Turn {
         let routing = self
             .routing(&picker, &layers, planner_id.as_deref(), planning())
             .await;
-        let subagent_slot = matches!(layers.model_of(slots::SUBAGENT), Ok(Some(_)));
         let toolset = Toolset::build(&Inputs {
             base: &self.base,
             denied: &self.denied,
@@ -421,12 +480,7 @@ impl Turn {
             models: Models {
                 current: self.model.clone(),
                 picker: Some(picker.clone()),
-                fallback: subagent_slot.then(|| format!("@{}", slots::SUBAGENT)),
-                backups: if subagent_slot {
-                    layers.backups_of(slots::SUBAGENT)
-                } else {
-                    Vec::new()
-                },
+                choices: layers.choices(&self.model),
             },
             throttle: self.shared.throttle.clone(),
             roster: self.shared.roster.clone(),
@@ -593,6 +647,18 @@ impl Turn {
                     .await
                     .map(|prompt| handed = Some(prompt))
             }
+            Job::Follow(text) => {
+                run_turn_steered(
+                    &context,
+                    &mut self.history,
+                    text,
+                    Vec::new(),
+                    events.as_ref(),
+                    self.scribe.as_ref(),
+                    Some(self.shared.as_ref()),
+                )
+                .await
+            }
         };
         if let Some(extensions) = &extensions {
             let failed = result.as_ref().err().map(ToString::to_string);
@@ -700,7 +766,7 @@ impl Turn {
     }
 }
 
-/// The model `provider` serves as `model`, signed in with the conversation's credentials; in tests, the model the conversation was given instead, when it was given one.
+/// The model `provider` serves as `model`, signed in with the conversation's credentials; in tests, the model given for that id, else the model the conversation was given instead, when one was given.
 ///
 /// # Errors
 ///
@@ -710,6 +776,16 @@ pub(crate) async fn connect(
     provider: Provider,
     model: &str,
 ) -> Result<Arc<dyn ChatModel>, Ended> {
+    #[cfg(test)]
+    if let Some(given) = shared
+        .named_models
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(model)
+        .cloned()
+    {
+        return Ok(given);
+    }
     #[cfg(test)]
     if let Some(given) = shared
         .model_override
@@ -865,6 +941,7 @@ mod tests {
             scribe: None,
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         }
     }
 
@@ -1849,7 +1926,10 @@ mod tests {
             let mut main = self.main.lock().unwrap();
             *main += 1;
             Ok(if *main == 1 {
-                calling("task", json!({"agent": "task", "task": "do step 1"}))
+                calling(
+                    "task",
+                    json!({"agent": "task", "task": "do step 1", "model": "inherit"}),
+                )
             } else {
                 Reply {
                     text: "done".into(),
@@ -2107,6 +2187,7 @@ mod tests {
             scribe: None,
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         };
         let Ended::Done(compacted) = turn
             .run_with(Arc::new(Summarizer), Job::Compact(Some("names".into())))
@@ -2216,6 +2297,7 @@ mod tests {
             scribe: Some(journal.scribe()),
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         };
         let model = Arc::new(Interrupted {
             shared: shared.clone(),
@@ -2299,6 +2381,7 @@ mod tests {
             scribe: None,
             isolation: None,
             hooks: None,
+            leg: Leg::default(),
         };
         let model = Arc::new(Editor {
             step: Mutex::new(0),

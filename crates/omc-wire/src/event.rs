@@ -200,13 +200,39 @@ pub enum Event {
         /// Why the request failed, as the provider said.
         reason: String,
     },
-    /// A prompt was rated before its turn started, because the `routine` slot sets a model: `routine` prompts are answered by that slot's model, the others by the conversation's own.
-    Routed {
-        /// Whether the prompt was rated routine.
-        routine: bool,
-        /// The model that answers the prompt.
-        model: String,
+    /// The `fusion` setting planned how a prompt is answered, or one leg of that plan changed state: sent once when the plan is made and again at each change, always with every leg.
+    Fusion {
+        /// How the models work together: `single`, `cascade` or `critique`.
+        pattern: String,
+        /// The legs of the plan, in the order they run.
+        legs: Vec<FusionLeg>,
+        /// The id of the policy rule the plan came from, such as `high.codegen-cascade`; `fallback.root` when the prompt could not be rated, `health.single` when a model the rule named was not healthy. Added after `pattern` and `legs`; nothing from a harness that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule: Option<String>,
+        /// The level the plan was made at: `standard`, `high` or `max`. Added after `pattern` and `legs`; nothing from a harness that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<String>,
+        /// Whether the plan is the previous prompt's, kept because the task did not change. Added after `pattern` and `legs`; left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sticky: bool,
     },
+}
+
+/// One leg of a fusion plan: one model's part in answering a prompt.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FusionLeg {
+    /// What the leg does: `solver`, `drafter`, `judge`, `critic` or `repairer`.
+    pub role: String,
+    /// The model that does it.
+    pub model: String,
+    /// How it stands: `pending`, `running`, `done`, `skipped` or `failed`.
+    pub state: String,
+    /// What came of it, such as the judge's score; nothing when there is nothing to tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The reasoning effort the model thinks at in the leg, such as `medium` or `high`; nothing when it takes none. Added after the other fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The kind of a block of the agent's reply.

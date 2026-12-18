@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "cascade-mid-root.standard",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "cascade-mid-root.high",
+      "pattern": "cascade",
+      "drafter": {
+        "tier": "mid",
+        "effort": "medium"
+      },
+      "judge": {
+        "tier": "frontier",
+        "effort": "high"
+      },
+      "repairer": {
+        "tier": "root"
+      }
+    }
+  ],
+  "max": [
+    {
+      "id": "cascade-mid-root.max",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ]
+}

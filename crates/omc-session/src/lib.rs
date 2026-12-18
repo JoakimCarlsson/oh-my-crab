@@ -7,6 +7,7 @@
 
 mod bridge;
 mod edits;
+mod fusion;
 mod goal;
 mod hooks;
 mod languages;
@@ -22,8 +23,8 @@ mod prefix;
 mod prompt;
 mod providers;
 mod queue;
+mod recommended;
 mod review;
-mod router;
 mod rules;
 mod serve;
 mod session;

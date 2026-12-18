@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "standard.hard-reasoning",
+      "at_least": {
+        "reasoning": 5
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "standard.hard-debugging",
+      "at_least": {
+        "debugging": 5
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    },
+    {
+      "id": "standard.trivial",
+      "at_most": {
+        "reasoning": 2,
+        "code_generation": 1,
+        "debugging": 1,
+        "tool_use": 2
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "small",
+        "effort": "low"
+      }
+    },
+    {
+      "id": "standard.default",
+      "pattern": "single",
+      "drafter": {
+        "tier": "mid",
+        "effort": "high"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "high.default",
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "mid",
+          "effort": "high"
+        }
+      ]
+    }
+  ],
+  "max": [
+    {
+      "id": "max.default",
+      "pattern": "critique",
+      "drafter": {
+        "tier": "root"
+      },
+      "critics": [
+        {
+          "tier": "mid",
+          "effort": "high"
+        },
+        {
+          "tier": "small",
+          "effort": "high"
+        }
+      ]
+    }
+  ]
+}

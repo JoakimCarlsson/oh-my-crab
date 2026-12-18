@@ -25,8 +25,8 @@ use crate::lifecycle::IDLE_AFTER;
 use crate::permissions::{self, FileKeeper, PermissionsFile};
 use crate::prompt::compose;
 use crate::settings::{
-    BACKGROUND_WAKE, CACHE, CHECKPOINTS, EFFORT, MEMORY, MODE, MODEL, Mode, OFF, ON, PLAN_AUTOSAVE,
-    PLAN_MODEL, REVIEW, ROUTING, SNAPSHOTS, SUBAGENT_BUDGET, WARMING, parse_budget,
+    BACKGROUND_WAKE, CACHE, CHECKPOINTS, EFFORT, FUSION, MEMORY, MODE, MODEL, Mode, OFF, ON,
+    PLAN_AUTOSAVE, PLAN_MODEL, REVIEW, SNAPSHOTS, SUBAGENT_BUDGET, WARMING, parse_budget,
     parse_retention,
 };
 use crate::shared::Shared;
@@ -502,10 +502,24 @@ impl Session {
             .then_some(directory.as_path());
         self.shared
             .set_slot_files(crate::slots::SlotFiles::locate(project));
-        let layers = self
+        let config = if cfg!(test) { None } else { dirs::config_dir() };
+        for warning in self
+            .shared
+            .fusion_memory
+            .load_policy(config.as_deref(), project)
+        {
+            eprintln!("{warning}");
+        }
+        if let Some(path) = crate::fusion::health_file().filter(|_| !cfg!(test)) {
+            self.shared.fusion_memory.load_health(path);
+        }
+        let mut layers = self
             .shared
             .slot_layers()
             .for_provider(Some(provider.def().id));
+        if let Some(accounts) = layers.accounts.as_mut() {
+            accounts.listed.clone_from(&models);
+        }
         let (model, opening_effort) = match model {
             Some(named) => {
                 match slot_commands::conversation_model(&layers, provider, &models, None, &named) {
@@ -618,6 +632,11 @@ impl Session {
         if let Some(goal) = self.shared.goals.restore(saved) {
             self.shared.announce_goal(&goal);
         }
+        let plan = self
+            .journal
+            .as_ref()
+            .and_then(|journal| journal.fact(crate::fusion::PLAN_FACT));
+        self.shared.fusion_memory.restore(plan);
         let spent = self
             .journal
             .as_ref()
@@ -924,6 +943,11 @@ impl Session {
             scribe: self.journal.as_ref().map(Journal::scribe),
             isolation: open.isolation.clone(),
             hooks: open.hooks.clone(),
+            leg: crate::turn::Leg {
+                changes: self.snapshots.clone().zip(self.turn_id.clone()),
+                effort: None,
+                until: None,
+            },
         };
         let ended = self.ended.clone();
         let task = tokio::spawn(async move {
@@ -1515,13 +1539,10 @@ impl Session {
                 self.shared.roster.set_budget(budget);
                 true
             }),
-            ROUTING => match value {
-                ON | OFF => {
-                    self.shared.set_routing(value == ON);
-                    true
-                }
-                _ => false,
-            },
+            FUSION => crate::fusion::Level::parse(value).is_some_and(|level| {
+                self.shared.set_fusion(level);
+                true
+            }),
             REVIEW => match value {
                 ON | OFF => {
                     self.shared.reviews.set_enabled(value == ON);

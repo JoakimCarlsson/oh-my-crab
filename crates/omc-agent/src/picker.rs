@@ -32,12 +32,10 @@ pub trait ModelPicker: Send + Sync {
 pub struct Models {
     /// What the model subagents ask when nothing names another is called, shown with each subagent that asks it; empty when it is not known.
     pub current: String,
-    /// Finds another model by name; nothing when subagents can only ask the default one, which refuses every call or definition naming a model.
+    /// Finds another model by name; nothing when subagents can only ask the default one, which refuses every call or definition naming a model. When it is given, every call must name a model unless the kind's definition names one.
     pub picker: Option<Arc<dyn ModelPicker>>,
-    /// The name [`Models::picker`] is asked for when neither the call nor the kind's definition names a model, such as `@subagent`; nothing leaves such subagents on the default one.
-    pub fallback: Option<String>,
-    /// The names tried in order when the model [`Models::fallback`] names fails in a way another model may not.
-    pub backups: Vec<String>,
+    /// The models the `task` tool offers the agent to choose from, one line each such as `` `@fast`: claude-haiku-5-5 ``; empty when none are known.
+    pub choices: Vec<String>,
 }
 
 impl Models {
@@ -46,8 +44,7 @@ impl Models {
         Self {
             current: current.to_owned(),
             picker: self.picker.clone(),
-            fallback: self.fallback.clone(),
-            backups: self.backups.clone(),
+            choices: self.choices.clone(),
         }
     }
 }

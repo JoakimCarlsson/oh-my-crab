@@ -5,6 +5,9 @@ use std::time::Duration;
 use reqwest::header::HeaderMap;
 use thiserror::Error;
 
+/// What a request fails with, inside [`ProviderError::Stream`], when the model declined to answer it.
+pub const REFUSAL: &str = "the model declined to answer this request";
+
 /// Everything that can go wrong while sending a message.
 #[derive(Debug, Error)]
 pub enum ProviderError {

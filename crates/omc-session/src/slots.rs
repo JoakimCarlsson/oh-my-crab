@@ -7,17 +7,20 @@
 //! `.oh-my-crab/slots.json` overlays it slot by slot, and an
 //! `OMC_MODEL_<SLOT>` variable sets a slot's any-provider model over both.
 //! Each slot holds an assignment per provider and one for any provider; a
-//! conversation uses its provider's, else the any-provider one, else `main`,
-//! which is the conversation's model. Anywhere a
+//! conversation uses its provider's, else the any-provider one, else the model
+//! crab recommends for the slot among the providers the reader can use (see
+//! [`crate::recommended`]), else `main`, which is the conversation's model. Anywhere a
 //! model is named, `@name` names the model of the slot `name`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use omc_providers::{Effort, ModelInfo, Provider};
+use omc_providers::{Effort, Provider};
 use omc_wire::{PresetInfo, PresetSlot, SlotInfo, SlotProvider, SlotScope, SlotSource};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+use crate::recommended;
 
 /// The variable that names the user's slots file, instead of `slots.json` under `oh-my-crab` in the user's config folder.
 pub const FILE_VARIABLE: &str = "OMC_SLOTS_FILE";
@@ -34,12 +37,6 @@ pub(crate) const MAIN: &str = "main";
 /// The slot of summaries, side questions and hand-off prompts.
 pub(crate) const FAST: &str = "fast";
 
-/// The slot of turns in plan mode.
-pub(crate) const PLAN: &str = "plan";
-
-/// The slot of subagents whose kind names no model.
-pub(crate) const SUBAGENT: &str = "subagent";
-
 /// The slot of reviews: a plan before the reader sees it, and a goal's completion before it ends.
 pub(crate) const REVIEW: &str = "review";
 
@@ -50,7 +47,7 @@ pub(crate) const VISION: &str = "vision";
 pub(crate) const ROUTINE: &str = "routine";
 
 /// The job slots every conversation has, in the order they are listed: the roles crab itself asks a model for.
-pub(crate) const BUILT_IN: [&str; 7] = [MAIN, FAST, PLAN, SUBAGENT, REVIEW, VISION, ROUTINE];
+pub(crate) const BUILT_IN: [&str; 5] = [MAIN, FAST, REVIEW, VISION, ROUTINE];
 
 /// A model as a selector names it: the model, with its provider before a `/` when given, and the effort after a `:` when given.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -247,8 +244,16 @@ pub(crate) struct Effective {
     /// Where the model comes from; nothing when no layer sets one.
     pub(crate) source: Option<SlotSource>,
 }
+/// The providers the reader can use and the models the conversation's provider lists, which decide the models crab recommends for slots no layer sets.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Accounts {
+    /// The ids of the providers the reader is signed in to or has a key for.
+    pub(crate) signed_in: Vec<String>,
+    /// The models the conversation's provider listed, by id; empty when it listed none, and then the catalog decides.
+    pub(crate) listed: Vec<String>,
+}
 
-/// The slots as every layer sets them: the user's file, the project's over it, and the environment over both, resolved for the conversation's provider.
+/// The slots as every layer sets them: the user's file, the project's over it, and the environment over both, resolved for the conversation's provider, with the recommended models under all three when the accounts are known.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Layers {
     /// The user's file.
@@ -259,6 +264,8 @@ pub(crate) struct Layers {
     pub(crate) env: BTreeMap<String, String>,
     /// The id of the provider slots are resolved for, the conversation's; nothing uses only the any-provider assignments.
     pub(crate) provider: Option<String>,
+    /// The providers the reader can use, for recommending models; nothing recommends none.
+    pub(crate) accounts: Option<Accounts>,
 }
 
 impl Layers {
@@ -269,7 +276,42 @@ impl Layers {
             project,
             env: env_models(std::env::vars()),
             provider: None,
+            accounts: None,
         }
+    }
+
+    /// The same layers, recommending models for the slots they leave unset among what `accounts` can use.
+    pub(crate) fn with_accounts(mut self, accounts: Accounts) -> Self {
+        self.accounts = Some(accounts);
+        self
+    }
+
+    /// The model crab recommends for the slot `name` of the conversation's provider, as a `provider/model` selector; nothing for `main`, before the accounts or the provider are known, or when no recommendation can be used.
+    pub(crate) fn recommended(&self, name: &str) -> Option<String> {
+        self.recommended_for(name, self.provider.as_deref()?)
+    }
+
+    /// The model crab recommends for the slot `name` of a conversation of the provider `provider`, as a `provider/model` selector: the conversation's provider's own models must be among those it listed, when it listed any, and every other provider's must be signed in and known to the catalog when the catalog describes it; nothing for `main`, before the accounts are known, or when no recommendation can be used.
+    pub(crate) fn recommended_for(&self, name: &str, provider: &str) -> Option<String> {
+        let accounts = self.accounts.as_ref()?;
+        if name == MAIN {
+            return None;
+        }
+        let conversation = self.provider.as_deref();
+        let usable = |id: &str, model: &str| {
+            if Some(id) == conversation && !accounts.listed.is_empty() {
+                return accounts.listed.iter().any(|listed| listed == model);
+            }
+            if Some(id) != conversation && !accounts.signed_in.iter().any(|signed| signed == id) {
+                return false;
+            }
+            let Some(owner) = Provider::from_id(id) else {
+                return false;
+            };
+            let catalog = omc_providers::catalog_models(owner);
+            catalog.is_empty() || catalog.iter().any(|(known, _)| known == model)
+        };
+        recommended::bundled().recommend(name, provider, &usable)
     }
 
     /// The same layers, resolved for the provider of id `provider`.
@@ -358,9 +400,24 @@ impl Layers {
         self.assignment(name, None)
     }
 
-    /// What applies to the slot `name` for the conversation's provider, as [`Layers::effective_for`] finds it.
+    /// What applies to the slot `name` for the conversation's provider, as [`Layers::in_use_for`] finds it, or the any-provider assignment before a conversation is open.
     pub(crate) fn effective(&self, name: &str) -> Effective {
-        self.effective_for(name, self.provider.as_deref())
+        match self.provider.as_deref() {
+            Some(provider) => self.in_use_for(name, provider),
+            None => self.effective_for(name, None),
+        }
+    }
+
+    /// What a conversation of the provider of id `provider` uses for the slot `name`: what [`Layers::effective_for`] finds, else the model crab recommends for it, with [`SlotSource::Recommended`]; no model when it falls to the conversation's.
+    pub(crate) fn in_use_for(&self, name: &str, provider: &str) -> Effective {
+        let mut effective = self.effective_for(name, Some(provider));
+        if effective.assignment.model.is_none()
+            && let Some(model) = self.recommended_for(name, provider)
+        {
+            effective.assignment.model = Some(model);
+            effective.source = Some(SlotSource::Recommended);
+        }
+        effective
     }
 
     /// The selector of the model the slot `name` sets for the conversation's provider, or nothing when it is left to the conversation's model.
@@ -409,6 +466,30 @@ impl Layers {
         self.effective(name).assignment.backups
     }
 
+    /// The models a conversation on the model `main` offers its agent for subagents, one line each: the `fast` and `routine` slots' when they set one, each with the work it suits, then `inherit` for `main` itself.
+    pub(crate) fn choices(&self, main: &str) -> Vec<String> {
+        let suited = [
+            (
+                FAST,
+                "cheap: searching, reading, summarising, mechanical edits",
+            ),
+            (ROUTINE, "mid: ordinary coding"),
+        ];
+        let mut choices: Vec<String> = suited
+            .into_iter()
+            .filter_map(|(slot, work)| {
+                let selector = self.model_of(slot).ok().flatten()?;
+                Some(format!("`@{slot}`: {} ({work})", selector.model))
+            })
+            .collect();
+        if !main.is_empty() {
+            choices.push(format!(
+                "`inherit`: {main} (yours: the hardest reasoning only)"
+            ));
+        }
+        choices
+    }
+
     /// The presets kept: the user's, with the project's over them by name.
     pub(crate) fn presets(&self) -> BTreeMap<String, Preset> {
         let mut presets = self.user.presets.clone();
@@ -418,13 +499,8 @@ impl Layers {
         presets
     }
 
-    /// The slots as the client is shown them: each with its any-provider model and backups, the model it resolves to for the conversation's provider with `main`, the conversation's model when it is open, where that comes from, and the assignment of every provider in `signed_in` and of every provider a layer sets one for; `suggest` gives the suggestion for a slot and a provider id when the provider has no model for it.
-    pub(crate) fn infos(
-        &self,
-        main: Option<&str>,
-        signed_in: &[String],
-        suggest: &dyn Fn(&str, &str) -> Option<String>,
-    ) -> Vec<SlotInfo> {
+    /// The slots as the client is shown them: each with its any-provider model and backups, the model it resolves to for the conversation's provider with `main`, the conversation's model when it is open, where that comes from, and for every provider in `signed_in` and every provider a layer sets one for, its assignment and the model a conversation of it uses, recommended or set, with where that comes from.
+    pub(crate) fn infos(&self, main: Option<&str>, signed_in: &[String]) -> Vec<SlotInfo> {
         self.names()
             .into_iter()
             .map(|name| {
@@ -441,12 +517,18 @@ impl Layers {
                     .into_iter()
                     .map(|provider| {
                         let assignment = self.assignment(&name, Some(&provider)).assignment;
+                        let in_use = self.in_use_for(&name, &provider);
+                        let conversation = self.provider.as_deref() == Some(provider.as_str());
+                        let set = in_use.assignment.model;
+                        let source = match (&set, in_use.source) {
+                            (Some(_), Some(source)) => source,
+                            _ => SlotSource::Main,
+                        };
                         SlotProvider {
-                            suggested: if assignment.model.is_none() && name != MAIN {
-                                suggest(&name, &provider)
-                            } else {
-                                None
-                            },
+                            resolved: set
+                                .or_else(|| main.filter(|_| conversation).map(str::to_owned)),
+                            source: Some(source),
+                            recommended: self.recommended_for(&name, &provider),
                             model: assignment.model,
                             backups: assignment.backups,
                             provider,
@@ -461,13 +543,10 @@ impl Layers {
                         effective.source.unwrap_or(SlotSource::Main)
                     },
                     inherited,
-                    suggested: match (&self.provider, inherited) {
-                        (Some(provider), true) => suggest(&name, provider),
-                        _ => None,
-                    },
                     model: any.model,
                     backups: any.backups,
                     providers,
+                    recommended: self.recommended(&name),
                     name,
                 }
             })
@@ -521,7 +600,9 @@ pub(crate) fn preset_infos(presets: &BTreeMap<String, Preset>) -> Vec<PresetInfo
                             provider: provider.clone(),
                             model: assignment.model.clone(),
                             backups: assignment.backups.clone(),
-                            suggested: None,
+                            resolved: None,
+                            source: None,
+                            recommended: None,
                         })
                         .collect(),
                 })
@@ -777,46 +858,8 @@ fn write(path: &Path, file: &SlotsFile) -> Result<(), String> {
     std::fs::rename(&staging, path).map_err(failed)
 }
 
-/// The model the catalog suggests for the slot `slot`, which has no model of its own, as `provider/model`: for `fast` the cheapest of `provider`'s current models that take tool calls, other than `main`; for `vision`, when `main` takes no images, the cheapest that takes images, of `provider` first and then of the providers `signed_in`. `catalog` gives a provider's current models that take tool calls. Nothing for other slots, or when nothing fits.
-pub(crate) fn suggest(
-    slot: &str,
-    provider: Provider,
-    main: &str,
-    signed_in: &[Provider],
-    catalog: &dyn Fn(Provider) -> Vec<(String, ModelInfo)>,
-) -> Option<String> {
-    let price = |info: &ModelInfo| {
-        info.pricing
-            .as_ref()
-            .map(|price| price.input + price.output)
-    };
-    let cheapest = |provider: Provider, fits: &dyn Fn(&str, &ModelInfo) -> bool| {
-        catalog(provider)
-            .into_iter()
-            .filter(|(id, info)| fits(id, info))
-            .filter_map(|(id, info)| price(&info).map(|price| (price, id)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, id)| format!("{}/{id}", provider.def().id))
-    };
-    match slot {
-        FAST => cheapest(provider, &|id, _| !id.eq_ignore_ascii_case(main)),
-        VISION => {
-            let main_sees = catalog(provider)
-                .iter()
-                .any(|(id, info)| id.eq_ignore_ascii_case(main) && info.takes_images());
-            if main_sees {
-                return None;
-            }
-            std::iter::once(provider)
-                .chain(signed_in.iter().copied().filter(|other| *other != provider))
-                .find_map(|candidate| cheapest(candidate, &|_, info| info.takes_images()))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
-/// Tests of slot names, selectors, layers, presets and suggestions.
+/// Tests of slot names, selectors, layers, presets and recommendations.
 mod tests {
     use super::*;
 
@@ -894,25 +937,27 @@ mod tests {
         let mut user = SlotsFile::default();
         user.slots
             .insert(FAST.to_owned(), any("claude/haiku", &["openai/gpt-5-mini"]));
-        user.slots.insert(PLAN.to_owned(), any("claude/opus", &[]));
+        user.slots
+            .insert(VISION.to_owned(), any("claude/opus", &[]));
         let mut project = SlotsFile::default();
         project
             .slots
-            .insert(PLAN.to_owned(), any("openai/gpt-5", &["claude/opus"]));
+            .insert(VISION.to_owned(), any("openai/gpt-5", &["claude/opus"]));
         let mut layers = Layers {
             user,
             project: Some(project),
             env: BTreeMap::new(),
             provider: None,
+            accounts: None,
         };
         assert_eq!(layers.effective(FAST).source, Some(SlotSource::User));
-        assert_eq!(layers.effective(PLAN).source, Some(SlotSource::Project));
-        assert_eq!(layers.backups_of(PLAN), ["claude/opus"]);
+        assert_eq!(layers.effective(VISION).source, Some(SlotSource::Project));
+        assert_eq!(layers.backups_of(VISION), ["claude/opus"]);
         assert_eq!(
-            layers.model_of(PLAN).unwrap().unwrap().model,
+            layers.model_of(VISION).unwrap().unwrap().model,
             "openai/gpt-5"
         );
-        assert_eq!(layers.model_of(SUBAGENT).unwrap(), None);
+        assert_eq!(layers.model_of(ROUTINE).unwrap(), None);
         assert_eq!(layers.model_of(MAIN).unwrap(), None);
         layers.env =
             env_models([("OMC_MODEL_FAST".to_owned(), "groq/llama".to_owned())].into_iter());
@@ -927,7 +972,7 @@ mod tests {
         assert!(error.contains("@vision"), "{error}");
     }
 
-    /// The slots shown say which are set and which are left to main, resolving those to the conversation's model, with suggestions only for those.
+    /// The slots shown say which are set and which are left to main, resolving those to the conversation's model.
     #[test]
     fn empty_slots_fall_back_to_main() {
         let mut user = SlotsFile::default();
@@ -939,27 +984,43 @@ mod tests {
             ..Layers::default()
         };
         let layers = layers.for_provider(Some("claude"));
-        let infos = layers.infos(Some("claude-opus"), &[], &|name, _| {
-            Some(format!("suggested-{name}"))
-        });
+        let infos = layers.infos(Some("claude-opus"), &[]);
         let names: Vec<&str> = infos.iter().map(|info| info.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [MAIN, FAST, PLAN, SUBAGENT, REVIEW, VISION, ROUTINE, "docs"]
-        );
+        assert_eq!(names, [MAIN, FAST, REVIEW, VISION, ROUTINE, "docs"]);
         let fast = &infos[1];
         assert!(!fast.inherited);
         assert_eq!(fast.resolved.as_deref(), Some("claude/haiku"));
         assert_eq!(fast.source, SlotSource::User);
-        assert_eq!(fast.suggested, None);
-        let plan = &infos[2];
-        assert!(plan.inherited);
-        assert_eq!(plan.resolved.as_deref(), Some("claude-opus"));
-        assert_eq!(plan.source, SlotSource::Main);
-        assert_eq!(plan.suggested.as_deref(), Some("suggested-plan"));
+        let vision = &infos[3];
+        assert!(vision.inherited);
+        assert_eq!(vision.resolved.as_deref(), Some("claude-opus"));
+        assert_eq!(vision.source, SlotSource::Main);
         assert!(layers.knows("docs"));
-        let before_open = layers.infos(None, &[], &|_, _| None);
-        assert_eq!(before_open[2].resolved, None);
+        let before_open = layers.infos(None, &[]);
+        assert_eq!(before_open[3].resolved, None);
+    }
+
+    /// Subagents are offered the `fast` and `routine` slots' models that are set, then the conversation's own as `inherit`.
+    #[test]
+    fn subagent_choices_list_the_set_slots_and_main() {
+        let mut user = SlotsFile::default();
+        user.slots
+            .insert(FAST.to_owned(), any("claude/haiku:low", &[]));
+        let layers = Layers {
+            user,
+            ..Layers::default()
+        };
+        let choices = layers.choices("claude-opus");
+        assert_eq!(choices.len(), 2);
+        assert!(
+            choices[0].starts_with("`@fast`: claude/haiku (cheap"),
+            "{choices:?}"
+        );
+        assert!(
+            choices[1].starts_with("`inherit`: claude-opus"),
+            "{choices:?}"
+        );
+        assert!(layers.choices("").len() == 1);
     }
 
     /// Slots are set and cleared in the file of their scope, presets snapshot every slot and the effort, applying one sets every slot of a scope, and deleting one takes it out.
@@ -997,7 +1058,7 @@ mod tests {
             files
                 .set_slot(
                     SlotScope::User,
-                    PLAN,
+                    VISION,
                     None,
                     Some("@fast".into()),
                     Vec::new()
@@ -1029,7 +1090,7 @@ mod tests {
         files
             .set_slot(
                 SlotScope::User,
-                PLAN,
+                VISION,
                 None,
                 Some("claude/opus".into()),
                 Vec::new(),
@@ -1045,7 +1106,7 @@ mod tests {
             layers.model_of(FAST).unwrap().unwrap().model,
             "claude/haiku"
         );
-        assert_eq!(layers.model_of(PLAN).unwrap(), None);
+        assert_eq!(layers.model_of(VISION).unwrap(), None);
         let infos = preset_infos(&layers.presets());
         assert_eq!(infos[0].name, "cheap");
         assert_eq!(infos[0].slots[0].backups, ["openai/gpt-5-mini"]);
@@ -1053,70 +1114,6 @@ mod tests {
         assert!(files.delete_preset("cheap").is_err());
         assert!(files.load().unwrap().presets().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A model of the given input kinds and price per million tokens in and out.
-    fn info(images: bool, price: f64) -> ModelInfo {
-        ModelInfo {
-            context_window: 100_000,
-            max_output: 1_000,
-            reasoning: false,
-            efforts: Vec::new(),
-            input: if images {
-                vec!["text".into(), "image".into()]
-            } else {
-                vec!["text".into()]
-            },
-            pricing: Some(omc_providers::Pricing {
-                input: price,
-                output: price,
-                cache_read: 0.0,
-                cache_write: 0.0,
-                cache_write_long: 0.0,
-            }),
-        }
-    }
-
-    /// `fast` suggests the cheapest other model of the main provider; `vision` the cheapest that takes images, looking at other signed-in providers when the main one has none, and nothing when the main model takes images; other slots get no suggestion.
-    #[test]
-    fn suggestions_come_from_the_catalog() {
-        let catalog = |provider: Provider| match provider {
-            Provider::Claude => vec![
-                ("big".to_owned(), info(false, 10.0)),
-                ("small".to_owned(), info(false, 1.0)),
-                ("tiny".to_owned(), info(false, 0.5)),
-            ],
-            Provider::Codex => vec![("eyes".to_owned(), info(true, 2.0))],
-            _ => Vec::new(),
-        };
-        assert_eq!(
-            suggest(FAST, Provider::Claude, "big", &[], &catalog).as_deref(),
-            Some("claude/tiny")
-        );
-        assert_eq!(
-            suggest(FAST, Provider::Claude, "tiny", &[], &catalog).as_deref(),
-            Some("claude/small")
-        );
-        assert_eq!(
-            suggest(VISION, Provider::Claude, "big", &[], &catalog),
-            None
-        );
-        assert_eq!(
-            suggest(
-                VISION,
-                Provider::Claude,
-                "big",
-                &[Provider::Codex],
-                &catalog
-            )
-            .as_deref(),
-            Some("codex/eyes")
-        );
-        assert_eq!(
-            suggest(VISION, Provider::Codex, "eyes", &[], &catalog),
-            None
-        );
-        assert_eq!(suggest(PLAN, Provider::Claude, "big", &[], &catalog), None);
     }
 
     /// A provider's own assignment comes first, then the any-provider one, then main, with the backups of the assignment that applies; a Claude conversation and a Codex one get different `fast` models, and the environment overrides only the any-provider model.
@@ -1129,12 +1126,13 @@ mod tests {
         );
         fast.providers
             .insert("codex".to_owned(), assigned("codex/gpt-5-mini", &[]));
-        let mut plan = SlotEntry::default();
-        plan.providers
+        let mut vision = SlotEntry::default();
+        vision
+            .providers
             .insert("claude".to_owned(), assigned("claude/opus", &[]));
         let mut user = SlotsFile::default();
         user.slots.insert(FAST.to_owned(), fast);
-        user.slots.insert(PLAN.to_owned(), plan);
+        user.slots.insert(VISION.to_owned(), vision);
         let mut layers = Layers {
             user,
             ..Layers::default()
@@ -1157,8 +1155,11 @@ mod tests {
             "openai/gpt-5-mini"
         );
         assert_eq!(other.backups_of(FAST), ["openai/gpt-5-nano"]);
-        assert_eq!(claude.model_of(PLAN).unwrap().unwrap().model, "claude/opus");
-        assert_eq!(codex.model_of(PLAN).unwrap(), None);
+        assert_eq!(
+            claude.model_of(VISION).unwrap().unwrap().model,
+            "claude/opus"
+        );
+        assert_eq!(codex.model_of(VISION).unwrap(), None);
         layers.env =
             env_models([("OMC_MODEL_FAST".to_owned(), "groq/llama".to_owned())].into_iter());
         let claude = layers.clone().for_provider(Some("claude"));
@@ -1169,16 +1170,20 @@ mod tests {
         );
         assert_eq!(other.effective(FAST).source, Some(SlotSource::Environment));
         assert_eq!(other.model_of(FAST).unwrap().unwrap().model, "groq/llama");
-        let infos = claude.infos(Some("opus"), &["codex".to_owned()], &|slot, provider| {
-            Some(format!("{provider}-{slot}"))
-        });
-        let plan = &infos[2];
-        let ids: Vec<&str> = plan.providers.iter().map(|p| p.provider.as_str()).collect();
+        let infos = claude.infos(Some("opus"), &["codex".to_owned()]);
+        let vision = &infos[3];
+        let ids: Vec<&str> = vision
+            .providers
+            .iter()
+            .map(|p| p.provider.as_str())
+            .collect();
         assert_eq!(ids, ["codex", "claude"]);
-        assert_eq!(plan.providers[0].suggested.as_deref(), Some("codex-plan"));
-        assert_eq!(plan.providers[1].model.as_deref(), Some("claude/opus"));
-        assert_eq!(plan.providers[1].suggested, None);
-        assert_eq!(plan.resolved.as_deref(), Some("claude/opus"));
+        assert_eq!(vision.providers[0].source, Some(SlotSource::Main));
+        assert_eq!(vision.providers[0].resolved, None);
+        assert_eq!(vision.providers[1].model.as_deref(), Some("claude/opus"));
+        assert_eq!(vision.providers[1].source, Some(SlotSource::User));
+        assert_eq!(vision.providers[1].resolved.as_deref(), Some("claude/opus"));
+        assert_eq!(vision.resolved.as_deref(), Some("claude/opus"));
     }
 
     /// A file of the flat form, a slot's own `model` and `backups`, reads as the any-provider assignment, and is written back in the same form beside the providers' assignments.
@@ -1249,5 +1254,217 @@ mod tests {
             .unwrap();
         assert!(files.load().unwrap().user.slots.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Layers of `user` for a conversation of `provider` whose listed models are `listed`, with the reader signed in to `signed_in`.
+    fn recommending(
+        user: SlotsFile,
+        provider: &str,
+        signed_in: &[&str],
+        listed: &[&str],
+    ) -> Layers {
+        Layers {
+            user,
+            ..Layers::default()
+        }
+        .for_provider(Some(provider))
+        .with_accounts(Accounts {
+            signed_in: signed_in.iter().map(|id| (*id).to_owned()).collect(),
+            listed: listed.iter().map(|id| (*id).to_owned()).collect(),
+        })
+    }
+
+    /// With nothing set, a Claude conversation takes the recommended models, shown as such and not inherited; a user's slot wins over the recommendation, the environment over both, and clearing the user's slot returns to the recommendation; `main` is never recommended.
+    #[test]
+    fn recommendations_sit_under_every_layer() {
+        let listed = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+        let layers = recommending(SlotsFile::default(), "claude", &["claude"], &listed);
+        let fast = layers.effective(FAST);
+        assert_eq!(fast.source, Some(SlotSource::Recommended));
+        assert_eq!(
+            fast.assignment.model.as_deref(),
+            Some("claude/claude-haiku-5-5")
+        );
+        assert_eq!(
+            layers.model_of(REVIEW).unwrap().unwrap().model,
+            "claude/claude-opus-5-5"
+        );
+        assert_eq!(layers.model_of(MAIN).unwrap(), None);
+        assert_eq!(layers.model_of(VISION).unwrap(), None);
+        let infos = layers.infos(Some("claude-opus-5-5"), &[]);
+        let fast = &infos[1];
+        assert_eq!(fast.source, SlotSource::Recommended);
+        assert!(!fast.inherited);
+        assert_eq!(fast.resolved.as_deref(), Some("claude/claude-haiku-5-5"));
+        assert_eq!(infos[0].source, SlotSource::Main);
+        assert!(infos[3].inherited);
+
+        let dir = scratch("recommended");
+        let files = SlotFiles {
+            user: Some(dir.join("slots.json")),
+            project: None,
+        };
+        let load = |files: &SlotFiles| {
+            files
+                .load()
+                .unwrap()
+                .for_provider(Some("claude"))
+                .with_accounts(Accounts {
+                    signed_in: vec!["claude".to_owned()],
+                    listed: listed.iter().map(|id| (*id).to_owned()).collect(),
+                })
+        };
+        files
+            .set_slot(
+                SlotScope::User,
+                FAST,
+                Some("claude"),
+                Some("claude/claude-sonnet-5-5".into()),
+                Vec::new(),
+            )
+            .unwrap();
+        let fast = load(&files).effective(FAST);
+        assert_eq!(fast.source, Some(SlotSource::User));
+        let infos = load(&files).infos(None, &[]);
+        assert_eq!(infos[1].source, SlotSource::User);
+        assert_eq!(
+            infos[1].recommended.as_deref(),
+            Some("claude/claude-haiku-5-5")
+        );
+        let claude = infos[1]
+            .providers
+            .iter()
+            .find(|p| p.provider == "claude")
+            .unwrap();
+        assert_eq!(claude.model.as_deref(), Some("claude/claude-sonnet-5-5"));
+        assert_eq!(
+            claude.recommended.as_deref(),
+            Some("claude/claude-haiku-5-5")
+        );
+        assert_eq!(infos[0].recommended, None);
+        assert_eq!(
+            fast.assignment.model.as_deref(),
+            Some("claude/claude-sonnet-5-5")
+        );
+        let mut with_env = load(&files);
+        with_env.env =
+            env_models([("OMC_MODEL_VISION".to_owned(), "claude/x".to_owned())].into_iter());
+        assert_eq!(
+            with_env.effective(VISION).source,
+            Some(SlotSource::Environment)
+        );
+        files
+            .clear_slot(SlotScope::User, FAST, Some("claude"))
+            .unwrap();
+        let fast = load(&files).effective(FAST);
+        assert_eq!(fast.source, Some(SlotSource::Recommended));
+        assert_eq!(
+            fast.assignment.model.as_deref(),
+            Some("claude/claude-haiku-5-5")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With Claude and Codex both signed in, each still takes its reviewer from its own models.
+    #[test]
+    fn review_stays_with_the_conversations_provider() {
+        let both = ["claude", "codex"];
+        let claude = recommending(SlotsFile::default(), "claude", &both, &["claude-opus-5-5"]);
+        assert_eq!(
+            claude.model_of(REVIEW).unwrap().unwrap().model,
+            "claude/claude-opus-5-5"
+        );
+        let codex = recommending(
+            SlotsFile::default(),
+            "codex",
+            &both,
+            &["gpt-6.1-sol", "gpt-6.1-terra"],
+        );
+        assert_eq!(
+            codex.model_of(REVIEW).unwrap().unwrap().model,
+            "codex/gpt-6.1-sol"
+        );
+        let alone = recommending(
+            SlotsFile::default(),
+            "claude",
+            &["claude"],
+            &["claude-opus-5-5"],
+        );
+        assert_eq!(
+            alone.model_of(REVIEW).unwrap().unwrap().model,
+            "claude/claude-opus-5-5"
+        );
+    }
+
+    /// A provider with no recommendations, a model its account does not list, and layers that know no accounts all leave the slot to main.
+    #[test]
+    fn unrecommended_slots_fall_back_to_main() {
+        let ollama = recommending(
+            SlotsFile::default(),
+            "ollama",
+            &["ollama", "claude"],
+            &["llama3"],
+        );
+        assert_eq!(ollama.model_of(FAST).unwrap(), None);
+        assert_eq!(ollama.model_of(REVIEW).unwrap(), None);
+        let unlisted = recommending(
+            SlotsFile::default(),
+            "claude",
+            &["claude"],
+            &["claude-opus-5-5"],
+        );
+        assert_eq!(unlisted.model_of(FAST).unwrap(), None);
+        let unknown = Layers::default().for_provider(Some("claude"));
+        assert_eq!(unknown.model_of(FAST).unwrap(), None);
+        let infos = unknown.infos(Some("claude-opus-5-5"), &[]);
+        assert_eq!(infos[1].source, SlotSource::Main);
+        assert!(infos[1].inherited);
+    }
+
+    /// With no conversation open and only Claude signed in, the user's file setting `fast` for Claude alone: Claude's `routine` and `review` resolve to the recommended Sonnet and Opus, its `fast` to the user's Haiku, and `vision` falls to main; the any-provider view knows no recommendation.
+    #[test]
+    fn claude_entries_resolve_with_no_conversation_open() {
+        let mut fast = SlotEntry::default();
+        fast.providers.insert(
+            "claude".to_owned(),
+            assigned("claude/claude-haiku-5-5", &[]),
+        );
+        let mut user = SlotsFile::default();
+        user.slots.insert(FAST.to_owned(), fast);
+        let layers = Layers {
+            user,
+            ..Layers::default()
+        }
+        .with_accounts(Accounts {
+            signed_in: vec!["claude".to_owned()],
+            listed: Vec::new(),
+        });
+        let infos = layers.infos(None, &["claude".to_owned()]);
+        let claude = |name: &str| {
+            infos
+                .iter()
+                .find(|info| info.name == name)
+                .and_then(|info| info.providers.iter().find(|p| p.provider == "claude"))
+                .unwrap()
+                .clone()
+        };
+        let routine = claude(ROUTINE);
+        assert_eq!(routine.source, Some(SlotSource::Recommended));
+        assert_eq!(
+            routine.resolved.as_deref(),
+            Some("claude/claude-sonnet-5-5")
+        );
+        let review = claude(REVIEW);
+        assert_eq!(review.source, Some(SlotSource::Recommended));
+        assert_eq!(review.resolved.as_deref(), Some("claude/claude-opus-5-5"));
+        let fast = claude(FAST);
+        assert_eq!(fast.source, Some(SlotSource::User));
+        assert_eq!(fast.resolved.as_deref(), Some("claude/claude-haiku-5-5"));
+        let vision = claude(VISION);
+        assert_eq!(vision.source, Some(SlotSource::Main));
+        assert_eq!(vision.resolved, None);
+        let routine = infos.iter().find(|info| info.name == ROUTINE).unwrap();
+        assert_eq!(routine.source, SlotSource::Main);
+        assert_eq!(routine.recommended, None);
     }
 }

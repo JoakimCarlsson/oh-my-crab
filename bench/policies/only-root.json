@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "only-root.standard",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "only-root.high",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "max": [
+    {
+      "id": "only-root.max",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ]
+}

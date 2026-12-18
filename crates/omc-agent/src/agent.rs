@@ -322,6 +322,10 @@ pub async fn run_turn_steered(
     scribe: Option<&Scribe>,
     steering: Option<&dyn Steering>,
 ) -> Result<(), AgentError> {
+    if let Some(closed) = crate::journal::close_calls(history.last()) {
+        history.push(closed);
+        record(scribe, &history[history.len() - 1]);
+    }
     let start = history.len();
     history.push(Message::User(prompt));
     if !images.is_empty() {
@@ -472,12 +476,27 @@ fn request_messages<'h>(
     cut: Option<&Reply>,
     notice: Option<&str>,
 ) -> Cow<'h, [Message]> {
-    let mut messages = compaction::context(history);
+    let mut messages = close_open_calls(compaction::context(history));
     if let Some(cut) = cut {
         compaction::push_reply(messages.to_mut(), cut.clone());
     }
     if let Some(notice) = notice {
         recovery::add_notice(messages.to_mut(), notice);
+    }
+    messages
+}
+
+/// `messages` with every reply whose tool calls no results follow, as a turn stopped while its calls ran leaves one, followed by failed results that close them, since a provider refuses a call left without its result.
+fn close_open_calls(mut messages: Cow<'_, [Message]>) -> Cow<'_, [Message]> {
+    let mut at = 0;
+    while at < messages.len() {
+        let next = messages.get(at + 1);
+        if !matches!(next, Some(Message::ToolResults(_)) | None)
+            && let Some(closed) = crate::journal::close_calls(Some(&messages[at]))
+        {
+            messages.to_mut().insert(at + 1, closed);
+        }
+        at += 1;
     }
     messages
 }

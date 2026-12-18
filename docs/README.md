@@ -61,4 +61,4 @@
 ## Working on crab
 
 - [Development](development.md).
-- [Edit benchmark](benchmark.md): measuring how well models edit through crab.
+- [Benchmark](benchmark.md): running crab on Terminal-Bench through Harbor and tuning the Fusion policy against it.

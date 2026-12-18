@@ -1568,16 +1568,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "omc-bench"
-version = "0.1.11"
-dependencies = [
- "omc-client",
- "omc-wire",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "omc-client"
 version = "0.1.11"
 dependencies = [

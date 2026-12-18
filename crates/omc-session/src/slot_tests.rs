@@ -1,11 +1,10 @@
-//! Tests of turns asking the models of their slots: compaction, plan mode, subagents and backups, each with a scripted model of its own.
+//! Tests of turns asking the models of their slots: compaction and backups, each with a scripted model of its own.
 
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use omc_providers::{ProviderError, Reply, Request, Sink, ToolCall};
+use omc_providers::{ProviderError, Reply, Request, Sink};
 use omc_wire::{Event, SlotScope};
-use serde_json::json;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
@@ -52,18 +51,6 @@ impl ChatModel for Recording {
 fn said(text: &str) -> Result<Reply, ProviderError> {
     Ok(Reply {
         text: text.to_owned(),
-        ..Reply::default()
-    })
-}
-
-/// A reply that calls `name` once with `arguments`.
-fn calling(name: &str, arguments: serde_json::Value) -> Result<Reply, ProviderError> {
-    Ok(Reply {
-        tool_calls: vec![ToolCall {
-            id: name.into(),
-            name: name.into(),
-            arguments,
-        }],
         ..Reply::default()
     })
 }
@@ -142,6 +129,7 @@ fn turn_in(dir: &std::path::Path, shared: &Arc<Shared>, history: Vec<Message>) -
         scribe: None,
         isolation: None,
         hooks: None,
+        leg: crate::turn::Leg::default(),
     }
 }
 
@@ -178,66 +166,6 @@ async fn compaction_asks_the_fast_slot() {
     assert!(history.iter().any(
         |message| matches!(message, Message::Compaction(done) if done.summary.contains("fast summary"))
     ));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// In plan mode the `plan` slot's model plans, and once the plan is approved the conversation's model carries it out.
-#[tokio::test]
-async fn plan_mode_asks_the_plan_slot() {
-    let dir = scratch("plan");
-    let main = Recording::new(|_| said("implemented"));
-    let planner = Recording::new(|_| calling("exit_plan_mode", json!({"plan": "# Plan\n1. x"})));
-    let (shared, mut events) = conversation(
-        &dir,
-        Mode::Yolo,
-        &[(slots::PLAN, "claude/planner-1", &[])],
-        vec![("planner-1", planner.clone())],
-    );
-    shared.set_mode(Mode::Plan);
-    *shared.model_override.lock().unwrap() = Some(main.clone());
-    let turn = turn_in(&dir, &shared, Vec::new());
-    let running = tokio::spawn(turn.run(Job::Prompt("plan it".into(), Vec::new())));
-    let ticket = loop {
-        match events.recv().await {
-            Some(Event::Ask(asked)) => break asked.ticket,
-            Some(_) => {}
-            None => panic!("no plan was proposed"),
-        }
-    };
-    shared.questions.answer(ticket, Some("allow"), None);
-    let Ended::Done(_) = running.await.unwrap() else {
-        panic!("the turn failed");
-    };
-    assert_eq!(planner.asked(), 1);
-    assert_eq!(main.asked(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A subagent whose kind names no model asks the `subagent` slot's model.
-#[tokio::test]
-async fn subagents_ask_the_subagent_slot() {
-    let dir = scratch("subagent");
-    let main = Recording::new(|asked| match asked {
-        1 => calling("task", json!({"agent": "task", "task": "do step 1"})),
-        _ => said("done"),
-    });
-    let helper = Recording::new(|_| said("step done"));
-    let (shared, _events) = conversation(
-        &dir,
-        Mode::Yolo,
-        &[(slots::SUBAGENT, "claude/helper-1", &[])],
-        vec![("helper-1", helper.clone())],
-    );
-    let turn = turn_in(&dir, &shared, Vec::new());
-    let Ended::Done(_) = turn
-        .run_with(main.clone(), Job::Prompt("delegate".into(), Vec::new()))
-        .await
-    else {
-        panic!("the turn failed");
-    };
-    assert_eq!(main.asked(), 2);
-    assert_eq!(helper.asked(), 1);
-    assert!(helper.systems.lock().unwrap()[0].contains("assigned to you by the main agent"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

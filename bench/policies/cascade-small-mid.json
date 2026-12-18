@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "cascade-small-mid.standard",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "cascade-small-mid.high",
+      "pattern": "cascade",
+      "drafter": {
+        "tier": "small",
+        "effort": "low"
+      },
+      "judge": {
+        "tier": "frontier",
+        "effort": "high"
+      },
+      "repairer": {
+        "tier": "mid",
+        "effort": "medium"
+      }
+    }
+  ],
+  "max": [
+    {
+      "id": "cascade-small-mid.max",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ]
+}

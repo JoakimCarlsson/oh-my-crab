@@ -58,44 +58,18 @@ pub(crate) fn conversation_model(
 }
 
 impl Session {
-    /// The slots as they stand, with the model each resolves to for the conversation's provider, each provider's assignment, and a suggestion for each the reader is signed in to that the slot gives no model.
+    /// The slots as they stand, with the model each resolves to for the conversation's provider (set, recommended or the conversation's own), and for each provider the reader can use or a file names, its assignment and the model a conversation of it uses, recommended ones included, before any conversation is open too.
     pub(super) fn slots_event(&self) -> Event {
         let layers = self.shared.slot_layers();
         let main = self.shared.model();
-        let home = self.shared.home();
-        let signed_in: Vec<Provider> = Provider::all()
-            .into_iter()
-            .filter(|other| {
-                let id = other.def().id;
-                crate::providers::signed_in(id, home.clone())
-                    || crate::providers::key_source(id, home.clone()).is_some()
-            })
-            .collect();
-        let ids: Vec<String> = signed_in
+        let ids: Vec<String> = self
+            .shared
+            .usable_providers()
             .iter()
             .map(|provider| provider.def().id.to_owned())
             .collect();
-        let suggest = |slot: &str, id: &str| {
-            if slot != slots::FAST && slot != slots::VISION {
-                return None;
-            }
-            let provider = Provider::all()
-                .into_iter()
-                .find(|provider| provider.def().id == id)?;
-            let model = match &main {
-                Some((current, model)) if *current == provider => model.as_str(),
-                _ => "",
-            };
-            slots::suggest(
-                slot,
-                provider,
-                model,
-                &signed_in,
-                &omc_providers::catalog_models,
-            )
-        };
         let main_name = main.as_ref().map(|(_, model)| model.as_str());
-        Event::Slots(layers.infos(main_name, &ids, &suggest))
+        Event::Slots(layers.infos(main_name, &ids))
     }
 
     /// The presets as they stand.
@@ -254,10 +228,10 @@ mod tests {
             ("sonnet".to_owned(), None)
         );
         assert_eq!(
-            conversation_model(&layers, Provider::Claude, &[], Some("opus"), "@plan").unwrap(),
+            conversation_model(&layers, Provider::Claude, &[], Some("opus"), "@vision").unwrap(),
             ("opus".to_owned(), None)
         );
-        assert!(conversation_model(&layers, Provider::Claude, &[], None, "@plan").is_err());
+        assert!(conversation_model(&layers, Provider::Claude, &[], None, "@vision").is_err());
         let error =
             conversation_model(&layers, Provider::Codex, &[], Some("gpt"), "@fast").unwrap_err();
         assert!(error.contains("a model of claude"), "{error}");
@@ -271,5 +245,85 @@ mod tests {
                 .0,
             "claude/haiku"
         );
+    }
+
+    /// A conversation that is not opened, with its logins in `home` and the user's slots in `slots`, as the models page of a client starts one to read the slots.
+    fn unopened(home: &std::path::Path, slots: &std::path::Path) -> Session {
+        let (out, _events) = tokio::sync::mpsc::unbounded_channel();
+        let (ended, _finished) = tokio::sync::mpsc::unbounded_channel();
+        let shared = crate::shared::Shared::new(out);
+        shared.set_home(Some(home.to_owned()));
+        shared.set_slot_files(slots::SlotFiles {
+            user: Some(slots.to_owned()),
+            project: None,
+        });
+        Session {
+            shared,
+            history: Vec::new(),
+            journal: None,
+            open: None,
+            running: None,
+            turns: 0,
+            resets_at_start: 0,
+            ended,
+            trust_tickets: 0,
+            idle: None,
+            snapshots: None,
+            turn_id: None,
+            put_back: None,
+        }
+    }
+
+    /// The entry of `provider` in the slot `name` of `slots`.
+    fn entry<'a>(
+        slots: &'a [omc_wire::SlotInfo],
+        name: &str,
+        provider: &str,
+    ) -> &'a omc_wire::SlotProvider {
+        slots
+            .iter()
+            .find(|slot| slot.name == name)
+            .and_then(|slot| slot.providers.iter().find(|held| held.provider == provider))
+            .unwrap_or_else(|| panic!("no {provider} entry for {name}"))
+    }
+
+    /// With no conversation open, signed in to Claude and Codex, and the user's file setting only `fast` for Claude, the slots a client reads give Claude's `routine` and `review` the recommended models and its `fast` the user's, each with where it comes from, and leave `vision` to main.
+    #[test]
+    fn slots_read_before_opening_show_what_each_provider_uses() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/slot-commands/unopened");
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        omc_auth::save_key("claude", Some("test"), Some(home.clone())).unwrap();
+        omc_auth::save_key("codex", Some("test"), Some(home.clone())).unwrap();
+        let file = dir.join("slots.json");
+        std::fs::write(
+            &file,
+            r#"{"slots":{"fast":{"providers":{"claude":{"model":"claude/claude-haiku-5-5"}}}}}"#,
+        )
+        .unwrap();
+        let Event::Slots(slots) = unopened(&home, &file).slots_event() else {
+            panic!("no slots");
+        };
+        let routine = entry(&slots, slots::ROUTINE, "claude");
+        assert_eq!(routine.model, None);
+        assert_eq!(routine.source, Some(omc_wire::SlotSource::Recommended));
+        assert_eq!(
+            routine.resolved.as_deref(),
+            Some("claude/claude-sonnet-5-5")
+        );
+        let review = entry(&slots, slots::REVIEW, "claude");
+        assert_eq!(review.source, Some(omc_wire::SlotSource::Recommended));
+        assert_eq!(review.resolved.as_deref(), Some("claude/claude-opus-5-5"));
+        let fast = entry(&slots, slots::FAST, "claude");
+        assert_eq!(fast.model.as_deref(), Some("claude/claude-haiku-5-5"));
+        assert_eq!(fast.source, Some(omc_wire::SlotSource::User));
+        assert_eq!(fast.resolved.as_deref(), Some("claude/claude-haiku-5-5"));
+        assert_eq!(fast.recommended.as_deref(), Some("claude/claude-haiku-5-5"));
+        let vision = entry(&slots, slots::VISION, "claude");
+        assert_eq!(vision.source, Some(omc_wire::SlotSource::Main));
+        assert_eq!(vision.resolved, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

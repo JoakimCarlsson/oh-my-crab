@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "standard": [
+    {
+      "id": "check.trivial",
+      "at_most": {
+        "reasoning": 2,
+        "code_generation": 1,
+        "debugging": 1,
+        "tool_use": 2
+      },
+      "pattern": "single",
+      "drafter": {
+        "tier": "small",
+        "effort": "low"
+      }
+    },
+    {
+      "id": "check.default",
+      "pattern": "check",
+      "drafter": {
+        "tier": "mid",
+        "effort": "high"
+      },
+      "repairer": {
+        "tier": "root"
+      }
+    }
+  ],
+  "high": [
+    {
+      "id": "check.high",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ],
+  "max": [
+    {
+      "id": "check.max",
+      "pattern": "single",
+      "drafter": {
+        "tier": "root"
+      }
+    }
+  ]
+}
