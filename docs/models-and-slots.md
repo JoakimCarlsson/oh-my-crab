@@ -81,16 +81,16 @@ The last rule of each level has no bounds: it is the level's default.
 
 | Level      | Plans                                                                                                                                 |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `standard` | The economy level. Exactly one model per prompt: a mid model at medium effort for nearly all work, a small model at low effort for trivial work, and the conversation's own only when reasoning or debugging is rated 5. |
+| `standard` | The economy level. Exactly one model per prompt: a mid model at high effort for nearly all work, a small model at low effort for trivial work, and the conversation's own only when reasoning or debugging is rated 5. |
 | `high`     | The conversation's own model answers every prompt, and one mid critic checks work that changed files or ran commands; the model revises once when the critic finds a blocking issue. |
 | `max`      | As `high` with two critics, a mid and a small one. The slowest level. |
 
 What the levels are worth was measured on a benchmark; see
-[Benchmark](benchmark.md). In short: `standard` costs about a third less
-than the conversation's frontier model alone and solves about a tenth fewer
-hard tasks; `high` and `max` solve what the frontier model alone does,
-within the noise of a run, and cost up to a fifth more, so the review is not
-shown to pay for itself.
+[Benchmark](benchmark.md). In short: `standard` costs about 27% less than
+the conversation's frontier model alone and solves about 6% fewer tasks;
+`high` and `max` solve what the frontier model alone does, within the noise
+of a run, and cost the same or more, so the review is not shown to pay for
+itself.
 
 The table ships with crab as `version` 1 and is checked when a conversation
 opens: an unknown field, role, tier, need or effort, a level without rules or

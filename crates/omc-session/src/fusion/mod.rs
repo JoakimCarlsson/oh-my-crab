@@ -135,7 +135,7 @@ impl Level {
         match self {
             Level::Off => "Every prompt is answered by the conversation's own model alone",
             Level::Standard => {
-                "The economy level. Each prompt is rated first and answered by exactly one model: a mid one for nearly all work, a small one for trivial work, the conversation's own for the hardest reasoning or debugging. Costs about a third less than the conversation's model alone and solves somewhat fewer hard tasks"
+                "The economy level. Each prompt is rated first and answered by exactly one model: a mid one for nearly all work, a small one for trivial work, the conversation's own for the hardest reasoning or debugging. Costs about a quarter less than the conversation's model alone and solves slightly fewer tasks"
             }
             Level::High => {
                 "The conversation's model answers, as with fusion off, and one critic checks work that changed files or ran commands: the model revises once when the critic finds a blocking issue"

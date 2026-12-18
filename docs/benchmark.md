@@ -123,6 +123,33 @@ python3 bench/results.py tuned root
 To ship it, copy its `standard` level into
 `crates/omc-session/src/fusion/policy.json`.
 
+## Results of 2026-12-18: the numbers to go by
+
+All 87 tasks of `bench/tasks.txt` and `bench/tasks-more.txt`, two attempts
+each, 174 trials per row, run on one build, the two arms alternating, two
+trials at a time. Opus 5.5 is the conversation's model, Sonnet 5.5 the mid
+model and Haiku 5.5 the small one and the planner, at list prices. Time is
+what the agent ran.
+
+| What ran                  | Solved          | Cost   | Per solved task | Mean min | Median min |
+| ------------------------- | --------------- | ------ | --------------- | -------- | ---------- |
+| Opus alone (fusion `off`) | 155 / 174 (89%) | $54.98 | $0.35           | 4.0      | 0.9        |
+| Fusion `standard`         | 146 / 174 (84%) | $40.02 | $0.27           | 3.8      | 0.9        |
+
+- Standard answered 168 of the 174 prompts with Sonnet at high effort, 6
+  with Opus (reasoning or debugging rated 5), and spent $37.22 on Sonnet,
+  $2.67 on Opus and $0.13 on the planner.
+- It solves 9 fewer tasks, about 6%, for 27% less money; each solved task
+  costs 23% less. It is the economy level, not a way to beat Opus.
+- Both arms play a refused turn again on another model, so neither loses
+  the tasks Opus declines.
+- With two attempts per task, a difference of three or four tasks between
+  rows is within the noise; this one is not.
+
+The sections below are how we got here. Their conclusions about Sonnet
+solving as much as Opus, and about levels beating Opus alone, did not hold
+up on repeated runs.
+
 ## Results of 2026-12-17: no regression, and a planner that rates difficulty
 
 `bench/tasks-quick.txt` holds the 63 tasks no run took longer than seven

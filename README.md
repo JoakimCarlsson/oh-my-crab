@@ -19,22 +19,20 @@ prompt from a script or CI job.
 You pick one model for a conversation. With Fusion on, crab decides prompt
 by prompt which models do the work, and you get one answer back.
 
-Measured on 87 [Terminal-Bench 2.1](https://www.tbench.ai/) tasks with Opus
-5.5 as the conversation's model (December 2026, list prices, one attempt per
-task):
+Measured on all 87 [Terminal-Bench 2.1](https://www.tbench.ai/) tasks that
+run in an hour or less, two attempts each (174 trials per row), with Opus 5.5
+as the conversation's model (December 2026, list prices):
 
-| What ran                                | Tasks solved | Cost   |
-| --------------------------------------- | ------------ | ------ |
-| Opus alone                              | 78           | $28.44 |
-| Fusion `standard`: Sonnet first         | 67           | $19.39 |
-| Fusion `high`: Opus, one critic         | 73           | $27.48 |
-| Fusion `max`: Opus, two critics         | 81           | $33.31 |
+| What ran                       | Solved          | Cost   | Cost per solved task |
+| ------------------------------ | --------------- | ------ | -------------------- |
+| Opus alone (fusion `off`)      | 155 / 174 (89%) | $54.98 | $0.35                |
+| Fusion `standard` (economy)    | 146 / 174 (84%) | $40.02 | $0.27                |
 
-Read it plainly: runs of the same setup differ by about four tasks, so
-`high` and `max` solve what Opus alone does and are not shown to solve more.
-`standard` is the level with a measured effect: about a third cheaper, and
-about a tenth fewer hard tasks solved. No mix of these models beat the
-strongest one alone. How it works:
+`standard` is the economy level: it solves about 6% fewer tasks for 27% less
+money, and each solved task costs about a quarter less. It is not more
+accurate than Opus alone, and no mix of Claude models we measured was;
+`high` and `max`, which keep your own model and add a review, were within
+the noise of Opus alone in earlier runs. How it works:
 
 - **A planner rates each prompt** on reasoning, code generation, debugging
   and tool use, and a policy table turns the rating into a plan. The table is
