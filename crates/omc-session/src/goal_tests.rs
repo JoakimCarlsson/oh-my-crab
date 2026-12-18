@@ -218,33 +218,3 @@ fn a_saved_goal_comes_back_paused() {
     assert_eq!(goals.current(), None);
     assert_eq!(goals.clear(), None);
 }
-
-/// `/guided-goal` reads as asking the agent to work out the goal, with or without an idea to start from.
-#[test]
-fn reads_guided_goal_commands() {
-    let read = |text: &str| request(text).map(|asked| asked.unwrap());
-    assert_eq!(read("/guided-goal"), Some(Asked::Guide(String::new())));
-    assert_eq!(
-        read("/guided-goal  get CI green "),
-        Some(Asked::Guide("get CI green".into()))
-    );
-    assert_eq!(read("/guided"), None);
-}
-
-/// The agent creates a goal only after the reader asked it to work one out; asking pauses a goal that was active, and creating sets the new one active, with its budget.
-#[test]
-fn the_agent_creates_a_goal_only_when_asked() {
-    let goals = Goals::default();
-    assert!(goals.create("ship it", None).is_err());
-    goals.set("old", None);
-    let paused = goals.begin_interview().unwrap();
-    assert_eq!(paused.state, GoalState::Paused);
-    assert_eq!(goals.after_turn(None), Next::Rest);
-    let created = goals
-        .create("## Objective\nship it", Some(800_000))
-        .unwrap();
-    assert_eq!(created.state, GoalState::Active);
-    assert_eq!(created.budget, Some(800_000));
-    assert!(matches!(goals.after_turn(None), Next::Continue(_)));
-    assert!(goals.create("again", None).is_err());
-}

@@ -1239,7 +1239,7 @@ impl Session {
         self.start(Job::Prompt(prompt, Vec::new()), Some(mark));
     }
 
-    /// Carries out the `/goal` command the client sent as `text` under the turn id `turn` with `files`, which `asked` reads as: shows, sets, pauses, resumes, clears or gives a budget to the goal, telling the client how it stands with a `Goal` event, and starts a turn toward it, under the reader's turn id, when it was set or resumed.
+    /// Carries out the `/goal` command the client sent as `text` under the turn id `turn` with `files`, which `asked` reads as: shows, sets, pauses, resumes, clears or gives a budget to the goal, telling the client how it stands with a `Goal` event, and starts a turn toward it, under the reader's turn id, when it was set or resumed. Files, images among them, go with a goal that is set or worked out with the reader, into the prompt of the turn that starts.
     ///
     /// A command that starts no turn is answered as a turn of its own when none runs: a few words on the goal, or why the command cannot be done, then `Finished`, so that every prompt sent between turns ends with `Finished`. While a turn runs it is answered with the `Goal` event alone, or a `Failed` event when it cannot be done; setting and resuming are refused then.
     fn goal(
@@ -1253,35 +1253,29 @@ impl Session {
             Ok(asked) => asked,
             Err(reason) => return self.answer_goal(Err(reason)),
         };
-        if !files.is_empty() {
+        let attaches = matches!(asked, goal::Asked::Set(..));
+        if !files.is_empty() && !attaches {
             return self.answer_goal(Err(
-                "/goal takes no files; send them with a prompt instead".to_owned()
+                "/goal takes files only with an objective; send them with /goal <objective> or a prompt instead".to_owned()
             ));
         }
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|file| file.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
         let setting = matches!(asked, goal::Asked::Set(..));
-        let starts = setting || matches!(asked, goal::Asked::Resume | goal::Asked::Guide(_));
+        let starts = setting || matches!(asked, goal::Asked::Resume);
         if self.running.is_some() && starts {
             return self.answer_goal(Err(
-                "/goal cannot set or resume the goal, and /guided-goal cannot start, while a turn is running; send it again when the turn has finished".to_owned(),
+                "/goal cannot set or resume the goal while a turn is running; send it again when the turn has finished".to_owned(),
             ));
         }
         if self.open.is_none() {
             return self.say(Event::Failed("the conversation is not open".to_owned()));
         }
-        if let goal::Asked::Guide(idea) = &asked {
-            if let Some(paused) = self.shared.goals.begin_interview() {
-                self.shared.announce_goal(&paused);
-            }
-            let mark = turn.map(|id| omc_agent::Mark {
-                id,
-                text,
-                files: Vec::new(),
-            });
-            return self.start(Job::Prompt(goal::interview(idea), Vec::new()), mark);
-        }
         let goals = &self.shared.goals;
         let outcome = match asked {
-            goal::Asked::Guide(_) => return,
             goal::Asked::Show => goals.current().ok_or_else(|| "no goal is set".to_owned()),
             goal::Asked::Set(objective, budget) => Ok(goals.set(&objective, budget)),
             goal::Asked::Pause => goals
@@ -1307,9 +1301,10 @@ impl Session {
         let mark = turn.map(|id| omc_agent::Mark {
             id,
             text,
-            files: Vec::new(),
+            files: names,
         });
-        self.start(Job::Prompt(prompt, Vec::new()), mark);
+        let (told, images) = compose(&prompt, files);
+        self.start(Job::Prompt(told, images), mark);
         if self.running.is_none() {
             self.pause_goal("the turn toward it could not start");
         }
@@ -2115,10 +2110,6 @@ fn commands_of(discovered: &Discovered) -> Vec<Slash> {
         name: goal::GOAL_COMMAND.to_owned(),
         description: "Work toward an objective across turns until it is done: /goal [budget such as 500k] <objective>; /goal alone shows it; /goal pause, resume or clear; /goal budget <tokens|off>".to_owned(),
     };
-    let guided = Slash {
-        name: goal::GUIDED_COMMAND.to_owned(),
-        description: "Work out a goal with the agent first: it asks what done means, how to check it and where to stop, then sets the goal and starts on it".to_owned(),
-    };
     let restart = [
         (
             restart::RETRY_COMMAND,
@@ -2141,7 +2132,7 @@ fn commands_of(discovered: &Discovered) -> Vec<Slash> {
         name: name.to_owned(),
         description: description.to_owned(),
     });
-    [compact, goal, guided]
+    [compact, goal]
         .into_iter()
         .chain(restart)
         .chain(discovered.skills.iter().map(|skill| Slash {
@@ -2274,7 +2265,6 @@ mod tests {
             vec![
                 COMPACT_COMMAND,
                 goal::GOAL_COMMAND,
-                goal::GUIDED_COMMAND,
                 restart::RETRY_COMMAND,
                 restart::FRESH_COMMAND,
                 restart::BTW_COMMAND,
@@ -3531,13 +3521,6 @@ mod tests {
         );
         session.handle(prompt("/goal clear", "x")).await;
         assert_eq!(goal_events(&mut events), vec![("Cleared".into(), None)]);
-        session
-            .handle(prompt("/guided-goal get CI green", "i"))
-            .await;
-        assert!(goal_events(&mut events).is_empty());
-        assert!(session.running.is_some());
-        session.cancel();
-        let _ = goal_events(&mut events);
         session.handle(prompt("/goal", "s")).await;
         let answered: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok())
             .filter(|event| matches!(event, Event::Said(_) | Event::Finished(_)))

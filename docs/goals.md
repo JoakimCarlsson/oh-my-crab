@@ -27,37 +27,23 @@ other forms start no turn: between turns they are answered as a short turn of
 their own, a few words on the goal or on why the command cannot be done, then
 `Finished`; while a turn runs they take effect at once, and one that cannot be
 done is answered with `Failed`. Setting and resuming are refused while a turn
-runs; pausing, clearing, showing and budgeting are not. `/goal` takes no
-files. Any other
-prompt, such as `/goal pause the build`, sets that text as the objective.
+runs; pausing, clearing, showing and budgeting are not. Files attached to
+`/goal <objective>`, images among them, go with the prompt of the first turn;
+the other forms take no files. Any other prompt, such as `/goal pause the
+build`, sets that text as the objective.
 
 The goal is saved with the conversation. When a saved conversation with an
 active goal is opened again, the goal comes back paused, so that nothing runs
 until the reader says `/goal resume`.
 
-## Working out a goal with the agent
+## When the agent needs more
 
-`/guided-goal`, optionally followed by a rough idea, has the agent work the
-goal out with the reader before anything is built. In a turn under the reader's
-prompt, without changing files, the agent pins down five things, asking with
-the `ask` tool, at most six questions with an answer it recommends for each:
-
-1. what done means, as checks that pass or fail;
-2. the command or steps that verify it;
-3. how many attempts, or how much effort, is reasonable before stopping;
-4. what is in scope and what must not be touched;
-5. when to stop and ask instead of going on.
-
-It then sets the goal itself with the `goal` tool's `create`, laid out under
-the headings Objective, Success criteria, Verification, Boundaries and Stop
-conditions, with a budget only when the reader gave one, and ends the turn;
-crab starts the work from the next turn as for `/goal`. A goal that was active
-pauses while this happens. Only after `/guided-goal` may the agent create a
-goal; it is refused otherwise. Like setting, `/guided-goal` is refused while a
-turn runs.
-
-The verification the agent writes down is part of the objective: the agent is
-held to it by its prompts, and crab does not run it.
+When the objective is unclear, or the agent needs the reader's knowledge or a
+decision to go on, it asks with the `ask` tool, a few questions with an answer
+it recommends for each, and goes on with the answers. The first turn's prompt
+asks it to settle this way, before working, what done means, how to verify it,
+what is in scope and when to stop, where the objective and the project leave
+them open.
 
 ## How crab works toward it
 
@@ -114,8 +100,7 @@ held to it by its prompts, and crab does not run it.
 
 The main agent has the `goal` tool in every conversation, so that the tool
 list never changes when a goal is set. `status` reads the objective, its state
-and its budget; `create` sets the goal worked out after `/guided-goal`, and is
-refused otherwise; `block` with `reason` pauses it (see
+and its budget; `block` with `reason` pauses it (see
 [How it ends](#how-it-ends)); `complete` with `summary` ends it as achieved, and is refused
 when no goal is being worked toward, and once when a review rejects it (see
 [How it ends](#how-it-ends)). Subagents and scripts do not get it.

@@ -127,7 +127,7 @@ None of the three exists with the `memory` setting off or `OMC_MEMORY=0`.
 | `show`           | *Sometimes.* Puts a Mermaid diagram or a self-contained HTML prototype in front of the reader and goes on without waiting; given only to a client that set `exhibits` in `Open` | no   | yes  | [`Show`](../wire-protocol.md#show) |
 | `todo`           | Keeps the todo list the reader sees, sent to the client as `Plan`                              | no   | yes  | [troubleshooting](../troubleshooting.md) |
 | `set_title`      | *Sometimes.* Names the conversation; given only while it has no name                          | no   | yes  | [history](../concepts.md#history-saved-and-reopened-by-id) |
-| `goal`           | Reads the goal, sets the one worked out after `/guided-goal`, pauses it when blocked on the reader, or ends it as achieved; nothing else ends goal mode | no   | yes  | [goals](../goals.md) |
+| `goal`           | Reads the goal, pauses it when blocked on the reader, or ends it as achieved; nothing else ends goal mode | no   | yes  | [goals](../goals.md) |
 | `exit_plan_mode` | Hands the plan to the reader for approval and ends plan mode when approved, in the same context or a fresh one; saves every plan; refused outside it | no   | only | [plans](../concepts.md#plans) |
 | `skill`          | Loads a skill's instructions; listed even when there are no skills                             | no   | yes  | [skills](../extending/skills-and-agents.md#skills) |
 | `load_tools`     | *Sometimes.* Hands over the description and parameters of hidden tools so they can be called   | no   | yes  | [hidden tools](#hidden-tools) |

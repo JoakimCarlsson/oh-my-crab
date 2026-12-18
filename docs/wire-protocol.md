@@ -457,7 +457,7 @@ running.
 
 | Field     | Type           | Presence | Meaning                                                                                                     |
 | --------- | -------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
-| `text`    | string         | required | What the reader wrote. `/compact`, `/goal`, `/guided-goal`, `/retry`, `/fresh`, `/btw`, `/handoff` and `/<skill>` are understood here. |
+| `text`    | string         | required | What the reader wrote. `/compact`, `/goal`, `/retry`, `/fresh`, `/btw`, `/handoff` and `/<skill>` are understood here. |
 | `files`   | list of path   | required | Files attached, by path.                                                                                    |
 | `turn`    | string         | optional | The id the client knows the turn by; saved with the turn so the client can go back to before it.            |
 | `context` | string         | optional | Words the model is told before the reader's, which are not saved as what the reader wrote.                  |
@@ -483,10 +483,8 @@ with a few words on the goal, or on why the command cannot be done, then
 prompt sent between turns ends with `Finished`; sent while a turn runs, they
 are carried out at once, with no `Finished`, and one that cannot be done is
 answered with `Failed`. Setting and resuming are refused while a turn runs.
-
-`/guided-goal`, optionally followed by an idea, starts a turn under the `turn`
-id sent in which the agent asks the reader what the goal should be and then
-sets it, which sends a `Goal` event; it is refused while a turn runs.
+`files` go with `/goal <objective>`, into the first turn's prompt; the other
+forms take none.
 
 `/retry`, `/fresh`, `/btw <question>` and `/handoff [goal]` do what the
 commands `Retry`, `Fresh`, `Btw` and `Handoff` do; each takes no files. Sent

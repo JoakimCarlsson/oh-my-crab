@@ -19,9 +19,6 @@ pub(crate) const GOAL_FACT: &str = "goal";
 /// The command that sets, shows and changes the goal.
 pub(crate) const GOAL_COMMAND: &str = "goal";
 
-/// The command that has the agent ask the reader what the goal should be before it is set.
-pub(crate) const GUIDED_COMMAND: &str = "guided-goal";
-
 /// The name of the tool the agent ends the goal with.
 pub(crate) const GOAL_TOOL: &str = "goal";
 
@@ -76,8 +73,6 @@ struct Held {
     last: Option<u64>,
     /// How many turns crab started in a row made no tool calls, or the same calls with the same results as the turn before.
     stalls: u8,
-    /// Whether the reader asked the agent to set the goal with them, so that the agent may create it.
-    interviewing: bool,
     /// What the reviewer objected to when it refused the agent's first completion of the goal; once set, the next completion is not reviewed.
     objections: Option<String>,
 }
@@ -133,37 +128,6 @@ impl Goals {
             };
             goal
         })
-    }
-
-    /// Lets the agent create the goal, since the reader asked it to work the goal out with them; a goal that was active pauses meanwhile, so no turn toward it starts while they talk. The goal as it now stands when it paused.
-    pub(crate) fn begin_interview(&self) -> Option<Goal> {
-        self.with(|held| {
-            held.interviewing = true;
-            held.continuing = false;
-            held.last = None;
-            held.stalls = 0;
-            let goal = held
-                .goal
-                .as_mut()
-                .filter(|goal| goal.state == GoalState::Active)?;
-            goal.state = GoalState::Paused;
-            goal.note = Some("a new goal is being worked out with the reader".to_owned());
-            Some(goal.clone())
-        })
-    }
-
-    /// Sets `objective` as the goal the agent worked out with the reader, with `budget` when one is given, in place of any goal there was.
-    ///
-    /// # Errors
-    ///
-    /// Says so when the reader did not ask the agent to set the goal with `/guided-goal`.
-    pub(crate) fn create(&self, objective: &str, budget: Option<u64>) -> Result<Goal, String> {
-        if !self.with(|held| held.interviewing) {
-            return Err(format!(
-                "only the reader sets a goal, with /goal, unless they asked you to work it out with them through /{GUIDED_COMMAND}"
-            ));
-        }
-        Ok(self.set(objective, budget))
     }
 
     /// Pauses the goal for `note`, when it is active; the goal as it now stands, or nothing when it was not active.
@@ -429,7 +393,7 @@ pub(crate) fn described(goal: &Goal) -> String {
 /// The reminder of `goal` a turn's prompt starts with.
 fn reminder(goal: &Goal) -> String {
     format!(
-        "<goal>\nGoal mode is on. The objective: {}\n{}. Keep working until the whole objective is achieved: never redefine success as a smaller, easier or already-done part of it, and treat a part you have no current evidence for as not done. Do not end a turn to report progress or to ask whether to go on: keep making tool calls; the conversation is compacted as it fills, so context is never a reason to stop. Once you have checked with real evidence, as wide as the claim, that it is achieved, call the `goal` tool with `complete` and a summary of that evidence. When the next step needs something only the reader can give, call `goal` with `block` and a `reason` instead of asking or waiting.\n</goal>",
+        "<goal>\nGoal mode is on. The objective: {}\n{}. Keep working until the whole objective is achieved: never redefine success as a smaller, easier or already-done part of it, and treat a part you have no current evidence for as not done. Do not end a turn to report progress or to ask whether to go on: keep making tool calls; the conversation is compacted as it fills, so context is never a reason to stop. Once you have checked with real evidence, as wide as the claim, that it is achieved, call the `goal` tool with `complete` and a summary of that evidence. When the objective is ambiguous, or you need the reader's knowledge or a decision to go on, ask them with the `ask` tool, at most a few questions, each with the answer you recommend, then go on with their answers. When the next step needs something only the reader can give that a question cannot, such as a secret, an account or hardware, call `goal` with `block` and a `reason`.\n</goal>",
         goal.objective,
         usage(goal)
     )
@@ -443,29 +407,17 @@ pub(crate) fn turn_id() -> String {
     format!("goal-{now}")
 }
 
-/// The prompt of the turn in which the agent works out the goal with the reader, starting from their `idea`.
-pub(crate) fn interview(idea: &str) -> String {
-    let idea = if idea.is_empty() {
-        "none given yet; start by asking what they want done"
-    } else {
-        idea
-    };
-    format!(
-        "Help me set a goal for you to work toward across turns. My starting idea: {idea}\n\nDo not start the work yet and change no files. First pin down five things with me:\n1. What done means, as checks that either pass or fail.\n2. The command or steps that verify it.\n3. How many attempts, or how much effort, is reasonable before stopping.\n4. What is in scope, and what must not be touched.\n5. When to stop and ask me instead of going on.\n\nRead the project first where that lets you ask better questions. Ask with the `ask` tool, at most six questions in all, each with the answer you recommend, and skip what my idea already settles. Once all five are settled, call the `goal` tool with `create`, a `budget` in tokens only when I gave one, and an `objective` laid out as:\n\n## Objective\n## Success criteria\n## Verification\n## Boundaries\n## Stop conditions\n\nThen end the turn; goal mode starts the work from the next one."
-    )
-}
-
 /// The prompt crab starts the first turn toward `objective` with.
 pub(crate) fn opening(objective: &str) -> String {
     format!(
-        "Work toward this goal until it is fully achieved: {objective}\n\nWork through every step without stopping to report. When it is achieved and you have checked it, call the `goal` tool with `complete` and a summary of the evidence."
+        "Work toward this goal until it is fully achieved: {objective}\n\nWhen what done means, how to verify it, what is in scope or when to stop is unclear and the project cannot settle it, first ask me with the `ask` tool, at most a few questions, each with the answer you recommend; skip what the objective already settles. Then work through every step without stopping to report. When it is achieved and you have checked it, call the `goal` tool with `complete` and a summary of the evidence."
     )
 }
 
 /// The prompt of a turn crab starts itself to keep working toward `goal`.
 pub(crate) fn continuation(goal: &Goal) -> String {
     format!(
-        "Keep working toward the goal: {}\n\nBefore anything else, audit where it stands, in your thinking rather than in text:\n1. Work out what done means for the objective, concretely.\n2. Check the current state against it with real evidence: run the tests, builds or commands that show it, rather than trusting what earlier turns said.\n3. Note what is still missing or failing.\n4. When nothing is missing and you checked it in this turn, call `goal` with `complete` and a summary of the evidence.\n5. Otherwise take the next concrete step and carry it out, then the one after it; do not stop to report or to ask whether to go on.\n6. Only when you are blocked on something only the reader can give, call `goal` with `block` and a `reason` naming exactly what.\n\n{}.",
+        "Keep working toward the goal: {}\n\nBefore anything else, audit where it stands, in your thinking rather than in text:\n1. Work out what done means for the objective, concretely.\n2. Check the current state against it with real evidence: run the tests, builds or commands that show it, rather than trusting what earlier turns said.\n3. Note what is still missing or failing.\n4. When nothing is missing and you checked it in this turn, call `goal` with `complete` and a summary of the evidence.\n5. Otherwise take the next concrete step and carry it out, then the one after it; do not stop to report or to ask whether to go on.\n6. When you need the reader's knowledge or a decision to go on, ask them with the `ask` tool and go on with the answers; only when you are blocked on something a question cannot get, call `goal` with `block` and a `reason` naming exactly what.\n\n{}.",
         goal.objective,
         usage(goal)
     )
@@ -540,8 +492,6 @@ pub(crate) fn tokens(text: &str) -> Option<u64> {
 pub(crate) enum Asked {
     /// Show it.
     Show,
-    /// Have the agent ask the reader what the goal should be, starting from this idea, and then set it.
-    Guide(String),
     /// Set this objective, with this budget when one was given.
     Set(String, Option<u64>),
     /// Pause it.
@@ -563,9 +513,6 @@ pub(crate) fn request(text: &str) -> Option<Result<Asked, String>> {
     let rest = text.trim().strip_prefix('/')?;
     let (name, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
     let rest = rest.trim();
-    if name == GUIDED_COMMAND {
-        return Some(Ok(Asked::Guide(rest.to_owned())));
-    }
     if name != GOAL_COMMAND {
         return None;
     }
@@ -651,7 +598,7 @@ pub(crate) struct GoalTool {
 }
 
 /// What the `goal` tool says it does.
-const GOAL_DESCRIPTION: &str = "Read, create, pause or end the goal the reader set with /goal. While goal mode is on, crab keeps starting turns toward the goal; only `complete` ends it.\n- `status`: the objective, how it stands and how much of its token budget is used.\n- `create` with `objective`, and `budget` when the reader gave one: sets the goal you worked out with the reader; only after they asked for it with /guided-goal.\n- `block` with `reason`: pauses goal mode because the next step needs something only the reader can give, such as a secret, an account, a decision or hardware; `reason` names exactly what. Never call it for something you can find, build or work around yourself.\n- `complete` with `summary`: the objective is fully achieved and you checked it with real evidence in this conversation, such as tests or builds you ran; the summary gives that evidence. Never call it to stop early, for a smaller version of the objective, or because the budget ran out.";
+const GOAL_DESCRIPTION: &str = "Read, pause or end the goal the reader set with /goal. While goal mode is on, crab keeps starting turns toward the goal; only `complete` ends it.\n- `status`: the objective, how it stands and how much of its token budget is used.\n- `block` with `reason`: pauses goal mode because the next step needs something only the reader can give and a question with `ask` cannot get, such as a secret, an account or hardware; `reason` names exactly what. Never call it for something you can find, build or work around yourself.\n- `complete` with `summary`: the objective is fully achieved and you checked it with real evidence in this conversation, such as tests or builds you ran; the summary gives that evidence. Never call it to stop early, for a smaller version of the objective, or because the budget ran out.";
 
 #[async_trait]
 impl Tool for GoalTool {
@@ -670,9 +617,7 @@ impl Tool for GoalTool {
         json!({
             "type": "object",
             "properties": {
-                "op": { "type": "string", "enum": ["status", "create", "block", "complete"] },
-                "objective": { "type": "string", "description": "For `create`: the goal, laid out with Objective, Success criteria, Verification, Boundaries and Stop conditions." },
-                "budget": { "type": "integer", "description": "For `create`: the most tokens the goal may use, when the reader gave a budget." },
+                "op": { "type": "string", "enum": ["status", "block", "complete"] },
                 "reason": { "type": "string", "description": "For `block`: exactly what only the reader can give." },
                 "summary": { "type": "string", "description": "For `complete`: what was achieved and the evidence that it was." },
             },
@@ -690,7 +635,6 @@ impl Tool for GoalTool {
         match args["op"].as_str() {
             Some("complete") => "complete the goal".to_owned(),
             Some("block") => "pause the goal: blocked".to_owned(),
-            Some("create") => "set the goal".to_owned(),
             _ => "read the goal".to_owned(),
         }
     }
@@ -708,21 +652,6 @@ impl Tool for GoalTool {
                     ToolError::Failed("no goal is set; the reader sets one with /goal".to_owned())
                 })?;
                 Ok(ToolOutput::new(described(&goal)))
-            }
-            Some("create") => {
-                let objective = args["objective"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|objective| !objective.is_empty())
-                    .ok_or_else(|| ToolError::Failed("`create` needs an `objective`".to_owned()))?;
-                let goal = goals
-                    .create(objective, args["budget"].as_u64())
-                    .map_err(ToolError::Failed)?;
-                self.shared.announce_goal(&goal);
-                Ok(ToolOutput::new(format!(
-                    "The goal is set and goal mode is on. {}. End this turn now; the work starts in the next one.",
-                    usage(&goal)
-                )))
             }
             Some("block") => {
                 let reason = args["reason"]
@@ -768,7 +697,7 @@ impl Tool for GoalTool {
                 )))
             }
             other => Err(ToolError::Failed(format!(
-                "`op` is status, create, block or complete, not {}",
+                "`op` is status, block or complete, not {}",
                 other.unwrap_or("missing")
             ))),
         }
