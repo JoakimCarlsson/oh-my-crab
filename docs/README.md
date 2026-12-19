@@ -35,6 +35,7 @@
 - [Long conversations](long-conversations.md): pruning, compaction, recall and
   the prompt cache.
 - [Memory](memory.md).
+- [Traces](trace.md).
 - [Goals](goals.md): `/goal`, which keeps the agent working across turns until
   an objective is done.
 

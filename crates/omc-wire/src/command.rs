@@ -163,6 +163,16 @@ pub enum Command {
         #[serde(default)]
         paths: Vec<String>,
     },
+    /// Says what the reader thought of the reply to the turn `turn`, kept in the conversation's trace so how well crab works can be learned from; nothing is said back.
+    Rate {
+        /// The id the client gave the turn when it prompted.
+        turn: String,
+        /// Whether the reply was good.
+        good: bool,
+        /// What the reader said about it, when anything.
+        #[serde(default)]
+        note: Option<String>,
+    },
     /// Ends the conversation and the harness.
     Close,
     /// Takes the last reply back out of the conversation and answers the reader's last prompt again: the conversation is cut back to before that prompt, the client is told the turns left with a [`crate::Event::Resumed`], and a turn starts with the prompt as the reader wrote it, under the id it was saved with. The same as the prompt `/retry`. Fails with a [`crate::Event::Failed`] while a turn is running or when the conversation has no prompt to answer again.

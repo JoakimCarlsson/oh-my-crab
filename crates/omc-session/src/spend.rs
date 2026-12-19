@@ -228,6 +228,10 @@ pub(crate) struct Priced {
     retention: Retention,
     /// Whether its cached requests are those of the main loop.
     main: bool,
+    /// The provider that serves it.
+    provider: Provider,
+    /// The model's id as its provider knows it.
+    id: String,
 }
 
 impl Priced {
@@ -257,7 +261,75 @@ impl Priced {
             },
             shared,
             main,
+            provider,
+            id: id.to_owned(),
         }
+    }
+
+    /// Writes one request, sent at `start` for `purpose`, to the conversation's trace as a `chat`
+    /// span: its model and provider, the tokens and cost it was billed, how it ended, what the
+    /// model wrote, thought and asked to run in `reply`, or the error it failed with.
+    fn traced<T>(
+        &self,
+        start: u64,
+        purpose: &str,
+        answered: &Result<T, ProviderError>,
+        tokens: Option<Tokens>,
+        reply: Option<&Reply>,
+    ) {
+        let stop = reply.map(|reply| reply.stop);
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("gen_ai.operation.name".into(), "chat".into());
+        attributes.insert("gen_ai.provider.name".into(), self.provider.def().id.into());
+        attributes.insert("gen_ai.request.model".into(), self.id.clone().into());
+        attributes.insert("crab.request.purpose".into(), purpose.into());
+        if let Some(tokens) = tokens {
+            attributes.insert("gen_ai.usage.input_tokens".into(), tokens.input.into());
+            attributes.insert("gen_ai.usage.output_tokens".into(), tokens.output.into());
+            attributes.insert(
+                "crab.usage.cache_read_tokens".into(),
+                tokens.cache_read.into(),
+            );
+            attributes.insert(
+                "crab.usage.cache_write_tokens".into(),
+                tokens.cache_write.into(),
+            );
+            if let Some(pricing) = &self.pricing {
+                attributes.insert(
+                    "crab.cost.usd".into(),
+                    pricing.cost(&tokens, self.retention).into(),
+                );
+            }
+        }
+        if let Some(stop) = stop {
+            let reason = if stop.is_finished() { "stop" } else { "length" };
+            attributes.insert(
+                "gen_ai.response.finish_reasons".into(),
+                serde_json::json!([reason]),
+            );
+        }
+        if let Some(reply) = reply {
+            omc_trace::kept_text(&mut attributes, "crab.reply.text", &reply.text);
+            omc_trace::kept_text(&mut attributes, "crab.reply.thinking", &reply.thinking);
+            if !reply.tool_calls.is_empty() {
+                attributes.insert(
+                    "crab.reply.tool_calls".into(),
+                    reply
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.name.clone())
+                        .collect::<Vec<_>>()
+                        .into(),
+                );
+            }
+        }
+        let error = answered.as_ref().err().map(ToString::to_string);
+        self.shared.trace.record(
+            &format!("chat {}", self.id),
+            start,
+            attributes,
+            error.as_deref().map(|message| ("provider_error", message)),
+        );
     }
 
     /// Charges the conversation for `tokens`, when the provider said what a request was billed, and the subagent run the request was made for, when it was made for one, at the same prices; `main` says it was a request of the main loop.
@@ -282,31 +354,44 @@ impl Priced {
 
 #[async_trait]
 impl ChatModel for Priced {
-    /// Sends `request` and charges what it cost.
+    /// Sends `request`, measured as [`crate::measure::chat`] describes, charges what it cost and writes it to the trace.
     async fn complete(
         &self,
         request: Request<'_>,
         sink: &mut dyn Sink,
     ) -> Result<Reply, ProviderError> {
-        let reply = self.inner.complete(request, sink).await?;
+        let start = omc_trace::now_nanos();
+        let answered =
+            crate::measure::chat(self.provider, &self.id, self.inner.complete(request, sink)).await;
+        let tokens = answered.as_ref().ok().and_then(|reply| reply.tokens);
+        self.traced(start, "turn", &answered, tokens, answered.as_ref().ok());
+        let reply = answered?;
         self.charge(reply.tokens, self.main);
         Ok(reply)
     }
 
-    /// Sends `request` without writing to the cache, and charges what it cost; it is no request of the main loop, since the next one does not read what it sent.
+    /// Sends `request` without writing to the cache, charges what it cost and writes it to the trace; it is no request of the main loop, since the next one does not read what it sent.
     async fn complete_uncached(
         &self,
         request: Request<'_>,
         sink: &mut dyn Sink,
     ) -> Result<Reply, ProviderError> {
-        let reply = self.inner.complete_uncached(request, sink).await?;
+        let start = omc_trace::now_nanos();
+        let answered = self.inner.complete_uncached(request, sink).await;
+        let tokens = answered.as_ref().ok().and_then(|reply| reply.tokens);
+        self.traced(start, "aside", &answered, tokens, answered.as_ref().ok());
+        let reply = answered?;
         self.charge(reply.tokens, false);
         Ok(reply)
     }
 
-    /// Warms `request` with the wrapped model and charges what that cost.
+    /// Warms `request` with the wrapped model, charges what that cost and writes it to the trace.
     async fn warm(&self, request: Request<'_>) -> Result<Option<Tokens>, ProviderError> {
-        let tokens = self.inner.warm(request).await?;
+        let start = omc_trace::now_nanos();
+        let answered = self.inner.warm(request).await;
+        let tokens = answered.as_ref().ok().copied().flatten();
+        self.traced(start, "warm", &answered, tokens, None);
+        let tokens = answered?;
         self.charge(tokens, false);
         Ok(tokens)
     }

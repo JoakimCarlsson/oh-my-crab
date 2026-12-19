@@ -461,6 +461,9 @@ impl Turn {
             self.shared.languages.clone(),
             self.locations.directory.clone(),
         )));
+        links.push(Arc::new(crate::traced::Traced::new(
+            self.shared.trace.clone(),
+        )));
         let checks = Chained::of(links);
         let layers = self.shared.slot_layers();
         let picker = Arc::new(SessionPicker {

@@ -314,7 +314,13 @@ impl Session {
             Command::Changes { turn } => self.changes(turn),
             Command::Restore { turn } => self.restore(turn),
             Command::Undo { turn, paths } => self.undo(turn, &paths),
-            Command::Retry => self.carry_out(restart::Asked::Retry, &[], false),
+            Command::Rate { turn, good, note } => {
+                self.shared.trace.feedback(&turn, good, note.as_deref());
+            }
+            Command::Retry => {
+                self.shared.trace.outcome_of_last("retried");
+                self.carry_out(restart::Asked::Retry, &[], false)
+            }
             Command::Fresh => self.carry_out(restart::Asked::Fresh, &[], false),
             Command::Resume => self.resume(),
             Command::Btw { question } => {
@@ -929,6 +935,15 @@ impl Session {
             .clear();
         self.turns += 1;
         let number = self.turns;
+        let label = mark
+            .as_ref()
+            .map_or_else(|| format!("turn-{number}"), |mark| mark.id.clone());
+        let context = self.turn_context(open, &model);
+        self.shared.trace.begin_turn(
+            &label,
+            mark.as_ref().map_or("", |mark| mark.text.as_str()),
+            context,
+        );
         self.resets_at_start = self.shared.notebook.resets();
         let turn = Turn {
             provider: open.provider,
@@ -955,6 +970,54 @@ impl Session {
             let _ = ended.send((number, how));
         });
         self.running = Some((number, task.abort_handle()));
+    }
+
+    /// What runs a turn of the conversation `open` with the model `model`, as its span keeps it:
+    /// crab's version, the provider and model, the mode, the effort, how far prompts are planned
+    /// across models, and the project's folder.
+    fn turn_context(&self, open: &Open, model: &str) -> serde_json::Map<String, serde_json::Value> {
+        let mut context = serde_json::Map::new();
+        context.insert("crab.version".into(), env!("CARGO_PKG_VERSION").into());
+        context.insert("gen_ai.provider.name".into(), open.provider.def().id.into());
+        context.insert("gen_ai.request.model".into(), model.into());
+        context.insert("crab.mode".into(), self.shared.mode().value().into());
+        if let Some(effort) = self.shared.effort_now() {
+            context.insert(
+                "crab.effort".into(),
+                format!("{effort:?}").to_lowercase().into(),
+            );
+        }
+        context.insert(
+            "crab.fusion".into(),
+            format!("{:?}", self.shared.fusion()).to_lowercase().into(),
+        );
+        context.insert(
+            "crab.project".into(),
+            open.locations
+                .directory
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+        );
+        context.insert(
+            "crab.instructions".into(),
+            open.discovered
+                .instructions
+                .iter()
+                .map(|instruction| instruction.path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        context.insert(
+            "crab.skills".into(),
+            open.discovered
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        context
     }
 
     /// Keeps the files as they are before a turn doing `job` starts, when it is a prompt the client described as `mark`, the conversation works in a git repository and the setting is on; the job is returned with word of files put back since the last turn put before its prompt.
@@ -1008,6 +1071,7 @@ impl Session {
                 self.put_back = Some(
                     "The reader put the files back as they were before an earlier turn of this conversation. Your conversation has not gone back with them, so read a file again before relying on what it held.\n\n".to_owned(),
                 );
+                self.shared.trace.outcome(&turn, "restored");
                 self.say(Event::Restored { turn, files });
             }
             Err(reason) => self.say(Event::Failed(format!(
@@ -1029,6 +1093,7 @@ impl Session {
                         files.join(", ")
                     ));
                 }
+                self.shared.trace.outcome(&turn, "undone");
                 self.say(Event::Undone { turn, files });
             }
             Err(reason) => self.say(Event::Failed(format!(
@@ -1123,6 +1188,14 @@ impl Session {
             return;
         }
         self.running = None;
+        self.shared.trace.end_turn(match &how {
+            Ended::Done(_) => omc_trace::Ending::Done,
+            Ended::HandedOff(_) => omc_trace::Ending::HandedOff,
+            Ended::SignedOut(_) => omc_trace::Ending::SignedOut,
+            Ended::Unanswered(reason, _) => omc_trace::Ending::Unanswered(reason.clone()),
+            Ended::Failed(reason) => omc_trace::Ending::Failed(reason.clone()),
+            Ended::Crashed(reason) => omc_trace::Ending::Crashed(reason.clone()),
+        });
         self.keep_after();
         match how {
             Ended::Done(history) => {
@@ -1418,6 +1491,7 @@ impl Session {
 
     /// Settles the saved history after the turn was stopped or crashed, keeping every step the turn finished, the prompt and the reply as far as it was written, marked as stopped, recording turns cut off whole as lost for `reason`, and stops warming its last request, which the next one will not start with.
     fn forget_turn(&mut self, reason: &str) {
+        self.shared.trace.end_turn(omc_trace::Ending::Cancelled);
         self.shared.warmer.stop();
         self.shared.checkpoint.clear();
         self.keep_fresh_window();
