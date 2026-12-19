@@ -91,6 +91,7 @@ This installs `crab` under `~/.local/bin`. Set `PREFIX` to install elsewhere.
 crab providers                 # which providers exist and how each signs in
 crab exec "What does this project do?"   # one prompt in, the answer out
 crab serve                     # hold a conversation over standard input and output
+crab acp                       # act as an Agent Client Protocol agent for an editor
 ```
 
 A client of `crab serve` sends `Open`, then `Prompt`, and reads events until
@@ -109,7 +110,8 @@ first conversation.
 The full documentation is in [docs/](docs/README.md):
 
 - [Getting started](docs/getting-started.md) and [concepts](docs/concepts.md)
-- [Commands](docs/usage.md) and the [wire protocol](docs/wire-protocol.md)
+- [Commands](docs/usage.md), the [wire protocol](docs/wire-protocol.md) and
+  [`crab acp`](docs/acp.md), the Agent Client Protocol agent
 - [Tools](docs/tools/README.md)
 - [Models, slots and Fusion](docs/models-and-slots.md) and the
   [benchmark](docs/benchmark.md)

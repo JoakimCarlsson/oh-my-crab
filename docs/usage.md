@@ -3,6 +3,7 @@
 ```text
 crab serve                      hold a conversation over standard input and output
 crab exec [options] [prompt]    run one prompt with nobody asked and print the answer
+crab acp [options]              act as an Agent Client Protocol agent on standard input and output
 crab lsp-daemon                 run the language server daemon the user's conversations share
 crab tools                      print the tools the agent can have, as a JSON list
 crab providers                  print the providers, as a JSON list of id, name and sign-in
@@ -43,6 +44,12 @@ one prints it as an error.
   list prices with subagents included, left out when no model's prices are
   known. It exits 1 when the turn fails. For scripts, CI and
   sandboxes: `crab exec --provider openrouter --model anthropic/claude-sonnet-4.5 --json "fix the failing test"`.
+- **`acp [--provider <id>] [--model <id>] [--yolo]`** makes crab an agent of
+  the Agent Client Protocol, so an editor that speaks it can drive crab: JSON-RPC
+  messages, one per line, on standard input and output, until standard input
+  ends. It holds any number of sessions, asks the client before tools that
+  change things run unless `--yolo` is given, and signs in as for `serve`.
+  [Agent Client Protocol](acp.md) lists the methods and how crab's events map.
 - **`lsp-daemon`** runs the user's
   [language server daemon](language-services.md#sharing-servers-between-conversations),
   which `serve` and `exec` start themselves when it is not running, so it is

@@ -11,6 +11,8 @@
 - [Commands](usage.md): the `crab` subcommands.
 - [Wire protocol](wire-protocol.md): every command and event a client sends and
   receives.
+- [Agent Client Protocol](acp.md): `crab acp`, crab as an agent for editors
+  and other clients that speak ACP.
 - [Configuration](configuration.md): every environment variable, file and
   setting.
 - [Models and slots](models-and-slots.md): which model does what, `@slot`
