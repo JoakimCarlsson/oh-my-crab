@@ -36,6 +36,7 @@ Every text file is checked out with LF line endings on every system, as
 | `omc-dap`       | The `debug` tool and its debug adapters.                                          |
 | `omc-script`    | The `script` tool and its QuickJS sandbox.                                        |
 | `omc-diagnostics` | The crash log, bug report zips and, with the `otlp` feature, OpenTelemetry export. |
+| `omc-audit`     | Dependency audits: reads a project's lockfiles, checks the pinned versions against the OSV vulnerability database and the registries, and keeps a folder audited as its lockfiles change. |
 
 pandemonium depends on `omc-session`, `omc-wire` and `omc-context` by relative
 path, so a change to their public API must build there too.

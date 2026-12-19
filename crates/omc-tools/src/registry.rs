@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use crate::coerce::{coerce, prepare};
 use crate::tools::{
-    AstEdit, AstGrep, Bash, Edit, Eval, GitHub, Glob, Grep, LOAD_TOOLS, LoadTools, Lsp, Read,
-    WebSearch, Write,
+    AstEdit, AstGrep, Bash, DependencyAudit, Edit, Eval, GitHub, Glob, Grep, LOAD_TOOLS, LoadTools,
+    Lsp, Read, WebSearch, Write,
 };
 use crate::{Deferral, Jobs, Languages, Sandbox, Tool, ToolError, ToolOutput};
 
@@ -77,6 +77,7 @@ impl Registry {
         registry.register(Eval::new(sandbox.clone()));
         registry.register(Lsp::new(sandbox.clone(), languages.clone()));
         registry.register(GitHub::new(&sandbox));
+        registry.register(DependencyAudit::new(sandbox.clone()));
         registry.register(Write::with_languages(sandbox, languages));
         registry.register(WebSearch::new());
         registry
@@ -324,6 +325,7 @@ mod tests {
             registry.read_only().names(),
             vec![
                 "ast_grep",
+                "dependency_audit",
                 "github",
                 "glob",
                 "grep",
@@ -334,7 +336,7 @@ mod tests {
         );
         assert!(registry.read_only().get("lsp").unwrap().read_only());
         assert!(!registry.get("lsp").unwrap().read_only());
-        assert_eq!(registry.names().len(), 12);
+        assert_eq!(registry.names().len(), 13);
     }
 
     /// The tools that only look are shared and the ones that change things exclusive; `lsp` is shared except for the actions that write files.
