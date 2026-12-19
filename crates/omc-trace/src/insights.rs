@@ -432,7 +432,7 @@ pub fn analyse(conversations: &[Conversation<'_>]) -> Report {
             if kind == "execute"
                 && let Some(key) = command_key(call.target)
             {
-                if is_test(&key) {
+                if is_test(&key) || span.text("crab.tool.purpose") == Some("test") {
                     report.test_runs += 1;
                     report.test_failures += u32::from(failed);
                 }

@@ -69,7 +69,9 @@ impl Tally {
                         self.failed_edits += 1;
                     }
                 }
-                if tool == "bash" && runs_tests(target) {
+                if tool == "bash"
+                    && (text("crab.tool.purpose") == Some("test") || runs_tests(target))
+                {
                     self.tests += 1;
                     self.last_test_passed = Some(
                         attributes

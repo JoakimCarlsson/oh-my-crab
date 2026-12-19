@@ -138,10 +138,17 @@ impl Hooks for Traced {
         if let Some(code) = exit {
             attributes.insert("crab.tool.exit_code".into(), json!(code));
         }
-        let testing = call.name == "bash"
+        let declared = call.name == "bash" && arguments.get("tests") == Some(&json!(true));
+        let guessed = !declared
+            && call.name == "bash"
             && target(&call.name, arguments).is_some_and(|command| omc_trace::runs_tests(&command));
-        let tests_failed = testing && omc_trace::tests_failed_in(output);
-        if testing {
+        let tests_failed = guessed && omc_trace::tests_failed_in(output);
+        if declared || guessed {
+            attributes.insert("crab.tool.purpose".into(), json!("test"));
+            attributes.insert(
+                "crab.tool.tests_detected".into(),
+                json!(if declared { "declared" } else { "guessed" }),
+            );
             attributes.insert(
                 "crab.tool.tests_passed".into(),
                 json!(!tests_failed && exit.is_none_or(|code| code == 0)),
