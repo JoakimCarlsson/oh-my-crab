@@ -214,6 +214,7 @@ fn render(at: usize, message: &Message) -> String {
     match message {
         Message::User(text) => format!("#{at} user:\n{text}"),
         Message::Images(images) => format!("#{at} user attached {} image(s)", images.len()),
+        Message::Audio(audio) => format!("#{at} user attached {} audio clip(s)", audio.len()),
         Message::Assistant(reply) => {
             let mut out = format!("#{at} assistant:");
             if !reply.text.is_empty() {

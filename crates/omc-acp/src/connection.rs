@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+use super::client::Capabilities;
 use super::rpc::{self, RpcError};
 
 /// What a request crab sent is answered with.
-type Answer = Result<Value, RpcError>;
+pub(super) type Answer = Result<Value, RpcError>;
 
 /// Writes messages to the client and matches the client's answers to the requests that await them.
 #[derive(Debug, Default)]
@@ -21,9 +22,38 @@ pub(super) struct Connection {
     pending: Mutex<HashMap<u64, oneshot::Sender<Answer>>>,
     /// The id the next request is sent under.
     next: AtomicU64,
+    /// What the client said it can do when it initialized the connection.
+    client: Mutex<Capabilities>,
+}
+
+/// Somebody crab sends requests to and waits for the answers of.
+pub(super) trait Peer: Send + Sync + 'static {
+    /// Sends the request `method` with `params` and waits for its answer: the result, or the error the peer answered with.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the peer's own error, or when the peer is gone before it answers.
+    fn ask(&self, method: &str, params: Value) -> impl Future<Output = Answer> + Send;
+}
+
+impl Peer for Connection {
+    /// Sends the client the request `method` with `params` and waits for its answer.
+    fn ask(&self, method: &str, params: Value) -> impl Future<Output = Answer> + Send {
+        Connection::ask(self, method, params)
+    }
 }
 
 impl Connection {
+    /// What the client said it can do: nothing it did not say.
+    pub(super) fn client(&self) -> Capabilities {
+        *self.client.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps what the client said it can do.
+    pub(super) fn set_client(&self, capabilities: Capabilities) {
+        *self.client.lock().unwrap_or_else(PoisonError::into_inner) = capabilities;
+    }
+
     /// Writes `message` to standard output as one line, which nothing else ever writes to; a write that fails is reported on standard error, since a client that cannot be written to cannot be told about it.
     pub(super) fn send(&self, message: &Value) {
         let mut line = message.to_string();

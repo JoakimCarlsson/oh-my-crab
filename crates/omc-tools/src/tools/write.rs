@@ -4,7 +4,6 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::atomic::write_atomic;
 use super::snapshot::tag;
 use super::{generated, lookalike};
 use crate::language::{Languages, Written, settle};
@@ -105,7 +104,7 @@ impl Tool for Write {
         )
     }
 
-    /// Writes the file on a blocking thread, then has the language service format it and say what is wrong with it.
+    /// Prepares the write on a blocking thread, writes the file, then has the language service format it and say what is wrong with it.
     async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let args: Args = parse_args(args)?;
         let path = self.sandbox.resolve(&args.path)?;
@@ -118,11 +117,17 @@ impl Tool for Write {
         let sandbox = self.sandbox.clone();
         let mut text = tokio::task::spawn_blocking(move || {
             check(&sandbox, &path, &args)?;
-            write(&path, &args)
+            prepare(&sandbox, &path, &args)
         })
         .await
         .map_err(|e| ToolError::Failed(e.to_string()))??;
-        let diagnostics = settle(&self.languages, std::slice::from_mut(&mut file)).await;
+        self.sandbox.store(&file.path, &file.text).await?;
+        let diagnostics = settle(
+            &self.sandbox,
+            &self.languages,
+            std::slice::from_mut(&mut file),
+        )
+        .await;
         self.sandbox
             .note_shown(&file.path, &tag(file.text.as_bytes()));
         if file.formatted {
@@ -165,13 +170,15 @@ fn check(sandbox: &Sandbox, path: &std::path::Path, args: &Args) -> Result<(), T
     )))
 }
 
-/// Writes `args.content` to `path`, creating missing parent directories.
+/// Prepares the write of `args.content` to `path`, creating missing parent
+/// directories on the disk unless the client writes the file, and returns the
+/// report of the write.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError::Failed`] when `path` is a directory and
-/// [`ToolError::Io`] when the write fails.
-fn write(path: &std::path::Path, args: &Args) -> Result<String, ToolError> {
+/// [`ToolError::Io`] when the folders cannot be made.
+fn prepare(sandbox: &Sandbox, path: &std::path::Path, args: &Args) -> Result<String, ToolError> {
     if path.is_dir() {
         return Err(ToolError::Failed(format!(
             "{} is a directory, not a file",
@@ -179,10 +186,11 @@ fn write(path: &std::path::Path, args: &Args) -> Result<String, ToolError> {
         )));
     }
     let existed = path.exists();
-    if let Some(parent) = path.parent() {
+    if !sandbox.serves_files()
+        && let Some(parent) = path.parent()
+    {
         std::fs::create_dir_all(parent)?;
     }
-    write_atomic(path, args.content.as_bytes())?;
     let verb = if existed { "Overwrote" } else { "Created" };
     Ok(format!(
         "{verb} {} ({} bytes)",

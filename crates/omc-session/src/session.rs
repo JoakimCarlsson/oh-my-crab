@@ -270,7 +270,7 @@ impl Session {
                     .filter_map(|file| file.file_name())
                     .map(|name| name.to_string_lossy().into_owned())
                     .collect();
-                let (composed, images) = compose(&text, &files);
+                let (composed, images) = compose(&text, &files, self.shared.plays_audio());
                 let told = format!("{}{composed}", context.unwrap_or_default());
                 self.prompt(told, images, turn, text, names);
             }
@@ -305,6 +305,12 @@ impl Session {
             Command::Login { provider } => self.login(&provider),
             Command::Language { ticket, answer } => {
                 self.shared.client_languages.answer(ticket, answer);
+            }
+            Command::File { ticket, answer } => {
+                self.shared.client_files.answer(ticket, answer);
+            }
+            Command::Terminal { ticket, answer } => {
+                self.shared.client_terminals.answer(ticket, answer);
             }
             Command::Trust { ticket, verdict } => {
                 self.trust(ticket, verdict);
@@ -406,6 +412,8 @@ impl Session {
             languages,
             navigation,
             exhibits,
+            files,
+            terminals,
         } = opening;
         let provider = provider.as_str();
         self.shared.set_home(home);
@@ -445,10 +453,16 @@ impl Session {
         let spill = spill_for(conversation.as_deref());
         let own_languages = self.shared.given_languages.is_none() && !languages;
         let isolation = isolation_for(&directory, &spill, conversation.as_deref(), own_languages);
-        let sandbox = match Sandbox::new(&directory) {
+        let mut sandbox = match Sandbox::new(&directory) {
             Ok(sandbox) => sandbox.with_spill(spill.clone()),
             Err(error) => return self.say(Event::Failed(error.to_string())),
         };
+        if files {
+            sandbox = sandbox.with_files(self.shared.client_files.clone());
+        }
+        if terminals {
+            sandbox = sandbox.with_terminals(self.shared.client_terminals.clone());
+        }
         let mut registry = Registry::builtin_for(
             sandbox.clone(),
             Some(self.shared.jobs.clone()),
@@ -885,7 +899,7 @@ impl Session {
     fn prompt(
         &mut self,
         told: String,
-        images: Vec<omc_providers::Image>,
+        images: omc_providers::Attachments,
         turn: Option<String>,
         text: String,
         files: Vec<String>,
@@ -1276,7 +1290,7 @@ impl Session {
             text: prompt.clone(),
             files: Vec::new(),
         };
-        self.start(Job::Prompt(prompt, Vec::new()), Some(mark));
+        self.start(Job::Prompt(prompt, Default::default()), Some(mark));
         if self.running.is_none() {
             self.pause_goal("the turn toward it could not start");
         }
@@ -1309,7 +1323,7 @@ impl Session {
             text: prompt.clone(),
             files: Vec::new(),
         };
-        self.start(Job::Prompt(prompt, Vec::new()), Some(mark));
+        self.start(Job::Prompt(prompt, Default::default()), Some(mark));
     }
 
     /// Carries out the `/goal` command the client sent as `text` under the turn id `turn` with `files`, which `asked` reads as: shows, sets, pauses, resumes, clears or gives a budget to the goal, telling the client how it stands with a `Goal` event, and starts a turn toward it, under the reader's turn id, when it was set or resumed. Files, images among them, go with a goal that is set or worked out with the reader, into the prompt of the turn that starts.
@@ -1376,7 +1390,7 @@ impl Session {
             text,
             files: names,
         });
-        let (told, images) = compose(&prompt, files);
+        let (told, images) = compose(&prompt, files, self.shared.plays_audio());
         self.start(Job::Prompt(told, images), mark);
         if self.running.is_none() {
             self.pause_goal("the turn toward it could not start");
@@ -3728,6 +3742,8 @@ mod tests {
                 languages: false,
                 navigation: false,
                 exhibits: false,
+                files: false,
+                terminals: false,
             }))
             .await;
         assert!(session.running.is_none());
@@ -4001,7 +4017,10 @@ mod tests {
             text: "change it".to_owned(),
             files: Vec::new(),
         };
-        let job = session.keep_before(Job::Prompt("change it".to_owned(), Vec::new()), Some(&mark));
+        let job = session.keep_before(
+            Job::Prompt("change it".to_owned(), Default::default()),
+            Some(&mark),
+        );
         assert!(matches!(&job, Job::Prompt(told, _) if told == "change it"));
         assert_eq!(session.turn_id.as_deref(), Some("t-1"));
         std::fs::write(directory.join("a.txt"), "two\n").unwrap();
@@ -4047,7 +4066,7 @@ mod tests {
             std::fs::read_to_string(directory.join("a.txt")).unwrap(),
             "two\n"
         );
-        let told = session.keep_before(Job::Prompt("next".to_owned(), Vec::new()), None);
+        let told = session.keep_before(Job::Prompt("next".to_owned(), Default::default()), None);
         assert!(
             matches!(&told, Job::Prompt(told, _) if told.contains("b.txt") && told.ends_with("next"))
         );
@@ -4073,11 +4092,177 @@ mod tests {
             text: String::new(),
             files: Vec::new(),
         };
-        session.keep_before(Job::Prompt(String::new(), Vec::new()), Some(&mark));
+        session.keep_before(Job::Prompt(String::new(), Default::default()), Some(&mark));
         assert_eq!(session.turn_id, None);
         session
             .handle(Command::Changes { turn: "t-2".into() })
             .await;
         assert_eq!(file_events(&mut events), ["failed"]);
+    }
+
+    /// A session opened on the scratch folder `name` with the fields of `extra` set besides the folder, which is made, its events, the folder and the tools the open built.
+    async fn opened_with(
+        name: &str,
+        extra: serde_json::Value,
+    ) -> (Session, UnboundedReceiver<Event>, PathBuf, Arc<Registry>) {
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let mut opening =
+            serde_json::json!({"directory": directory, "provider": "claude", "yolo": true});
+        opening
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (out, events) = unbounded_channel();
+        let (ended, _finished) = unbounded_channel();
+        let mut session = Session {
+            shared: Shared::new(out),
+            history: Vec::new(),
+            journal: None,
+            open: None,
+            running: None,
+            turns: 0,
+            resets_at_start: 0,
+            ended,
+            trust_tickets: 0,
+            idle: None,
+            snapshots: None,
+            turn_id: None,
+            put_back: None,
+        };
+        session
+            .handle(omc_wire::decode(&serde_json::json!({ "Open": opening }).to_string()).unwrap())
+            .await;
+        let registry = session.open.as_ref().unwrap().base.clone();
+        (session, events, directory, registry)
+    }
+
+    /// The next file or terminal request among the events, with the other events put in `skipped`.
+    async fn next_request(
+        events: &mut UnboundedReceiver<Event>,
+        skipped: &mut Vec<Event>,
+    ) -> Event {
+        loop {
+            match events.recv().await {
+                Some(event @ (Event::File(_) | Event::Terminal(_))) => return event,
+                Some(other) => skipped.push(other),
+                None => panic!("no request came"),
+            }
+        }
+    }
+
+    /// A client that said it serves files and runs commands is sent the requests of the tools over the wire, and its answers end up in the tools' results: a file written is written by the client and not on the disk, and a command runs in a terminal the call's `Tool` event names, which is released at the end.
+    #[tokio::test]
+    async fn a_client_serving_files_and_terminals_is_asked_over_the_wire() {
+        let (mut session, mut events, directory, registry) = opened_with(
+            "client-files-terminals",
+            serde_json::json!({"files": true, "terminals": true}),
+        )
+        .await;
+        let write = registry.get("write").unwrap().clone();
+        let writing = tokio::spawn(async move {
+            write
+                .call(serde_json::json!({"path": "out.txt", "content": "hi\n"}))
+                .await
+        });
+        let mut skipped = Vec::new();
+        let Event::File(request) = next_request(&mut events, &mut skipped).await else {
+            panic!("not a file request");
+        };
+        assert_eq!(
+            request.ask,
+            omc_wire::FileAsk::Write {
+                path: directory.join("out.txt"),
+                content: "hi\n".into()
+            }
+        );
+        session
+            .handle(Command::File {
+                ticket: request.ticket,
+                answer: omc_wire::FileAnswer::Written {},
+            })
+            .await;
+        writing.await.unwrap().unwrap();
+        assert!(!directory.join("out.txt").exists());
+
+        let bash = registry.get("bash").unwrap().clone();
+        let running = tokio::spawn(async move {
+            bash.call_as("c1", serde_json::json!({"command": "make test"}))
+                .await
+        });
+        let mut told = Vec::new();
+        for _ in 0..4 {
+            let Event::Terminal(request) = next_request(&mut events, &mut skipped).await else {
+                panic!("not a terminal request");
+            };
+            let answer = match &request.ask {
+                omc_wire::TerminalAsk::Create { .. } => {
+                    omc_wire::TerminalAnswer::Created { id: "t9".into() }
+                }
+                omc_wire::TerminalAsk::WaitForExit { .. } => omc_wire::TerminalAnswer::Exited {
+                    exit: omc_wire::TerminalExit {
+                        code: Some(0),
+                        signal: None,
+                    },
+                },
+                omc_wire::TerminalAsk::Output { .. } => omc_wire::TerminalAnswer::Output {
+                    output: "fine\n".into(),
+                    truncated: false,
+                    exit: None,
+                },
+                _ => omc_wire::TerminalAnswer::Done {},
+            };
+            told.push(request.ask.clone());
+            session
+                .handle(Command::Terminal {
+                    ticket: request.ticket,
+                    answer,
+                })
+                .await;
+        }
+        let out = running.await.unwrap().unwrap();
+        assert!(out.text.starts_with("exit code: 0\n--- output ---\nfine"));
+        assert!(matches!(told[3], omc_wire::TerminalAsk::Release { ref id } if id == "t9"));
+    }
+
+    /// A client that did not say it serves files or runs commands is never sent a request for either: the tools use the disk and run commands themselves.
+    #[tokio::test]
+    async fn without_the_flags_no_request_is_ever_sent() {
+        let (_session, mut events, directory, registry) =
+            opened_with("client-flags-off", serde_json::json!({})).await;
+        std::fs::write(directory.join("a.txt"), "on disk\n").unwrap();
+        let read = registry
+            .get("read")
+            .unwrap()
+            .call(serde_json::json!({"path": "a.txt"}))
+            .await
+            .unwrap();
+        assert!(read.text.contains("on disk"));
+        registry
+            .get("write")
+            .unwrap()
+            .call(serde_json::json!({"path": "b.txt", "content": "x\n"}))
+            .await
+            .unwrap();
+        let out = registry
+            .get("bash")
+            .unwrap()
+            .call(serde_json::json!({"command": "echo ran"}))
+            .await
+            .unwrap();
+        assert!(out.text.contains("ran"));
+        assert_eq!(
+            std::fs::read_to_string(directory.join("b.txt")).unwrap(),
+            "x\n"
+        );
+        let told: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            told.iter()
+                .all(|event| !matches!(event, Event::File(_) | Event::Terminal(_)))
+        );
     }
 }

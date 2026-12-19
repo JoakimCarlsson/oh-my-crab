@@ -28,10 +28,10 @@ impl Waiting {
 
 impl Steering for Waiting {
     /// Hands out the oldest message and keeps the position it was given.
-    fn next(&self, at: usize) -> Option<(String, Vec<omc_providers::Image>)> {
+    fn next(&self, at: usize) -> Option<(String, omc_providers::Attachments)> {
         let text = self.messages.lock().unwrap().pop_front()?;
         self.taken_at.lock().unwrap().push(at);
-        Some((text, Vec::new()))
+        Some((text, Default::default()))
     }
 }
 
@@ -62,7 +62,7 @@ async fn steered_turn(
         },
         history,
         "go".into(),
-        Vec::new(),
+        Default::default(),
         &|_: AgentEvent| {},
         Some(&journal.scribe()),
         Some(steering),

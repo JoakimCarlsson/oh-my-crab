@@ -11,6 +11,7 @@ use omc_wire::{Event, Exhibit, PlanStep, Question, Reply};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::bridge::Questions;
+use crate::clients::{ClientFiles, ClientTerminals};
 use crate::languages::ClientLanguages;
 use crate::lifecycle::Lifecycle;
 use crate::plans::Plans;
@@ -81,6 +82,10 @@ pub(crate) struct Shared {
     pub(crate) languages: Languages,
     /// The language services of the client, which are used when it says it offers them.
     pub(crate) client_languages: Arc<ClientLanguages>,
+    /// The text files of the client, which tools use when it says it serves them.
+    pub(crate) client_files: Arc<ClientFiles>,
+    /// The terminals of the client, which `bash` uses when it says it runs commands.
+    pub(crate) client_terminals: Arc<ClientTerminals>,
     /// The language services the program running the conversation gave it, which win over the client's and the harness's own.
     pub(crate) given_languages: Option<Arc<dyn LanguageService>>,
     /// The prompts the client sent while a turn was running.
@@ -165,6 +170,8 @@ impl Shared {
         Arc::new(Self {
             languages: Languages::default(),
             client_languages: Arc::new(ClientLanguages::new(out.clone())),
+            client_files: Arc::new(ClientFiles::new(out.clone())),
+            client_terminals: Arc::new(ClientTerminals::new(out.clone())),
             given_languages: given,
             queue: Queue::default(),
             streamed: Arc::default(),
@@ -477,6 +484,12 @@ impl Shared {
         let resume = self.state(|state| state.resume);
         self.set_mode(resume);
         self.announce();
+    }
+
+    /// Whether the model in use takes audio as input, so that audio the reader attaches to a prompt is played to it; any other is told where the file is.
+    pub(crate) fn plays_audio(&self) -> bool {
+        self.model()
+            .is_some_and(|(provider, model)| omc_providers::takes_audio(provider, &model))
     }
 
     /// The provider and model in use, once the conversation is open.

@@ -19,6 +19,13 @@ pub enum Reach {
         /// The headers every request is sent with.
         headers: Vec<(String, String)>,
     },
+    /// An HTTP address that speaks the older server-sent events transport: crab opens one event stream there, which names where to post requests and carries the answers.
+    Sse {
+        /// The address of the event stream.
+        url: String,
+        /// The headers every request is sent with.
+        headers: Vec<(String, String)>,
+    },
 }
 
 /// One tool server, by the name its tools are filed under.

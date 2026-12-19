@@ -114,6 +114,10 @@ fn every_variant_of_the_carried_enums_is_named() {
         variants::<omc_wire::Severity>(),
         variants::<omc_wire::LanguageAsk>(),
         variants::<omc_wire::LanguageAnswer>(),
+        variants::<omc_wire::FileAsk>(),
+        variants::<omc_wire::FileAnswer>(),
+        variants::<omc_wire::TerminalAsk>(),
+        variants::<omc_wire::TerminalAnswer>(),
         variants::<omc_wire::SignIn>(),
         variants_from::<omc_wire::KeySource>(r#"{"from":"__not_a_variant__"}"#),
     ];

@@ -1,13 +1,12 @@
 //! The `edit` tool: line-anchored edits that fail when the file has changed since it was read.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::atomic::write_atomic;
 use super::conflict::{self, Take};
 use super::read::{Fold, folds};
 use super::snapshot::{is_outline_tag, outline_tag, tag};
@@ -254,13 +253,15 @@ impl Tool for Edit {
             .join("\n\n")
     }
 
-    /// Applies the edits on a blocking thread, then has the language service format the files and say what is wrong with them.
+    /// Applies the edits on a blocking thread to the files as the client has them, or the disk, writes them, then has the language service format the files and say what is wrong with them.
     async fn call(&self, args: Value) -> Result<ToolOutput, ToolError> {
         let args: Args = parse_args(args)?;
         let sandbox = self.sandbox.clone();
-        let mut pending = tokio::task::spawn_blocking(move || apply(&sandbox, args))
+        let held = self.held(&args).await;
+        let mut pending = tokio::task::spawn_blocking(move || apply(&sandbox, args, &held))
             .await
             .map_err(|e| ToolError::Failed(e.to_string()))??;
+        write_all(&self.sandbox, &pending).await?;
         let mut written: Vec<Written> = pending
             .iter()
             .map(|item| Written {
@@ -270,7 +271,7 @@ impl Tool for Edit {
                 formatted: false,
             })
             .collect();
-        let diagnostics = settle(&self.languages, &mut written).await;
+        let diagnostics = settle(&self.sandbox, &self.languages, &mut written).await;
         for (item, file) in pending.iter_mut().zip(&written) {
             item.new.clone_from(&file.text);
         }
@@ -279,6 +280,22 @@ impl Tool for Edit {
 }
 
 impl Edit {
+    /// The text the client has of each file `args` edits that it has, by path; empty when no client serves files.
+    async fn held(&self, args: &Args) -> HashMap<PathBuf, String> {
+        let mut held = HashMap::new();
+        if !self.sandbox.serves_files() {
+            return held;
+        }
+        for section in &args.files {
+            if let Ok(path) = self.sandbox.resolve(&section.path)
+                && let Some(text) = self.sandbox.client_text(&path).await
+            {
+                held.insert(path, text);
+            }
+        }
+        held
+    }
+
     /// Describes one section: the path, then each operation with the old lines it removes and the new lines it adds.
     fn describe_section(&self, section: &Section) -> String {
         let shown = self.sandbox.describe(&section.path);
@@ -336,15 +353,19 @@ impl Edit {
     }
 }
 
-/// Edits every section in memory and, only when all of them succeed, writes the files; returns what was written.
+/// Edits every section in memory, from the files as the client holds them in `held` and as the disk holds the rest; returns what is to be written, which is not written yet.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError::Failed`] when a file is not text, its tag is missing or
 /// stale, a section repeats a file, or an operation is out of range, overlaps
 /// another or lacks its text; [`ToolError::OutsidePath`] for a path outside the
-/// sandbox. Nothing is written in any of these cases.
-fn apply(sandbox: &Sandbox, args: Args) -> Result<Vec<Pending>, ToolError> {
+/// sandbox.
+fn apply(
+    sandbox: &Sandbox,
+    args: Args,
+    held: &HashMap<PathBuf, String>,
+) -> Result<Vec<Pending>, ToolError> {
     if args.files.is_empty() {
         return Err(ToolError::Failed("files must not be empty".into()));
     }
@@ -358,9 +379,9 @@ fn apply(sandbox: &Sandbox, args: Args) -> Result<Vec<Pending>, ToolError> {
                 section.path
             )));
         }
-        pending.push(prepare(sandbox, path, section)?);
+        pending.push(prepare(sandbox, path, section, held)?);
     }
-    for item in &pending {
+    for item in pending.iter().filter(|item| !held.contains_key(&item.path)) {
         if std::fs::read(&item.path).map(|b| tag(&b)).ok().as_deref()
             != Some(tag(item.old.as_bytes()).as_str())
         {
@@ -371,7 +392,6 @@ fn apply(sandbox: &Sandbox, args: Args) -> Result<Vec<Pending>, ToolError> {
             )));
         }
     }
-    write_all(&pending)?;
     Ok(pending)
 }
 
@@ -418,16 +438,16 @@ fn report(
     ToolOutput::new(report.join("\n\n")).with_changes(changes)
 }
 
-/// Writes every pending file; when one write fails, puts the files already written back as they were.
+/// Writes every pending file through `sandbox`; when one write fails, puts the files already written back as they were.
 ///
 /// # Errors
 ///
 /// Returns the error of the write that failed.
-fn write_all(pending: &[Pending]) -> Result<(), ToolError> {
+async fn write_all(sandbox: &Sandbox, pending: &[Pending]) -> Result<(), ToolError> {
     for (done, item) in pending.iter().enumerate() {
-        if let Err(error) = write_atomic(&item.path, item.new.as_bytes()) {
+        if let Err(error) = sandbox.store(&item.path, &item.new).await {
             for written in &pending[..done] {
-                let _ = write_atomic(&written.path, written.old.as_bytes());
+                let _ = sandbox.store(&written.path, &written.old).await;
             }
             return Err(error);
         }
@@ -435,14 +455,24 @@ fn write_all(pending: &[Pending]) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Reads the file of `section`, checks its tag and applies the operations in memory.
+/// Reads the file of `section`, from `held` when the client has it and from the disk otherwise, checks its tag and applies the operations in memory.
 ///
 /// # Errors
 ///
 /// See [`apply`].
-fn prepare(sandbox: &Sandbox, path: PathBuf, section: &Section) -> Result<Pending, ToolError> {
-    lookalike::require(sandbox, &path, &section.path)?;
-    let bytes = std::fs::read(&path)?;
+fn prepare(
+    sandbox: &Sandbox,
+    path: PathBuf,
+    section: &Section,
+    held: &HashMap<PathBuf, String>,
+) -> Result<Pending, ToolError> {
+    let bytes = match held.get(&path) {
+        Some(text) => text.clone().into_bytes(),
+        None => {
+            lookalike::require(sandbox, &path, &section.path)?;
+            std::fs::read(&path)?
+        }
+    };
     let old = String::from_utf8(bytes.clone())
         .map_err(|_| ToolError::Failed(format!("{} is not a UTF-8 text file", section.path)))?;
     generated::refuse(
@@ -1706,8 +1736,8 @@ mod tests {
     }
 
     /// When a later write fails, files already written are put back.
-    #[test]
-    fn failed_write_rolls_back_earlier_files() {
+    #[tokio::test]
+    async fn failed_write_rolls_back_earlier_files() {
         let dir = scratch("edit-rollback");
         std::fs::write(dir.join("a.txt"), "old\n").unwrap();
         let item = |path: PathBuf| Pending {
@@ -1719,7 +1749,8 @@ mod tests {
             outlined: false,
         };
         let pending = vec![item(dir.join("a.txt")), item(dir.join("missing/b.txt"))];
-        assert!(write_all(&pending).is_err());
+        let sandbox = Sandbox::new(&dir).unwrap();
+        assert!(write_all(&sandbox, &pending).await.is_err());
         assert_eq!(get(&dir, "a.txt"), "old\n");
     }
 

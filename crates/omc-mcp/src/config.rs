@@ -75,13 +75,23 @@ pub struct Server {
 }
 
 impl Server {
-    /// The server the client passed as `given`.
+    /// The server the client passed as `given`; one it asked to reach as [`Reach::Sse`] is kept as an address that speaks [`Transport::Sse`].
     pub fn from_client(given: &ToolServer) -> Self {
-        let summary = summary_of(&given.reach);
+        let (reach, transport) = match &given.reach {
+            Reach::Sse { url, headers } => (
+                Reach::Http {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                },
+                Transport::Sse,
+            ),
+            other => (other.clone(), Transport::Streamable),
+        };
+        let summary = summary_of(&reach);
         Self {
             name: given.name.clone(),
-            reach: given.reach.clone(),
-            transport: Transport::Streamable,
+            reach,
+            transport,
             folder: None,
             oauth: None,
             origin: Origin::Client,
@@ -441,7 +451,7 @@ fn summary_of(reach: &Reach) -> String {
             .chain(args.iter().cloned())
             .collect::<Vec<_>>()
             .join(" "),
-        Reach::Http { url, .. } => url.clone(),
+        Reach::Http { url, .. } | Reach::Sse { url, .. } => url.clone(),
     }
 }
 
@@ -450,6 +460,33 @@ fn summary_of(reach: &Reach) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A server a client asks to reach as `Sse` is an address that speaks the event stream transport, and one it asks to reach as `Http` speaks the streamable one.
+    #[test]
+    fn client_servers_choose_their_transport() {
+        let given = |reach| ToolServer {
+            name: "s".to_owned(),
+            reach,
+        };
+        let sse = Server::from_client(&given(Reach::Sse {
+            url: "https://e.com/sse".to_owned(),
+            headers: vec![("A".to_owned(), "b".to_owned())],
+        }));
+        assert_eq!(sse.transport, Transport::Sse);
+        assert_eq!(
+            sse.reach,
+            Reach::Http {
+                url: "https://e.com/sse".to_owned(),
+                headers: vec![("A".to_owned(), "b".to_owned())],
+            }
+        );
+        assert_eq!(sse.summary, "https://e.com/sse");
+        let http = Server::from_client(&given(Reach::Http {
+            url: "https://e.com/mcp".to_owned(),
+            headers: Vec::new(),
+        }));
+        assert_eq!(http.transport, Transport::Streamable);
+    }
 
     /// Variables are replaced, with fallbacks for unset and empty ones, and text that only looks like one is kept.
     #[test]

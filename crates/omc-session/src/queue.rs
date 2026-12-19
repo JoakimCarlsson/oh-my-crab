@@ -12,7 +12,7 @@ pub(crate) struct Waiting {
     /// What the model is told: the context, the reader's words, the files and any skill they invoke.
     pub(crate) told: String,
     /// The images the reader attached, which the model is shown with `told`.
-    pub(crate) images: Vec<omc_providers::Image>,
+    pub(crate) images: omc_providers::Attachments,
     /// The prompt as the client is shown it.
     pub(crate) queued: Queued,
 }
@@ -62,7 +62,7 @@ impl Queue {
     pub(crate) fn push(
         &self,
         told: String,
-        images: Vec<omc_providers::Image>,
+        images: omc_providers::Attachments,
         turn: Option<String>,
         text: String,
         files: Vec<String>,
@@ -99,9 +99,9 @@ impl Queue {
 
 impl omc_agent::Steering for Shared {
     /// Takes the message that tells the agent the goal's budget is used up, the first time it is due; otherwise the prompt that has waited longest for the running turn, with its images, saves what the client said about it as the turn that starts at message `at`, and tells the client it was put in.
-    fn next(&self, at: usize) -> Option<(String, Vec<omc_providers::Image>)> {
+    fn next(&self, at: usize) -> Option<(String, omc_providers::Attachments)> {
         if let Some(wrap_up) = self.goals.take_wrap_up() {
-            return Some((wrap_up, Vec::new()));
+            return Some((wrap_up, Default::default()));
         }
         let waiting = self.queue.pop()?;
         if let (Some(journal), Some(mark)) = (self.journal(), waiting.mark())

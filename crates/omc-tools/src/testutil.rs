@@ -178,3 +178,95 @@ pub async fn serve(
     });
     (address, received)
 }
+
+/// A client that serves text files from memory and records what it is asked.
+#[derive(Debug, Default)]
+pub struct FakeFiles {
+    /// The text it holds for each file.
+    pub held: std::sync::Mutex<std::collections::HashMap<PathBuf, String>>,
+    /// Whether it fails every write.
+    pub refuse_writes: std::sync::atomic::AtomicBool,
+    /// What it was asked, in order.
+    pub asks: std::sync::Mutex<Vec<omc_wire::FileAsk>>,
+}
+
+#[async_trait::async_trait]
+impl crate::FileService for FakeFiles {
+    /// Records `ask` and answers a read from what it holds and a write by holding the content, unless it refuses writes.
+    async fn ask(&self, ask: omc_wire::FileAsk) -> Option<omc_wire::FileAnswer> {
+        use omc_wire::{FileAnswer, FileAsk};
+        self.asks.lock().unwrap().push(ask.clone());
+        Some(match ask {
+            FileAsk::Read { path, .. } => match self.held.lock().unwrap().get(&path) {
+                Some(text) => FileAnswer::Text { text: text.clone() },
+                None => FileAnswer::Failed {
+                    reason: "not open".to_owned(),
+                },
+            },
+            FileAsk::Write { path, content } => {
+                if self
+                    .refuse_writes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    FileAnswer::Failed {
+                        reason: "read only".to_owned(),
+                    }
+                } else {
+                    self.held.lock().unwrap().insert(path, content);
+                    FileAnswer::Written {}
+                }
+            }
+        })
+    }
+}
+
+/// A client that runs one terminal and records what it is asked.
+#[derive(Debug, Default)]
+pub struct FakeTerminals {
+    /// How its command ends; nothing when it runs until it is killed.
+    pub exit: std::sync::Mutex<Option<omc_wire::TerminalExit>>,
+    /// What the command printed.
+    pub printed: std::sync::Mutex<String>,
+    /// Whether it says the output was cut.
+    pub truncated: std::sync::atomic::AtomicBool,
+    /// Whether it fails to make the terminal.
+    pub refuse: std::sync::atomic::AtomicBool,
+    /// What it was asked, in order.
+    pub asks: std::sync::Mutex<Vec<omc_wire::TerminalAsk>>,
+}
+
+#[async_trait::async_trait]
+impl crate::TerminalService for FakeTerminals {
+    /// Records `ask` and answers it as scripted; a wait for a command that does not end never returns.
+    async fn ask(
+        &self,
+        ask: omc_wire::TerminalAsk,
+        _patience: std::time::Duration,
+    ) -> Option<omc_wire::TerminalAnswer> {
+        use omc_wire::{TerminalAnswer, TerminalAsk};
+        self.asks.lock().unwrap().push(ask.clone());
+        let exit = self.exit.lock().unwrap().clone();
+        Some(match ask {
+            TerminalAsk::Create { .. }
+                if self.refuse.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                TerminalAnswer::Failed {
+                    reason: "no terminals".to_owned(),
+                }
+            }
+            TerminalAsk::Create { .. } => TerminalAnswer::Created {
+                id: "t1".to_owned(),
+            },
+            TerminalAsk::WaitForExit { .. } => match exit {
+                Some(exit) => TerminalAnswer::Exited { exit },
+                None => std::future::pending().await,
+            },
+            TerminalAsk::Output { .. } => TerminalAnswer::Output {
+                output: self.printed.lock().unwrap().clone(),
+                truncated: self.truncated.load(std::sync::atomic::Ordering::Relaxed),
+                exit,
+            },
+            TerminalAsk::Kill { .. } | TerminalAsk::Release { .. } => TerminalAnswer::Done {},
+        })
+    }
+}

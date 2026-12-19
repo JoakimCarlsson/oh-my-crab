@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 
+use crate::file::FileAnswer;
 use crate::inquiry::Reply;
 use crate::language::LanguageAnswer;
 use crate::permission::Verdict;
 use crate::server::Server;
 use crate::slot::SlotScope;
+use crate::terminal::TerminalAnswer;
 use crate::toolserver::ToolServer;
 
 /// How a conversation is opened.
@@ -55,6 +57,12 @@ pub struct Opening {
     /// Whether the client shows the reader the exhibits of [`crate::Event::Show`]: the agent is then given the `show` tool, and is not given it otherwise, so a client written before exhibits existed is never sent one.
     #[serde(default)]
     pub exhibits: bool,
+    /// Whether the client answers [`crate::Event::File`] requests: it serves text files, so the harness asks it, before the disk, for the text of the files the agent reads, and has it write the files the agent writes. A client that leaves it out is never sent one.
+    #[serde(default)]
+    pub files: bool,
+    /// Whether the client answers [`crate::Event::Terminal`] requests: it runs the shell commands the agent starts in the foreground in terminals of its own. Commands left running in the background still run in the harness. A client that leaves it out is never sent one.
+    #[serde(default)]
+    pub terminals: bool,
 }
 
 /// One request from the client, answered by [`crate::Event`]s.
@@ -132,6 +140,20 @@ pub enum Command {
         ticket: u64,
         /// The answer.
         answer: LanguageAnswer,
+    },
+    /// Answers the file request under `ticket`; a ticket the harness no longer waits on is ignored.
+    File {
+        /// The request being answered.
+        ticket: u64,
+        /// The answer.
+        answer: FileAnswer,
+    },
+    /// Answers the terminal request under `ticket`; a ticket the harness no longer waits on is ignored.
+    Terminal {
+        /// The request being answered.
+        ticket: u64,
+        /// The answer.
+        answer: TerminalAnswer,
     },
     /// Answers the trust request under `ticket`: [`Verdict::Always`] trusts the project for good, recording it for every worktree of the repository, [`Verdict::Allow`] trusts it for this conversation only, and [`Verdict::Reject`] records that it is not trusted. What a trusted project brings is used from the next turn on; a ticket the harness no longer waits on is ignored.
     Trust {

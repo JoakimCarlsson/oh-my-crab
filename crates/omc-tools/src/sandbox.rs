@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use omc_wire::{FileAnswer, FileAsk};
+
+use crate::client::{FileService, TerminalService};
+use crate::tools::write_atomic;
 use crate::{Spill, ToolError};
 
 /// The directories tools may touch, the working directory and the user's scratch directory, with the logic to keep them inside those, and the folder long output is saved in, which tools may read as well.
@@ -17,6 +21,10 @@ pub struct Sandbox {
     spill: Spill,
     /// The whole-file tags the model was shown for each file, oldest first, shared by every copy of the sandbox, so that an edit that leaves the tag out of a file the model has seen as it now is, or cites a tag that was never this file's, can use the latest.
     shown: Arc<Mutex<HashMap<PathBuf, Vec<String>>>>,
+    /// The client that serves text files, when there is one: it is asked for the text of the files tools read and has the files tools write written, so that the disk is left to the files that are not text and to whatever it does not have.
+    files: Option<Arc<dyn FileService>>,
+    /// The client that runs foreground commands in terminals of its own, when there is one.
+    terminals: Option<Arc<dyn TerminalService>>,
 }
 
 /// The user's scratch directory: `scratch` under the user's cache directory, which is `$XDG_CACHE_HOME` or `~/.cache` on Linux; none when the user has no cache directory.
@@ -36,7 +44,70 @@ impl Sandbox {
             scratch: scratch_dir().and_then(|dir| canonicalize_existing(&dir)),
             spill: Spill::default(),
             shown: Arc::default(),
+            files: None,
+            terminals: None,
         })
+    }
+
+    /// The sandbox whose tools read and write text files through `files`.
+    pub fn with_files(mut self, files: Arc<dyn FileService>) -> Self {
+        self.files = Some(files);
+        self
+    }
+
+    /// The sandbox whose `bash` tool runs foreground commands in the terminals of `terminals`.
+    pub fn with_terminals(mut self, terminals: Arc<dyn TerminalService>) -> Self {
+        self.terminals = Some(terminals);
+        self
+    }
+
+    /// Whether a client serves the text files the tools read and write.
+    pub(crate) fn serves_files(&self) -> bool {
+        self.files.is_some()
+    }
+
+    /// The client that runs foreground commands, when there is one.
+    pub(crate) fn terminals(&self) -> Option<&Arc<dyn TerminalService>> {
+        self.terminals.as_ref()
+    }
+
+    /// The text of the file at `path` as the client has it, unsaved changes included; nothing when no client serves files, or it does not have the file or does not answer, and the disk is read instead.
+    pub(crate) async fn client_text(&self, path: &Path) -> Option<String> {
+        let ask = FileAsk::Read {
+            path: path.to_path_buf(),
+            line: None,
+            limit: None,
+        };
+        match self.files.as_ref()?.ask(ask).await {
+            Some(FileAnswer::Text { text }) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Makes the file at `path` hold `text`: through the client when one serves files, and otherwise by replacing it on the disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Failed`], saying nothing was written, when the client cannot write the file or does not answer, and [`ToolError::Io`] when the disk write fails.
+    pub(crate) async fn store(&self, path: &Path, text: &str) -> Result<(), ToolError> {
+        let Some(files) = &self.files else {
+            return write_atomic(path, text.as_bytes());
+        };
+        let ask = FileAsk::Write {
+            path: path.to_path_buf(),
+            content: text.to_owned(),
+        };
+        match files.ask(ask).await {
+            Some(FileAnswer::Written {}) => Ok(()),
+            Some(FileAnswer::Failed { reason }) => Err(ToolError::Failed(format!(
+                "the client could not write {}, so nothing was written: {reason}",
+                path.display()
+            ))),
+            _ => Err(ToolError::Failed(format!(
+                "the client did not write {}, so nothing was written",
+                path.display()
+            ))),
+        }
     }
 
     /// Notes that the model was shown `tag`, the whole-file tag of `path` as it was then.

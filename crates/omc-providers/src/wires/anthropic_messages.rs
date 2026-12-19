@@ -555,7 +555,10 @@ pub(crate) fn messages_json(messages: &[Message], prefixed: bool, replay: bool) 
                     .collect();
                 Some(json!({ "role": "user", "content": blocks }))
             }
-            Message::Compaction(_) | Message::Pruning(_) | Message::Images(_) => None,
+            Message::Compaction(_)
+            | Message::Pruning(_)
+            | Message::Images(_)
+            | Message::Audio(_) => None,
         });
     }
     out
@@ -1794,5 +1797,31 @@ mod tests {
         ];
         let error = ended(&events, false, &mut Recorder::default()).unwrap_err();
         assert!(matches!(error, ProviderError::Unfinished), "{error}");
+    }
+    /// A WAV clip and an MP3 clip for the audio tests.
+    fn clips() -> Vec<crate::Audio> {
+        vec![
+            crate::Audio {
+                media_type: "audio/wav".into(),
+                data: "UklGRg==".into(),
+                path: "/a/one.wav".into(),
+            },
+            crate::Audio {
+                media_type: "audio/mpeg".into(),
+                data: "SUQz".into(),
+                path: "/a/two.mp3".into(),
+            },
+        ]
+    }
+
+    /// The Messages API has no audio part, so audio is left out of what is sent; the text that says it was not played is put in its place before the request is built.
+    #[test]
+    fn audio_is_never_sent() {
+        let out = messages_json(
+            &[Message::User("listen".into()), Message::Audio(clips())],
+            false,
+            true,
+        );
+        assert_eq!(out, vec![json!({ "role": "user", "content": "listen" })]);
     }
 }

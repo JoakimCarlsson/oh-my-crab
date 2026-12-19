@@ -4,6 +4,7 @@
 //! members of an archive, or a path query on a JSON file.
 
 mod archive;
+mod audio;
 mod container;
 mod github;
 mod guard;
@@ -13,6 +14,9 @@ mod lines;
 mod listing;
 mod media;
 
+pub use audio::{
+    AUDIO_FORMATS, Audio, AudioFormat, MAX_AUDIO_BYTES, attached_audio, audio_media_type,
+};
 pub use media::{attached_image, encoded_image};
 mod outline;
 mod selector;
@@ -20,14 +24,14 @@ mod shrink;
 mod sqlite;
 mod web;
 
-use std::io::{BufReader, Read as _};
+use std::io::{BufRead, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::snapshot::tag_file;
+use super::snapshot::{tag, tag_file};
 use super::{conflict, lookalike};
 use crate::tool::parse_args;
 use crate::{Sandbox, Subject, Tool, ToolError, ToolOutput};
@@ -253,9 +257,23 @@ impl Tool for Read {
         let selector = selector.windowed(args.offset, args.limit)?;
         let outline = self.outline;
         let sandbox = self.sandbox.clone();
+        let (path, label, note, ask_client) = tokio::task::spawn_blocking({
+            let sandbox = sandbox.clone();
+            move || {
+                let (path, label, note) = lookalike::redirect(&sandbox, path, label)?;
+                let ask_client = sandbox.serves_files() && may_be_held(&path);
+                Ok::<_, ToolError>((path, label, note, ask_client))
+            }
+        })
+        .await
+        .map_err(|e| ToolError::Failed(e.to_string()))??;
+        let held = if ask_client {
+            sandbox.client_text(&path).await
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || {
-            let (path, label, note) = lookalike::redirect(&sandbox, path, label)?;
-            let output = read_path(&path, &label, &selector, outline)?;
+            let output = read_path(&path, &label, &selector, outline, held.as_deref())?;
             if let Some(shown) = output
                 .text
                 .strip_prefix("[tag ")
@@ -273,7 +291,8 @@ impl Tool for Read {
 
 /// Reads the file or directory at `path`, shown as `label`, as `selector` asks;
 /// a code file read without a selector comes back as an outline when `outline`
-/// is set and the file is large enough for one.
+/// is set and the file is large enough for one. A file the client has, `held`,
+/// is read from that text instead of the disk.
 ///
 /// # Errors
 ///
@@ -284,14 +303,18 @@ fn read_path(
     label: &str,
     selector: &Selector,
     outline: bool,
+    held: Option<&str>,
 ) -> Result<ToolOutput, ToolError> {
-    if !path.exists() {
+    if held.is_none() && !path.exists() {
         return Err(ToolError::Failed(format!("{label} does not exist")));
     }
     if selector.web_only() {
         return Err(ToolError::InvalidArguments(
             "the raw and full selectors apply to URLs, not files".to_string(),
         ));
+    }
+    if held.is_some() {
+        return read_text(path, label, selector, outline, held);
     }
     if path.is_dir() {
         if selector.picks_lines() {
@@ -334,33 +357,81 @@ fn read_path(
             )))
         }
         None if head.contains(&0) => Err(lines::not_text(label)),
-        None => {
-            let (conflicts, text) = conflict::scan_file(path);
-            if selector.conflicts {
-                let header = format!("[tag {}]\n", tag_file(path)?);
-                return Ok(ToolOutput::new(conflict::listing(
-                    &header, label, &text, &conflicts,
-                )));
-            }
-            if outline
-                && conflicts.is_empty()
-                && !selector.picks_lines()
-                && let Some(text) = outline::read(path, label)?
-            {
-                return Ok(ToolOutput::new(text));
-            }
-            let header = format!("[tag {}]\n", tag_file(path)?);
-            let mut numbered = lines::number(
-                || std::fs::File::open(path).map(BufReader::new),
-                selector,
-                label,
-            )?;
-            if !conflicts.is_empty() && conflict::shows_markers(&numbered) {
-                numbered.push_str(&conflict::note(label, &conflicts));
-            }
-            Ok(ToolOutput::new(header + &numbered))
-        }
+        None => read_text(path, label, selector, outline, None),
     }
+}
+
+/// Whether the file at `path` may be text the client has: it is not a directory, an image, a PDF or binary, or it does not exist on the disk, as a file the client has not saved yet.
+fn may_be_held(path: &Path) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    let mut head = Vec::with_capacity(SNIFF_BYTES);
+    match std::fs::File::open(path)
+        .and_then(|file| file.take(SNIFF_BYTES as u64).read_to_end(&mut head))
+    {
+        Ok(_) => media::sniff(&head).is_none() && !head.contains(&0),
+        Err(_) => !path.exists(),
+    }
+}
+
+/// Reads the text file at `path`, shown as `label`, as `selector` asks: from
+/// the disk, or from `held`, the text the client has for it, when that is
+/// given.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when the file cannot be read or the selector does not
+/// apply to it.
+fn read_text(
+    path: &Path,
+    label: &str,
+    selector: &Selector,
+    outline: bool,
+    held: Option<&str>,
+) -> Result<ToolOutput, ToolError> {
+    let (conflicts, text) = match held {
+        Some(text) => conflict::scan_text(text.to_owned()),
+        None => conflict::scan_file(path),
+    };
+    let header = || -> Result<String, ToolError> {
+        Ok(format!(
+            "[tag {}]\n",
+            match held {
+                Some(text) => tag(text.as_bytes()),
+                None => tag_file(path)?,
+            }
+        ))
+    };
+    if selector.conflicts {
+        return Ok(ToolOutput::new(conflict::listing(
+            &header()?,
+            label,
+            &text,
+            &conflicts,
+        )));
+    }
+    if outline
+        && conflicts.is_empty()
+        && !selector.picks_lines()
+        && let Some(text) = outline::read(path, label, held)?
+    {
+        return Ok(ToolOutput::new(text));
+    }
+    let mut numbered = lines::number(
+        || -> std::io::Result<Box<dyn BufRead + '_>> {
+            match held {
+                Some(text) => Ok(Box::new(std::io::Cursor::new(text.as_bytes()))),
+                None => Ok(Box::new(BufReader::new(std::fs::File::open(path)?))),
+            }
+        },
+        selector,
+        label,
+    )?;
+    if !conflicts.is_empty() && conflict::shows_markers(&numbered) {
+        numbered.push_str(&conflict::note(label, &conflicts));
+    }
+    Ok(ToolOutput::new(header()? + &numbered))
 }
 
 /// The size of the file at `path` in bytes, saturating on systems where it

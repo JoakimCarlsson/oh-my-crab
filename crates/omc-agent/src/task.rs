@@ -520,7 +520,7 @@ impl Budget {
 
 impl Steering for Budget {
     /// Sends no messages.
-    fn next(&self, _at: usize) -> Option<(String, Vec<omc_providers::Image>)> {
+    fn next(&self, _at: usize) -> Option<(String, omc_providers::Attachments)> {
         None
     }
 
@@ -540,7 +540,7 @@ struct Steer<'a> {
 
 impl Steering for Steer<'_> {
     /// Takes the message that waited longest in the mailbox, when there is one.
-    fn next(&self, at: usize) -> Option<(String, Vec<omc_providers::Image>)> {
+    fn next(&self, at: usize) -> Option<(String, omc_providers::Attachments)> {
         self.mailbox.and_then(|mailbox| mailbox.next(at))
     }
 
@@ -696,7 +696,7 @@ impl Run {
             &context,
             &mut self.history,
             opening,
-            Vec::new(),
+            Default::default(),
             &report,
             None,
             steering,
@@ -725,7 +725,7 @@ impl Run {
                 &context,
                 &mut self.history,
                 NUDGE.trim().to_owned(),
-                Vec::new(),
+                Default::default(),
                 &report,
                 None,
                 steering,

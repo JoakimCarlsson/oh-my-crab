@@ -31,7 +31,9 @@ window of 1,048,576 tokens and no price.
 - The system prompt goes as `systemInstruction`.
 - Prompts are `user` turns, replies `model` turns; turns of the same role in a
   row are joined, since Gemini wants them to alternate.
-- Images go as `inlineData` parts.
+- Images go as `inlineData` parts, and so does audio the reader attached to a
+  prompt (`audio/wav` or `audio/mp3`), for a model the catalog says takes
+  audio input; any other model is told where the file is.
 - Tools go as one `functionDeclarations` entry, with
   `functionCallingConfig` set to `AUTO`. Each tool's JSON Schema is converted
   to the schema Gemini takes for `parameters`: `$ref`s are inlined, `allOf` is

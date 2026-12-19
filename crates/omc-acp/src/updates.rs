@@ -1,6 +1,6 @@
 //! What crab's events say, as the `session/update` payloads and permission requests of ACP, and what the client's answers to those mean to crab.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use omc_wire::{Command, Event, Kind, Permission, PlanStep, Progress, Slash};
@@ -18,6 +18,12 @@ pub(super) struct Translator {
     announced: HashSet<String>,
     /// The tool calls that have started and not finished, oldest first, each with the command it runs when it is a command.
     open: Vec<(String, Option<String>)>,
+    /// How full the context was when it was last reported, as tokens used and the size of the window.
+    window: Option<(u64, u64)>,
+    /// What the conversation has cost so far in US dollars, when it is known.
+    cost: Option<f64>,
+    /// The terminals of the client the commands of tool calls run in, by the id the call is reported under.
+    terminals: HashMap<String, String>,
 }
 
 impl Translator {
@@ -27,6 +33,9 @@ impl Translator {
             cwd,
             announced: HashSet::new(),
             open: Vec::new(),
+            window: None,
+            cost: None,
+            terminals: HashMap::new(),
         }
     }
 
@@ -44,6 +53,16 @@ impl Translator {
             .or_else(|| latest(None))
     }
 
+    /// The `usage_update` for how full the context is, with what the conversation has cost when that is known; nothing before the size of the context is.
+    fn usage(&self) -> Option<Value> {
+        let (used, size) = self.window?;
+        let mut update = json!({ "sessionUpdate": "usage_update", "used": used, "size": size });
+        if let Some(amount) = self.cost {
+            update["cost"] = json!({ "amount": amount, "currency": "USD" });
+        }
+        Some(update)
+    }
+
     /// The `session/update` payloads `event` stands for, none for an event ACP has no counterpart of.
     pub(super) fn updates(&mut self, event: &Event) -> Vec<Value> {
         match event {
@@ -52,26 +71,41 @@ impl Translator {
             Event::Tool(tool) => vec![self.tool(tool)],
             Event::Plan(steps) => vec![plan(steps)],
             Event::Commands(commands) => vec![commands_update(commands)],
+            Event::Titled(title) => {
+                vec![json!({ "sessionUpdate": "session_info_update", "title": title })]
+            }
+            Event::Used(usage) => {
+                self.window = Some((usage.used, usage.size));
+                self.usage().into_iter().collect()
+            }
+            Event::Spent(spent) => {
+                self.cost = spent.cost().map(omc_wire::dollars);
+                self.usage().into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }
 
-    /// Keeps `open` up to date with `tool`: a call that starts is open, one that finished or failed is not.
-    fn track(&mut self, tool: &Tool) {
+    /// Keeps `open` up to date with `tool`, reported under `id`: a call that starts is open, one that finished or failed is not.
+    fn track(&mut self, tool: &Tool, id: &str) {
         if matches!(tool.state, Some(ToolState::Done | ToolState::Failed)) {
-            self.open.retain(|(id, _)| *id != tool.id);
-        } else if !self.open.iter().any(|(id, _)| *id == tool.id) {
+            self.open.retain(|(open, _)| open != id);
+        } else if !self.open.iter().any(|(open, _)| open == id) {
             let command = (tool_kind(tool) == "execute")
                 .then(|| tool.target.clone())
                 .flatten();
-            self.open.push((tool.id.clone(), command));
+            self.open.push((id.to_owned(), command));
         }
     }
 
     /// The `tool_call` that announces `tool` the first time its id is seen, and afterwards a `tool_call_update` carrying only what `tool` says.
     fn tool(&mut self, tool: &Tool) -> Value {
-        let first = self.announced.insert(tool.id.clone());
-        self.track(tool);
+        let id = tool.id.clone();
+        let first = self.announced.insert(id.clone());
+        self.track(tool, &id);
+        if let Some(terminal) = &tool.terminal {
+            self.terminals.insert(id.clone(), terminal.clone());
+        }
         let kind = tool_kind(tool);
         let mut update = Map::new();
         let kind_of_update = if first {
@@ -80,7 +114,7 @@ impl Translator {
             "tool_call_update"
         };
         update.insert("sessionUpdate".to_owned(), json!(kind_of_update));
-        update.insert("toolCallId".to_owned(), json!(tool.id));
+        update.insert("toolCallId".to_owned(), json!(id));
         if let Some(title) = &tool.title {
             update.insert("title".to_owned(), json!(title));
         } else if first {
@@ -93,7 +127,7 @@ impl Translator {
         if let Some(status) = status(tool.state, first) {
             update.insert("status".to_owned(), json!(status));
         }
-        let content = tool_content(tool, &self.cwd);
+        let content = tool_content(tool, &self.cwd, self.terminals.get(&id).map(String::as_str));
         if !content.is_empty() {
             update.insert("content".to_owned(), Value::Array(content));
         }
@@ -178,9 +212,12 @@ fn status(state: Option<ToolState>, first: bool) -> Option<&'static str> {
     }
 }
 
-/// The content of a tool report: the diff it made, as a diff against the path from `cwd`, and the text it printed.
-fn tool_content(tool: &Tool, cwd: &std::path::Path) -> Vec<Value> {
+/// The content of a tool report: the terminal the command runs in when it has one, which the client then shows live; the diff the call made, as a diff against the path from `cwd`; and the text it printed, which a call in a terminal shows there and so only gives when it failed.
+fn tool_content(tool: &Tool, cwd: &std::path::Path, terminal: Option<&str>) -> Vec<Value> {
     let mut content = Vec::new();
+    if let Some(terminal) = terminal {
+        content.push(json!({ "type": "terminal", "terminalId": terminal }));
+    }
     if let Some(diff) = &tool.diff {
         content.push(json!({
             "type": "diff",
@@ -189,7 +226,8 @@ fn tool_content(tool: &Tool, cwd: &std::path::Path) -> Vec<Value> {
             "newText": diff.new,
         }));
     }
-    if let Some(output) = &tool.output {
+    let shown_elsewhere = terminal.is_some() && tool.state != Some(ToolState::Failed);
+    if let Some(output) = tool.output.as_ref().filter(|_| !shown_elsewhere) {
         content.push(json!({ "type": "content", "content": { "type": "text", "text": output } }));
     }
     content
@@ -469,6 +507,83 @@ mod tests {
             vec![json!({"sessionUpdate":"available_commands_update",
                 "availableCommands":[{"name":"compact","description":"Shrink it"}]})]
         );
+    }
+
+    /// The context's size and what the conversation cost are one usage update once the size is known, the cost being added when it is; the name of the conversation is its own update.
+    #[test]
+    fn usage_and_title_are_reported() {
+        let mut translator = Translator::new(PathBuf::from("/w"));
+        let spent = Event::Spent(omc_wire::Spent {
+            models: vec![omc_wire::ModelSpend {
+                model: "m".to_owned(),
+                cost: Some(12_500),
+                ..omc_wire::ModelSpend::default()
+            }],
+        });
+        assert!(translator.updates(&spent).is_empty());
+        let used = Event::Used(omc_wire::Usage {
+            used: 120,
+            size: 1000,
+            written: 5,
+        });
+        assert_eq!(
+            translator.updates(&used),
+            vec![
+                json!({"sessionUpdate":"usage_update","used":120,"size":1000,
+                "cost":{"amount":0.0125,"currency":"USD"}})
+            ]
+        );
+        let unpriced = Event::Spent(omc_wire::Spent::default());
+        assert_eq!(
+            translator.updates(&unpriced),
+            vec![json!({"sessionUpdate":"usage_update","used":120,"size":1000})]
+        );
+        assert_eq!(
+            translator.updates(&Event::Titled("Fix it".to_owned())),
+            vec![json!({"sessionUpdate":"session_info_update","title":"Fix it"})]
+        );
+    }
+
+    /// A call whose command runs in the client's terminal carries the terminal as content, which later reports keep, with the text it printed left to the terminal unless the call failed; a subagent's call is reported under its nested id throughout.
+    #[test]
+    fn a_terminal_is_content_of_its_call() {
+        let mut translator = Translator::new(PathBuf::from("/w"));
+        let started = tool(json!({
+            "id": "outer:t9", "title": "bash", "kind": "Execute",
+            "state": "Running", "target": "ls", "parent": "outer"
+        }));
+        translator.updates(&started);
+        let made = tool(json!({ "id": "outer:t9", "terminal": "term-1" }));
+        assert_eq!(
+            translator.updates(&made),
+            vec![
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"outer:t9",
+                "content":[{"type":"terminal","terminalId":"term-1"}]})
+            ]
+        );
+        let done = tool(json!({ "id": "outer:t9", "state": "Done", "output": "exit code: 0\nhi" }));
+        assert_eq!(
+            translator.updates(&done),
+            vec![
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"outer:t9",
+                "status":"completed","content":[{"type":"terminal","terminalId":"term-1"}]})
+            ]
+        );
+        let failed = tool(json!({ "id": "outer:t9", "state": "Failed", "output": "timed out" }));
+        let [update] = translator.updates(&failed).try_into().unwrap();
+        assert_eq!(update["content"][0]["type"], "terminal");
+        assert_eq!(update["content"][1]["content"]["text"], "timed out");
+
+        let own = tool(json!({
+            "id": "t1", "title": "bash", "kind": "Execute", "state": "Running", "target": "pwd"
+        }));
+        translator.updates(&own);
+        let [update] = translator
+            .updates(&tool(json!({ "id": "t1", "terminal": "term-2" })))
+            .try_into()
+            .unwrap();
+        assert_eq!(update["toolCallId"], "t1");
+        assert_eq!(update["content"][0]["terminalId"], "term-2");
     }
 
     /// A permission to run a command, with one choice of each verdict.

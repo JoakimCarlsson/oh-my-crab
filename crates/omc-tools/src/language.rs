@@ -14,7 +14,7 @@ use crate::navigation::{
     Applied, Chosen, CodeAction, LanguageError, Location, Lookup, Renamed, ServerStatus, Spot,
     Symbol, cannot_navigate,
 };
-use crate::tools::write_atomic;
+use crate::sandbox::Sandbox;
 
 /// How long a write waits for fresh diagnostics of the files it changed.
 pub const DIAGNOSTICS_WAIT: Duration = Duration::from_secs(3);
@@ -245,10 +245,14 @@ pub(crate) struct Written {
     pub(crate) formatted: bool,
 }
 
-/// Has the files a tool has just written formatted, all at once, writing back each one the formatting changed, and returns what is wrong with them as a block to add to the tool's result; empty when there is no service or nothing is wrong.
+/// Has the files a tool has just written formatted, all at once, writing back each one the formatting changed through `sandbox`, and returns what is wrong with them as a block to add to the tool's result; empty when there is no service or nothing is wrong.
 ///
 /// Each file's `text` and `formatted` are brought up to date. A formatted text that cannot be written, or that does not come within [`FORMAT_WAIT`], is left unwritten, and the file stays as the tool wrote it.
-pub(crate) async fn settle(languages: &Languages, files: &mut [Written]) -> String {
+pub(crate) async fn settle(
+    sandbox: &Sandbox,
+    languages: &Languages,
+    files: &mut [Written],
+) -> String {
     let Some(service) = languages.get() else {
         return String::new();
     };
@@ -258,7 +262,7 @@ pub(crate) async fn settle(languages: &Languages, files: &mut [Written]) -> Stri
     let formatted = futures_util::future::join_all(formatting).await;
     for (file, formatted) in files.iter_mut().zip(formatted) {
         if let Some(text) = formatted.ok().flatten().filter(|text| *text != file.text)
-            && write_atomic(&file.path, text.as_bytes()).is_ok()
+            && sandbox.store(&file.path, &text).await.is_ok()
         {
             file.text = text;
             file.formatted = true;
@@ -356,6 +360,11 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// A sandbox over the crate's own folder, which writes straight to the disk.
+    fn sandbox() -> Sandbox {
+        Sandbox::new(env!("CARGO_MANIFEST_DIR")).unwrap()
+    }
 
     /// A language service that formats by making text upper case, and says what it was told to.
     #[derive(Default)]
@@ -462,7 +471,10 @@ pub(crate) mod tests {
             text: "x".to_owned(),
             formatted: false,
         }];
-        assert_eq!(settle(&Languages::default(), &mut files).await, "");
+        assert_eq!(
+            settle(&sandbox(), &Languages::default(), &mut files).await,
+            ""
+        );
         assert!(!files[0].formatted);
     }
 
@@ -498,7 +510,12 @@ pub(crate) mod tests {
             })
             .collect();
         let started = tokio::time::Instant::now();
-        settle(&Languages::new(Some(Arc::new(Slow))), &mut files).await;
+        settle(
+            &sandbox(),
+            &Languages::new(Some(Arc::new(Slow))),
+            &mut files,
+        )
+        .await;
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(files.iter().all(|file| file.formatted));
         let _ = std::fs::remove_dir_all(&dir);
@@ -527,7 +544,7 @@ pub(crate) mod tests {
             formatted: false,
         }];
         assert!(
-            settle(&languages, &mut files)
+            settle(&sandbox(), &languages, &mut files)
                 .await
                 .contains("found once loaded")
         );
@@ -552,6 +569,6 @@ pub(crate) mod tests {
             text: "x".to_owned(),
             formatted: false,
         }];
-        assert_eq!(settle(&languages, &mut files).await, "");
+        assert_eq!(settle(&sandbox(), &languages, &mut files).await, "");
     }
 }

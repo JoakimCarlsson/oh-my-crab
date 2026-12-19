@@ -1,6 +1,7 @@
 //! The tool abstraction, its registry and the built-in tools.
 
 mod checkpoint;
+mod client;
 mod coerce;
 mod deferral;
 pub mod dependencies;
@@ -22,6 +23,7 @@ mod tools;
 mod testutil;
 
 pub use checkpoint::Checkpoint;
+pub use client::{CLIENT_WAIT, FileService, TerminalService};
 pub use deferral::{DEFAULT_DEFERRED, DEFERRED_VARIABLE, Deferral};
 pub use error::ToolError;
 pub use host::{Host, PlanVerdict};
@@ -45,8 +47,9 @@ pub use tool::{
     parse_args, sanitize,
 };
 pub use tools::{
-    Ask, AstEdit, AstGrep, Bash, CheckpointTool, ContextNotes, DependencyAudit, Edit, Eval,
-    ExitPlanMode, GitHub, Glob, Grep, LOAD_TOOLS, LoadTools, Lsp, MemoryEdit, MemorySearch,
-    NewContext, Read, Remember, Rewind, SetTitle, Show, Skill, Todo, Wait, WebSearch, Write,
-    attached_image, encoded_image, one_line_summary, snapshot_tag,
+    AUDIO_FORMATS, Ask, AstEdit, AstGrep, Audio, AudioFormat, Bash, CheckpointTool, ContextNotes,
+    DependencyAudit, Edit, Eval, ExitPlanMode, GitHub, Glob, Grep, LOAD_TOOLS, LoadTools, Lsp,
+    MAX_AUDIO_BYTES, MemoryEdit, MemorySearch, NewContext, Read, Remember, Rewind, SetTitle, Show,
+    Skill, Todo, Wait, WebSearch, Write, attached_audio, attached_image, audio_media_type,
+    encoded_image, one_line_summary, snapshot_tag,
 };

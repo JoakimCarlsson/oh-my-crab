@@ -1,0 +1,27 @@
+[package]
+name = "omc-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "crab as an agent of the Agent Client Protocol, driven over JSON-RPC lines"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = "0.23.1"
+dirs = "7.0.0"
+omc-session = { version = "0.1.11", path = "../omc-session" }
+omc-tools = { version = "0.1.11", path = "../omc-tools" }
+omc-wire = { version = "0.1.11", path = "../omc-wire" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = [
+  "rt",
+  "macros",
+  "io-std",
+  "io-util",
+  "sync",
+  "time",
+] }

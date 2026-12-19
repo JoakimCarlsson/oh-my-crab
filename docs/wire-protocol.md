@@ -41,7 +41,10 @@ below.
   `implementation`, `references`, `hover`, `document_symbols`,
   `workspace_symbols`, `workspace_diagnostics`, `rename`, `format_range`,
   `code_actions`, `apply_code_action`, `will_rename_file`, `file_renamed`,
-  `status`, `reload`), `LanguageAnswer` (`formatted`, `diagnostics`,
+  `status`, `reload`), `FileAsk` (`read`, `write`), `FileAnswer` (`text`,
+  `written`, `failed`), `TerminalAsk` (`create`, `output`, `wait_for_exit`,
+  `kill`, `release`), `TerminalAnswer` (`created`, `output`, `exited`, `done`,
+  `failed`), `LanguageAnswer` (`formatted`, `diagnostics`,
   `locations`, `hover`, `symbols`, `edits`, `unsupported`, `no_server`,
   `failed`, `actions`, `applied`, `servers`, `done`), `Severity` (`error`, `warning`, `information`, `hint`),
   `SignIn` (`browser`, `device_code`, `api_key`, `none`), `ServerWire`
@@ -77,7 +80,7 @@ out is refused as a bad command.
    the client can send `Open` again.
 3. The client sends `Prompt`. Crab streams the turn as events: `Started`,
    `Said`, `Thought`, `Tool`, `Used`, `Spent`, `Plan`, `Show`, `Background`, and requests that
-   wait on the client (`Ask`, `Inquire`, `Language`). The turn ends with
+   wait on the client (`Ask`, `Inquire`, `Language`, `File`, `Terminal`). The turn ends with
    exactly one `Finished`, or with `SignedOut` when the account needs signing
    in again.
 4. Between turns, and during them, the client may send `Set`, `Rename`,
@@ -131,10 +134,12 @@ answers under the same ticket:
 | `Ask`         | `Choose`       | The tool call waits until the turn is stopped. |
 | `Inquire`     | `Answer`       | The `ask` tool waits until the turn is stopped.|
 | `Language`    | `Language`     | Crab gives up after the wait it asked for.     |
+| `File`        | `File`         | The read falls back to the disk; a write fails its tool call. |
+| `Terminal`    | `Terminal`     | The `bash` call fails after the wait it asked for. |
 | `Trust`       | `Trust`        | The project stays untrusted.                   |
 
 Tickets are numbered from 1 and count up separately for each family: `Ask` and
-`Inquire` share one counter, `Language`, `Trust` and `Queued` each have their
+`Inquire` share one counter, `Language`, `File`, `Terminal`, `Trust` and `Queued` each have their
 own. A ticket is only meaningful together with the command that answers it.
 An answer under a ticket crab no longer waits on is ignored without an event.
 
@@ -382,6 +387,11 @@ keeping the fields that are `null` in the update.
   subagent call's id and `agent` to the subagent's kind. Nested subagents
   chain the ids: `a:b:c` has the parent `a:b`. A subagent's own `task` call
   is reported the same way, its `agent` saying what kind it starts.
+- A `bash` call that runs through the client's terminal (see
+  [`Terminal`](#terminal-1)) gets a `Tool` event with only `terminal` set, as
+  soon as its terminal exists. Unlike the other fields it is left out of the
+  JSON when empty.
+
 
 ### Other rules
 
@@ -424,6 +434,8 @@ Opens the conversation; it must come before anything else. Carries an
 | `languages`    | bool                       | default  | Whether the client answers `Language` requests; crab then starts no language servers of its own.                             |
 | `navigation`   | bool                       | default  | Whether the client, which set `languages`, also answers the questions about code of the `lsp` tool; see [`Language`](#language-1). Means nothing without `languages`. |
 | `exhibits`     | bool                       | default  | Whether the client shows the reader the exhibits of [`Show`](#show): the agent is then given the `show` tool. A client that leaves it out is never sent a `Show`. |
+| `files`        | bool                       | default  | Whether the client answers [`File`](#file-1) requests: it serves text files, so crab asks it, before the disk, for the text of the files the agent reads, and has it write the files the agent writes. A client that leaves it out is never sent one. |
+| `terminals`    | bool                       | default  | Whether the client answers [`Terminal`](#terminal-1) requests: it runs the foreground commands of `bash` in terminals of its own. A client that leaves it out is never sent one. |
 
 The shortest valid `Open`:
 
@@ -434,7 +446,7 @@ The shortest valid `Open`:
 With every field:
 
 ```json
-{"Open":{"directory":"/home/me/project","home":null,"provider":"claude","model":"claude-sonnet-4-5","yolo":false,"tools":[{"name":"files","reach":{"Command":{"program":"mcp-files","args":["--root","."],"env":[["LOG","warn"]]}}},{"name":"issues","reach":{"Http":{"url":"https://example.com/mcp","headers":[["Authorization","Bearer x"]]}}}],"denied":["web_search"],"disabled":["AGENTS.md"],"conversation":"c-42","history":null,"keep":50,"defaults":[["effort","high"]],"before":null,"languages":true,"navigation":true,"exhibits":true}}
+{"Open":{"directory":"/home/me/project","home":null,"provider":"claude","model":"claude-sonnet-4-5","yolo":false,"tools":[{"name":"files","reach":{"Command":{"program":"mcp-files","args":["--root","."],"env":[["LOG","warn"]]}}},{"name":"issues","reach":{"Http":{"url":"https://example.com/mcp","headers":[["Authorization","Bearer x"]]}}}],"denied":["web_search"],"disabled":["AGENTS.md"],"conversation":"c-42","history":null,"keep":50,"defaults":[["effort","high"]],"before":null,"languages":true,"navigation":true,"exhibits":true,"files":true,"terminals":true}}
 ```
 
 #### `ToolServer` and `Reach`
@@ -453,6 +465,11 @@ A `ToolServer` is one tool server, by the name its tools are filed under:
   added over crab's own environment). All three are required.
 - `Http`: an HTTP address. Fields `url` (string) and `headers` (list of pairs
   sent with every request). Both are required.
+- `Sse`: an HTTP address that speaks the older event stream transport of tool
+  servers: crab opens one event stream there, which names where to post
+  requests and carries the answers. Fields `url` (string) and `headers` (list
+  of pairs sent with every request). Both are required. A crab that predates
+  `Sse` refuses an `Open` that carries it.
 
 A server crab cannot reach is reported on standard error and left out; the
 conversation opens without it. Crab also reads tool servers from files, the
@@ -474,6 +491,20 @@ running.
 ```json
 {"Prompt":{"text":"Fix the failing test","files":["/home/me/project/log.txt"],"turn":"t-7","context":null}}
 ```
+
+Files that are images (PNG, JPEG, GIF, WebP) are shown to the model with the
+prompt, shrunk as `read` shrinks images. Files that are audio, `.wav`
+(`audio/wav`) and `.mp3` (`audio/mpeg`), in any case and up to 10 MiB, are
+played to the model with the prompt when it takes audio input: the model
+catalog says so, and the provider's wire has a part for audio (`input_audio`
+on Chat Completions and Responses, `inlineData` on Gemini; the Anthropic
+Messages wire has none). For any other model, and for a file that is too large
+or is not what its extension says, the text of the prompt says that the audio
+file is attached at its path and could not be played, and nothing fails. A
+model changed in the middle of the conversation is told the same, in place of
+the audio, from then on. The formats and the limit are public in the
+`omc_tools` crate (`AUDIO_FORMATS`, `audio_media_type`, `MAX_AUDIO_BYTES`), so
+a client can check a file before it sends it.
 
 `/compact`, optionally followed by what the summary should keep, compacts the
 conversation instead of starting a normal turn; it takes no files and is
@@ -747,6 +778,57 @@ language servers count UTF-16 code units converts.
 {"Language":{"ticket":16,"answer":{"done":{}}}}
 ```
 
+### `File`
+
+Answers a `File` request under `ticket`.
+
+| Field    | Type         | Presence | Meaning                     |
+| -------- | ------------ | -------- | --------------------------- |
+| `ticket` | integer      | required | The request being answered. |
+| `answer` | `FileAnswer` | required | The answer.                 |
+
+`FileAnswer` is one of (note the snake_case tags):
+
+- `text`: field `text` (string), the text asked for.
+- `written`: no fields; the file was written.
+- `failed`: field `reason` (string), why the client cannot do what it was
+  asked, in a sentence the agent can be shown.
+
+```json
+{"File":{"ticket":1,"answer":{"text":{"text":"fn main() {}\n"}}}}
+{"File":{"ticket":2,"answer":{"written":{}}}}
+{"File":{"ticket":3,"answer":{"failed":{"reason":"the file is not open"}}}}
+```
+
+### `Terminal`
+
+Answers a `Terminal` request under `ticket`.
+
+| Field    | Type             | Presence | Meaning                     |
+| -------- | ---------------- | -------- | --------------------------- |
+| `ticket` | integer          | required | The request being answered. |
+| `answer` | `TerminalAnswer` | required | The answer.                 |
+
+`TerminalAnswer` is one of (note the snake_case tags):
+
+- `created`: field `id` (string), what the other requests call the terminal.
+- `output`: fields `output` (string), `truncated` (bool, default) and `exit`
+  (optional `TerminalExit`, set once the command ended).
+- `exited`: field `exit` (`TerminalExit`).
+- `done`: no fields; a `kill` or `release` was done.
+- `failed`: field `reason` (string).
+
+A `TerminalExit` has `code` (optional integer, set when the command ended by
+itself) and `signal` (optional string, the signal that ended it).
+
+```json
+{"Terminal":{"ticket":1,"answer":{"created":{"id":"term-1"}}}}
+{"Terminal":{"ticket":2,"answer":{"exited":{"exit":{"code":0,"signal":null}}}}}
+{"Terminal":{"ticket":3,"answer":{"output":{"output":"ok\n","truncated":false,"exit":{"code":0,"signal":null}}}}}
+{"Terminal":{"ticket":4,"answer":{"done":{}}}}
+{"Terminal":{"ticket":5,"answer":{"failed":{"reason":"no such terminal"}}}}
+```
+
 ### `Trust`
 
 Answers a `Trust` request under `ticket`.
@@ -859,8 +941,8 @@ Takes the last reply back out of the conversation and answers the reader's
 last prompt again. The conversation is cut back to before that prompt, crab
 sends `Resumed` with the turns left, and a turn starts with the prompt as the
 reader wrote it, under the `turn` id it was saved with (none for a
-conversation that is not saved), and ends with `Finished`. Images attached to
-the prompt are sent again; files that are not images are not read again.
+conversation that is not saved), and ends with `Finished`. Images and audio
+attached to the prompt are sent again; other files are not read again.
 Fails with `Failed` while a turn is running or when the conversation has no
 prompt. The same as the prompt `/retry`.
 
@@ -1230,6 +1312,7 @@ The agent started using a tool, or said more about one it is using. Carries a
 | `parent`   | string      | optional | The subagent call whose work this is.                                                   |
 | `agent`    | string      | optional | The kind of subagent this call starts, or that made a nested call.                      |
 | `worktree` | `Worktree`  | optional | The copy an isolated subagent works in, a git worktree or a clone, and what became of its changes. |
+| `terminal` | string      | default  | The id of the client's terminal the call's command runs in, when it does; crab leaves it out otherwise. |
 
 `Kind` is one of `Read`, `Edit`, `Search`, `Execute`, `Fetch` and `Other`.
 `read` of a web address is `Fetch`; `debug` is `Execute` when it launches,
@@ -1608,6 +1691,88 @@ crab gives up on it after the wait, failing that tool call alone.
 {"Language":{"ticket":19,"ask":{"file_renamed":{"from":"/home/me/project/src/util.rs","to":"/home/me/project/src/helpers.rs"}}}}
 {"Language":{"ticket":20,"ask":{"status":{}}}}
 {"Language":{"ticket":21,"ask":{"reload":{"server":"rust-analyzer","near":null}}}}
+```
+
+### `File`
+
+Crab asks the client for a text file, or has it write one, and waits for a
+`File` command under the ticket. Sent only to a client that set `files` in
+`Open`. Carries a `FileRequest` with `ticket` (integer) and `ask` (`FileAsk`).
+
+`FileAsk` is one of (snake_case tags):
+
+- `read`: fields `path` (path, absolute), `line` (optional integer, counted
+  from one) and `limit` (optional integer). Give the text of the file as the
+  client has it, unsaved changes included, from line `line` on and at most
+  `limit` lines; crab itself always asks for the whole file, as it needs the
+  whole text to tag it. Answer with `text`, or with `failed` when the client
+  does not have the file, and crab reads it from the disk.
+- `write`: fields `path` (path, absolute) and `content` (string). Make the file
+  hold exactly this, creating it and its folders when it does not exist; answer
+  with `written`, or with `failed`.
+
+Crab asks for the text of a file when the `read` tool reads a text file, and
+when `edit` loads the file it edits; images, PDFs, archives, databases and
+other binary files are always read from the disk. It has the client write
+every file the agent writes: `write`, `edit`, `ast_edit`, and what `lsp`
+renames, formats and applies, as well as the text a language service formats
+after a write. A `failed` write, or none within thirty seconds, fails that tool
+call and crab writes nothing to the disk behind the client's back, putting
+back through the client the files of the call it had written. A file `lsp`
+moves is still removed from the disk by crab, and `ast_edit` refuses to write
+a file whose text the client holds with changes the disk does not.
+
+```json
+{"File":{"ticket":1,"ask":{"read":{"path":"/home/me/project/src/lib.rs","line":null,"limit":null}}}}
+{"File":{"ticket":2,"ask":{"write":{"path":"/home/me/project/src/lib.rs","content":"fn main() {}\n"}}}}
+```
+
+### `Terminal`
+
+Crab asks the client to run a command, or to do something with the terminal of
+one, and waits for a `Terminal` command under the ticket. Sent only to a client
+that set `terminals` in `Open`. Carries a `TerminalRequest` with `ticket`
+(integer) and `ask` (`TerminalAsk`).
+
+`TerminalAsk` is one of (snake_case tags):
+
+- `create`: fields `command` (string), `args` (list of string), `env` (object
+  of string to string), `cwd` (optional path) and `output_limit` (optional
+  integer, bytes). Start the command in a new terminal without waiting for it;
+  answer with `created`. When the terminal keeps more than `output_limit`
+  bytes of output it drops the oldest, at a character boundary.
+- `output`: field `id` (string). Give what the terminal printed so far, whether
+  that was cut to the limit, and how the command ended when it has; answer
+  with `output`.
+- `wait_for_exit`: field `id`. Answer with `exited` once the command ended.
+- `kill`: field `id`. End the command and keep the terminal, whose output can
+  still be asked for; answer with `done`.
+- `release`: field `id`. End the command if it still runs and free the
+  terminal, whose id crab does not use again; answer with `done`.
+
+A foreground `bash` call runs through the client when it set `terminals`: crab
+runs the call's command line as `bash -c <command line>` (`cmd /C` on Windows)
+in the working directory, waits for it to end for as long as the call's timeout,
+kills it when the timeout passes and when the turn is cancelled, asks for the
+output, and always releases the terminal. The result the model reads has the
+shape of a local run's: `exit code: N` (or `terminated by a signal`), then the
+output, with a note when the terminal cut it. A `failed` answer to `create`, or
+no answer within thirty seconds, fails the call; crab does not then run the
+command itself. Every check that refuses or rewrites a `bash` call applies
+before the command is sent. Commands started in the background, and the
+read-only `bash` of agents marked read-only, still run in crab.
+
+As soon as the terminal exists, crab sends a [`Tool`](#tool) event for the
+call with `terminal` set to its id, so that the client can show the terminal in
+place of the call's text output. Requests other than `wait_for_exit` get thirty
+seconds to be answered.
+
+```json
+{"Terminal":{"ticket":1,"ask":{"create":{"command":"bash","args":["-c","cargo test"],"env":{},"cwd":"/home/me/project","output_limit":4194304}}}}
+{"Terminal":{"ticket":2,"ask":{"wait_for_exit":{"id":"term-1"}}}}
+{"Terminal":{"ticket":3,"ask":{"output":{"id":"term-1"}}}}
+{"Terminal":{"ticket":4,"ask":{"kill":{"id":"term-1"}}}}
+{"Terminal":{"ticket":5,"ask":{"release":{"id":"term-1"}}}}
 ```
 
 ### `Finished`

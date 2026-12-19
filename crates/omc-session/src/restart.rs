@@ -165,10 +165,14 @@ impl Session {
                 .find(|(marked, _)| *marked == at)
                 .map(|(_, mark)| mark)
         });
-        let images = match self.history.get(at + 1) {
-            Some(Message::Images(images)) => images.clone(),
-            _ => Vec::new(),
-        };
+        let mut images = omc_providers::Attachments::default();
+        for message in &self.history[at + 1..] {
+            match message {
+                Message::Images(held) => images.images.extend(held.iter().cloned()),
+                Message::Audio(held) => images.audio.extend(held.iter().cloned()),
+                _ => break,
+            }
+        }
         let told = match (&mark, &self.history[at]) {
             (Some(mark), _) => mark.text.clone(),
             (None, Message::User(text)) => text.clone(),
@@ -272,7 +276,7 @@ impl Session {
             text: prompt.clone(),
             files: Vec::new(),
         };
-        self.start(Job::Prompt(prompt, Vec::new()), Some(mark));
+        self.start(Job::Prompt(prompt, Default::default()), Some(mark));
         if self.running.is_none() {
             self.say(Event::Finished(Some(
                 "the turn of the handed-over conversation could not start".to_owned(),

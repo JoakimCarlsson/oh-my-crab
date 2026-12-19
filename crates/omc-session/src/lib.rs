@@ -6,6 +6,7 @@
 //! so another program can hold the conversation.
 
 mod bridge;
+mod clients;
 mod edits;
 mod fusion;
 mod goal;
@@ -33,6 +34,7 @@ mod shared;
 mod slots;
 mod snapshots;
 mod spend;
+mod tickets;
 mod toolset;
 mod touched;
 mod traced;

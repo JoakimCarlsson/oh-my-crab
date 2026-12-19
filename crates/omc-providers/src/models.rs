@@ -455,6 +455,17 @@ impl ModelInfo {
     pub fn takes_images(&self) -> bool {
         self.input.iter().any(|kind| kind == "image")
     }
+
+    /// Whether the model takes audio as input.
+    pub fn takes_audio(&self) -> bool {
+        self.input.iter().any(|kind| kind == "audio")
+    }
+}
+
+/// Whether `model` of `provider` is played audio the reader attached to a prompt: the catalog says it takes audio input, and the wire the provider speaks has a part to carry it, as the Chat Completions, Responses and Gemini wires do and the Anthropic Messages wire does not.
+pub fn takes_audio(provider: Provider, model: &str) -> bool {
+    let carried = !provider.wire().is_anthropic();
+    carried && model_info(provider, model).is_some_and(|info| info.takes_audio())
 }
 
 /// What the model catalog says of `model` of `provider`, or nothing when the catalog does not describe it.
@@ -733,5 +744,16 @@ mod tests {
         assert_eq!(context_window(Provider::Codex, "gpt-5.6-luna"), 1_000_000);
         assert_eq!(context_window(Provider::Codex, "gpt-5.4-mini"), 272_000);
         assert_eq!(context_window(Provider::Codex, "gpt-5.5"), 272_000);
+    }
+
+    /// The catalog's audio input decides which models are played audio, and a wire without an audio part never is.
+    #[test]
+    fn audio_goes_to_models_the_catalog_says_take_it() {
+        assert!(takes_audio(Provider::Gemini, "gemini-2.5-flash"));
+        assert!(takes_audio(Provider::Mistral, "voxtral-small-latest"));
+        assert!(!takes_audio(Provider::Mistral, "codestral-latest"));
+        assert!(!takes_audio(Provider::Gemini, "gemini-2.5-flash-image"));
+        assert!(!takes_audio(Provider::Claude, "claude-opus-5-5"));
+        assert!(!takes_audio(Provider::Gemini, "no-such-model"));
     }
 }

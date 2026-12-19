@@ -60,6 +60,7 @@ fn bare(id: String) -> Tool {
         parent: None,
         agent: None,
         worktree: None,
+        terminal: None,
     }
 }
 
@@ -265,7 +266,7 @@ pub(crate) fn replay(
                     ));
                 }
             }
-            Message::Images(_) => {}
+            Message::Images(_) | Message::Audio(_) => {}
             Message::Compaction(compaction) => {
                 let Some(turn) = turns.last_mut() else {
                     continue;
@@ -375,6 +376,10 @@ pub(crate) fn translate(event: AgentEvent, window: u64) -> Option<Event> {
         }),
         AgentEvent::Spawned { id, agent, .. } => Event::Tool(Tool {
             agent: Some(agent),
+            ..bare(id)
+        }),
+        AgentEvent::Terminal { id, terminal } => Event::Tool(Tool {
+            terminal: Some(terminal),
             ..bare(id)
         }),
         AgentEvent::Worktree { id, path, merge } => Event::Tool(Tool {

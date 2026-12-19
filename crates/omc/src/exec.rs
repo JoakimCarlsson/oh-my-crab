@@ -173,6 +173,8 @@ fn opening(exec: &Exec, folder: PathBuf) -> Opening {
         languages: false,
         navigation: false,
         exhibits: false,
+        files: false,
+        terminals: false,
     }
 }
 

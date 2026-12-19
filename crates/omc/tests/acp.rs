@@ -50,6 +50,13 @@ fn initialize_errors_and_end_of_input() {
         initialized["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
         true
     );
+    let capabilities = &initialized["result"]["agentCapabilities"];
+    assert_eq!(capabilities["loadSession"], true);
+    assert_eq!(capabilities["promptCapabilities"]["image"], true);
+    assert_eq!(capabilities["promptCapabilities"]["audio"], true);
+    assert_eq!(capabilities["mcpCapabilities"]["http"], true);
+    assert_eq!(capabilities["mcpCapabilities"]["sse"], true);
+    assert!(capabilities.get("sessionCapabilities").is_none());
 
     writeln!(
         input,

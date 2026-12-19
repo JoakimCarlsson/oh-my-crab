@@ -255,6 +255,9 @@ pub trait Caller: Send + Sync {
     fn waited(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+
+    /// Tells the caller that the call this was made for runs its command in the terminal `terminal` of the client, as soon as it exists, so that the client can show the terminal in place of the call's text output; nothing is done by default.
+    fn terminal(&self, _terminal: &str) {}
 }
 
 /// A [`Caller`] that has no tools, for running a tool outside the agent loop.

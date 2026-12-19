@@ -18,7 +18,8 @@ crab acp [--provider <id>] [--model <id>] [--yolo]
   or a login made with crab's own means (see
   [getting started](getting-started.md#sign-in-to-a-provider)).
 - **`--model <id>`** starts sessions with that model; without it the provider's
-  default.
+  default. The client can change it afterwards, see
+  [Settings, modes and models](#settings-modes-and-models).
 - **`--yolo`** runs the tools that change things without asking. Without it
   crab asks the client for each approval, as described below.
 
@@ -26,12 +27,15 @@ crab acp [--provider <id>] [--model <id>] [--yolo]
 
 | Method | What crab does |
 | ------ | -------------- |
-| `initialize` | Answers with protocol version 1, `agentInfo` (`crab` and its version) and no `authMethods`. |
+| `initialize` | Answers with protocol version 1, its capabilities, `agentInfo` (`crab` and its version) and no `authMethods`. |
 | `authenticate` | Fails: crab offers no authentication methods. Sign in with crab's own means before starting it. |
-| `session/new` | Opens a conversation in `cwd` and answers with a new `sessionId`. |
-| `session/load` | Opens the saved conversation named `sessionId`, replays it, then answers. |
+| `session/new` | Opens a conversation in `cwd` and answers with a new `sessionId`, `configOptions`, `modes` and `models`. |
+| `session/load` | Opens the saved conversation named `sessionId`, replays it, then answers with `configOptions`, `modes` and `models`. |
 | `session/prompt` | Runs one turn and answers with its `stopReason`. |
 | `session/cancel` | Notification: stops the session's running turn. |
+| `session/set_config_option` | Changes a setting; answers with every config option as it now stands. |
+| `session/set_mode` | Changes the session's mode. For clients that predate config options. |
+| `session/set_model` | Changes the session's model. For clients that predate config options; this method is still unstable in the protocol. |
 
 Any other method is answered with error -32601. A line that is not JSON is
 answered with -32700, a message that is not a JSON-RPC 2.0 request,
@@ -43,10 +47,9 @@ notification or response with -32600, and parameters a method cannot use with
 `initialize` reports:
 
 - `loadSession`: true.
-- `promptCapabilities`: `embeddedContext` true; `image` and `audio` false,
-  because a crab prompt is text and files. A prompt with an image or audio
-  block is refused with -32602.
-- `mcpCapabilities`: `http` true, `sse` false.
+- `promptCapabilities`: `embeddedContext` true, `image` true, `audio` true.
+- `mcpCapabilities`: `http` true, `sse` true.
+- No `sessionCapabilities`.
 
 ### Sessions
 
@@ -59,8 +62,10 @@ connection; every message carries its `sessionId`.
 
 `mcpServers` become the conversation's tool servers: an entry without a `type`
 is a program crab starts (`command`, `args`, `env`), one of type `http` is an
-address it connects to (`url`, `headers`). One of type `sse` is refused with
--32602.
+address it connects to (`url`, `headers`), and one of type `sse` is an address
+it connects to over the older event stream transport, which the wire protocol
+calls `Sse` (see [tool servers](extending/mcp.md)). Any other type is refused
+with -32602.
 
 An opening that fails is answered with a JSON-RPC error carrying the reason;
 a signed-out account is error -32000 (`auth_required`).
@@ -68,9 +73,9 @@ a signed-out account is error -32000 (`auth_required`).
 `session/load` takes the same parameters as `session/new` plus the `sessionId`.
 Before it answers, crab sends the saved conversation as `session/update`
 notifications: a `user_message_chunk` for each past prompt, followed by what the
-agent did for it as the updates below. Crab's saved conversations keep each
-reply as one chunk, so a replayed message arrives whole. A session that is
-already open on the connection cannot be loaded again.
+agent did for it as the updates below, and the conversation's name. Crab's saved
+conversations keep each reply as one chunk, so a replayed message arrives
+whole. A session that is already open on the connection cannot be loaded again.
 
 After a session is created or loaded, crab sends an `available_commands_update`
 listing the commands and skills the agent offers behind a slash. A prompt that
@@ -86,6 +91,8 @@ elsewhere.
   becomes a line naming it;
 - an embedded text resource becomes its address followed by its contents in a
   fenced block; an embedded binary resource is mentioned by address only;
+- an `image` or `audio` block is attached as a file, see [Images](#images) and
+  [Audio](#audio);
 - blocks are separated by a blank line.
 
 While the turn runs crab sends `session/update` notifications:
@@ -97,6 +104,9 @@ While the turn runs crab sends `session/update` notifications:
 | a tool call | `tool_call` the first time, then `tool_call_update`, with `kind`, `status`, `title`, `content`, `locations` and `rawInput` where crab knows them |
 | the plan | `plan`, with every step `medium` priority |
 | the commands behind a slash | `available_commands_update` |
+| how full the context is, and what the conversation has cost | `usage_update`: `used` and `size` in tokens, and `cost` in US dollars when crab knows the models' prices |
+| the conversation's name | `session_info_update` with its `title` |
+| settings that changed by themselves | `config_option_update`, and `current_mode_update` when the mode changed |
 
 A tool's `kind` is the one crab reports (`read`, `edit`, `search`, `execute`,
 `fetch`), `think` for the plan tools, otherwise `other`. A file change is sent
@@ -105,10 +115,9 @@ tool printed is `content` text. Crab has no separate input for a
 tool call, so `rawInput` is sent only for a command (`command`), a search
 (`query`) and a fetch (`url`), and holds what the call works on.
 
-Everything else crab reports, such as token use, cost, settings, model
-fallbacks and fusion plans, has no ACP counterpart and is not sent. A failure
-that happens while a turn is already under way is written to standard error;
-the turn goes on.
+Everything else crab reports, such as model fallbacks and fusion plans, has no
+ACP counterpart and is not sent. A failure that happens while a turn is already
+under way is written to standard error; the turn goes on.
 
 The prompt request is answered when the turn ends:
 
@@ -121,6 +130,62 @@ The prompt request is answered when the turn ends:
 
 Only one turn runs in a session at a time; a second `session/prompt` for it is
 refused with -32600.
+
+### Images
+
+An `image` block that carries `data` is decoded and saved as a file in a folder
+of the session's own, `oh-my-crab/acp/<session id>` under the user's cache
+folder, and attached to the prompt like any other file, so the model is shown
+it as crab shows the images it reads. The folder is removed when the session
+closes, which also happens when standard input ends. The `mimeType` must be
+`image/png`, `image/jpeg`, `image/gif` or `image/webp`, the data must be base64
+of such an image, and the image must not be larger than crab accepts (larger
+pictures are shrunk for the model, as `read` shrinks them); anything else is
+refused with -32602 and the reason. An image block without data whose `uri` is
+a `file://` address is attached as that file. A model that cannot take images
+is told the image is attached and cannot be shown.
+
+### Audio
+
+An `audio` block is saved and attached exactly as an image is: base64 `data`
+and a `mimeType`, saved in the session's folder with the extension of its
+format. The formats are those crab plays to a model, which `omc_tools` lists:
+`audio/wav` (also named `audio/x-wav` or `audio/wave`) and `audio/mpeg` (also
+`audio/mp3`), up to 10 MiB, and the bytes must be what the type says; anything
+else, and a block without data, is refused with -32602 and the reason. A model
+whose catalog entry lists audio input is played the audio with the prompt;
+for any other model the prompt says the audio is attached and could not be
+played.
+
+### Settings, modes and models
+
+Crab reports what can be changed about a conversation as settings (see
+[wire protocol](wire-protocol.md)). They reach an ACP client in three forms,
+kept in step:
+
+- **`configOptions`** in the `session/new` and `session/load` responses: one
+  `select` option for each setting that has values to pick, in crab's order,
+  with the setting's id as the option's id and its picks as the values. The
+  category of a setting is `model`, `mode` or `thought_level` for those three
+  (the model, the mode that picks asking, running freely or planning, and the
+  effort), and `_crab_` followed by crab's own category for the others, such as
+  the prompt cache or memory; a client may ignore categories it does not know.
+  `session/set_config_option` with a `configId` and a `value` that is one of
+  the option's values changes the setting and answers with the whole list once
+  crab has reported the change. Boolean options are never offered, so a
+  boolean `value` is refused.
+- **`modes`** and **`session/set_mode`**, from the setting of the mode
+  category, with `current_mode_update` when the mode changes by itself, such as
+  when a plan is approved.
+- **`models`** and **`session/set_model`**, from the setting of the model
+  category.
+
+A setting that changes by itself, or because a prompt such as `/plan` was
+sent, is told with a `config_option_update` holding the whole list. An unknown
+id, or a value that is not one of the setting's values, is refused with
+-32602. A change crab refuses, such as one a hook blocks, fails the request
+with the reason, and one crab does not report within thirty seconds fails it
+too.
 
 ### Approvals
 
@@ -149,16 +214,66 @@ counterpart and are abandoned, so the agent carries on without an answer.
 Crab's requests for the client's language services are answered as
 unsupported, and crab uses its own.
 
+### The client's files
+
+When the client's `initialize` says `fs.readTextFile` or `fs.writeTextFile`,
+crab opens the session so that the harness asks the client for the files the
+agent reads and has it write the files the agent writes (see `File` in the
+[wire protocol](wire-protocol.md)):
+
+- a read of a text file is `fs/read_text_file` with `sessionId`, `path`, and
+  `line` and `limit` when crab asks for a part; the `content` the client
+  answers is what the agent reads, unsaved editor changes included. An error
+  answer makes crab read the file from the disk instead;
+- a write is `fs/write_text_file` with `sessionId`, `path` and `content`, and
+  nothing is written to the disk by crab: an error answer fails the agent's
+  tool call.
+
+A client that offers only one half gets the other half as if it had offered
+neither: without `readTextFile` crab reads the disk, and without
+`writeTextFile` crab itself writes the file, creating its folders, and tells
+the agent it was written. Crab waits thirty seconds for an answer. A request the
+client is still working on when the session ends is dropped, and so is the
+answer to one the turn no longer waits for.
+
+### The client's terminals
+
+When the client's `initialize` says `terminal: true`, the foreground `bash`
+commands of the agent run in terminals of the client, as the `Terminal`
+requests of the [wire protocol](wire-protocol.md) say, each as the ACP method
+of its name:
+
+| Crab asks | ACP request |
+| --------- | ----------- |
+| to run a command | `terminal/create` with `command`, `args`, `env` as `{name, value}` pairs, `cwd` and `outputByteLimit` |
+| for the output | `terminal/output`; the answer's `output`, `truncated` and `exitStatus` (`exitCode`, `signal`) are crab's |
+| to wait for the end | `terminal/wait_for_exit`; the `exitCode` and `signal` answered |
+| to stop the command | `terminal/kill` |
+| to free the terminal | `terminal/release` |
+
+Each request carries the `sessionId`. Crab releases every terminal itself, and
+one the session leaves behind when it closes is released then. As soon as a
+terminal exists the call's `tool_call_update` carries `{ "type": "terminal",
+"terminalId": ... }` as its content, so the client shows the live terminal; the
+later updates of the call keep it, and carry the text the command printed only
+when the call failed. A subagent's call is reported under its nested id, the
+terminal's report included.
+
+A client that does not say it has terminals gets crab's own shell, as before.
+
 ## What is not supported
 
-- Images and audio in prompts.
-- `sse` tool servers.
-- Session modes, model selection and other configuration options: crab's
-  settings are not offered through ACP; use `--provider` and `--model`.
-- Client file system and terminal methods (`fs/*`, `terminal/*`): crab reads
-  and writes files and runs commands itself.
-- `session/list`, `session/set_mode` and any other method not in the table
-  above.
+- `session/list`: crab's library has no call that lists the saved
+  conversations of a folder, so the capability is not offered.
+- `session/options`, `session/resume`, `session/close`, `session/delete`, and
+  initial `configOptions` on `session/new` and `session/load`.
+- Config options of type `boolean`.
+- Text files only: a client's `fs/read_text_file` serves the text crab reads
+  and edits, while images, PDFs and other binary files are read from the disk.
+- Commands the agent leaves running in the background, and the read-only
+  `bash` of agents marked read-only, run in crab even when the client has
+  terminals.
+- Any other method not in the table above.
 
 ## Example client configuration
 
@@ -177,14 +292,17 @@ clients use:
 ```
 
 A session by hand, as the client's lines (`>`) and crab's (`<`), where the
-markers are not part of the protocol:
+markers are not part of the protocol and long lines are cut:
 
 ```text
 > {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
-< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":false}},"agentInfo":{"name":"crab","title":"crab","version":"0.1.11"},"authMethods":[]}}
+< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true}},"agentInfo":{"name":"crab","title":"crab","version":"0.1.11"},"authMethods":[]}}
 > {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/home/me/project","mcpServers":[]}}
-< {"jsonrpc":"2.0","id":2,"result":{"sessionId":"crab-18a2f3c4d5e6f708-0"}}
-> {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","prompt":[{"type":"text","text":"Reply with one word."}]}}
+< {"jsonrpc":"2.0","id":2,"result":{"sessionId":"crab-18a2f3c4d5e6f708-0","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-haiku-5-5","options":[…]},…],"modes":{…},"models":{…}}}
+> {"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","configId":"effort","value":"high"}}
+< {"jsonrpc":"2.0","id":3,"result":{"configOptions":[…]}}
+> {"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","prompt":[{"type":"text","text":"Reply with one word."}]}}
 < {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello"}}}}
-< {"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","update":{"sessionUpdate":"usage_update","used":5210,"size":200000}}}
+< {"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}
 ```

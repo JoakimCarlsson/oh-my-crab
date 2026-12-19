@@ -1,5 +1,8 @@
 //! `crab acp`: the harness as an agent of the Agent Client Protocol, spoken as JSON-RPC lines on standard input and output, so that editors that speak it can drive crab.
 
+mod actor;
+mod client;
+mod config;
 mod connection;
 mod content;
 mod rpc;
@@ -11,6 +14,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use client::Capabilities;
 use connection::Connection;
 use rpc::{Incoming, RpcError};
 use session::{Reply, Sessions};
@@ -20,7 +24,7 @@ const PROTOCOL_VERSION: u64 = 1;
 
 /// What `crab acp` was asked to do, read from its arguments.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Acp {
+pub struct Acp {
     /// The provider to open conversations with; crab's default when not given.
     provider: Option<String>,
     /// The model to use; the provider's default when not given.
@@ -34,7 +38,7 @@ pub(crate) struct Acp {
 /// # Errors
 ///
 /// Fails on an unknown option, a word that is not an option, or an option missing its value.
-pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<Acp> {
+pub fn parse(arguments: impl IntoIterator<Item = String>) -> anyhow::Result<Acp> {
     let mut acp = Acp::default();
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -60,7 +64,7 @@ pub(crate) fn parse(arguments: impl IntoIterator<Item = String>) -> anyhow::Resu
 /// # Errors
 ///
 /// Fails when standard input cannot be read.
-pub(crate) async fn run(acp: Acp) -> anyhow::Result<()> {
+pub async fn run(acp: Acp) -> anyhow::Result<()> {
     let acp = Arc::new(acp);
     let connection = Arc::new(Connection::default());
     let sessions = Arc::new(Sessions::default());
@@ -120,13 +124,22 @@ async fn call(
         announce: None,
     };
     match method {
-        "initialize" => initialize(&params).map(plain),
+        "initialize" => {
+            let result = initialize(&params)?;
+            connection.set_client(Capabilities::of(&params));
+            Ok(plain(result))
+        }
         "authenticate" => Err(RpcError::invalid_params(
             "crab offers no authentication methods; sign in with crab's own means, as docs/getting-started.md describes",
         )),
         "session/new" => session::start(acp, connection, sessions, params, false).await,
         "session/load" => session::start(acp, connection, sessions, params, true).await,
         "session/prompt" => session::prompt(sessions, params).await.map(plain),
+        "session/set_config_option" | "session/set_mode" | "session/set_model" => {
+            session::configure(sessions, &params, method)
+                .await
+                .map(plain)
+        }
         other => Err(RpcError::new(
             rpc::METHOD_NOT_FOUND,
             format!("crab does not have the method {other}"),
@@ -153,8 +166,8 @@ fn initialize(params: &Value) -> Result<Value, RpcError> {
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
             "loadSession": true,
-            "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true },
-            "mcpCapabilities": { "http": true, "sse": false },
+            "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+            "mcpCapabilities": { "http": true, "sse": true },
         },
         "agentInfo": { "name": "crab", "title": "crab", "version": env!("CARGO_PKG_VERSION") },
         "authMethods": [],
@@ -190,6 +203,16 @@ mod tests {
         let result = initialize(&json!({"protocolVersion": 7})).unwrap();
         assert_eq!(result["protocolVersion"], 1);
         assert_eq!(result["agentCapabilities"]["loadSession"], true);
+        let prompts = &result["agentCapabilities"]["promptCapabilities"];
+        assert_eq!(prompts["image"], true);
+        assert_eq!(prompts["audio"], true);
+        assert_eq!(result["agentCapabilities"]["mcpCapabilities"]["sse"], true);
+        assert_eq!(result["agentCapabilities"]["mcpCapabilities"]["http"], true);
+        assert!(
+            result["agentCapabilities"]
+                .get("sessionCapabilities")
+                .is_none()
+        );
         assert_eq!(
             result["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
             true
@@ -221,6 +244,13 @@ mod tests {
         assert_eq!(refused("nope").await.code, rpc::METHOD_NOT_FOUND);
         assert_eq!(refused("authenticate").await.code, rpc::INVALID_PARAMS);
         assert_eq!(refused("session/prompt").await.code, rpc::INVALID_PARAMS);
+        assert_eq!(
+            refused("session/set_config_option").await.code,
+            rpc::INVALID_PARAMS
+        );
+        assert_eq!(refused("session/set_mode").await.code, rpc::INVALID_PARAMS);
+        assert_eq!(refused("session/set_model").await.code, rpc::INVALID_PARAMS);
+        assert_eq!(refused("session/list").await.code, rpc::METHOD_NOT_FOUND);
         assert_eq!(refused("session/new").await.code, rpc::INVALID_PARAMS);
     }
 }

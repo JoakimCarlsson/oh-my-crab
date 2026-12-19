@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::Blocks;
 use crate::{
-    Effort, Image, Message, Part, Provider, ProviderError, Reply, Request, Sink, Stop, Tokens,
-    ToolCall, ToolResult, ToolSpec, sse,
+    Audio, Effort, Image, Message, Part, Provider, ProviderError, Reply, Request, Sink, Stop,
+    Tokens, ToolCall, ToolResult, ToolSpec, sse,
 };
 
 /// The `type` of the opaque blocks that keep a reply's thought signatures.
@@ -494,6 +494,16 @@ fn image_part(image: &Image) -> Value {
     json!({ "inlineData": { "mimeType": image.media_type, "data": image.data } })
 }
 
+/// An audio clip as an inline data part; Gemini names the MP3 type `audio/mp3`.
+fn audio_part(audio: &Audio) -> Value {
+    let mime = if audio.format() == "mp3" {
+        "audio/mp3"
+    } else {
+        "audio/wav"
+    };
+    json!({ "inlineData": { "mimeType": mime, "data": audio.data } })
+}
+
 /// The signature kept in `reply` for the part `slot`, which is `thinking`, `text` or a tool call's id.
 fn signature<'a>(reply: &'a Reply, slot: &str) -> Option<&'a str> {
     reply
@@ -598,6 +608,13 @@ pub(crate) fn contents_json(messages: &[Message], model: &str) -> Vec<Value> {
             Message::User(text) if !text.trim().is_empty() => {
                 push_turn(&mut contents, "user", vec![json!({ "text": text })]);
             }
+            Message::Audio(audio) if !audio.is_empty() => {
+                push_turn(
+                    &mut contents,
+                    "user",
+                    audio.iter().map(audio_part).collect(),
+                );
+            }
             Message::Images(images) => {
                 push_turn(
                     &mut contents,
@@ -611,7 +628,8 @@ pub(crate) fn contents_json(messages: &[Message], model: &str) -> Vec<Value> {
                 push_turn(&mut contents, "user", responses);
                 push_turn(&mut contents, "user", shown);
             }
-            Message::User(_) | Message::Compaction(_) | Message::Pruning(_) => {}
+            Message::User(_) | Message::Audio(_) | Message::Compaction(_) | Message::Pruning(_) => {
+            }
         }
     }
     contents
@@ -1259,6 +1277,40 @@ mod tests {
         assert_eq!(
             stream_url("https://h/v1beta", "models/gemini-3.8-flash"),
             "https://h/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse"
+        );
+    }
+    /// A WAV clip and an MP3 clip for the audio tests.
+    fn clips() -> Vec<crate::Audio> {
+        vec![
+            crate::Audio {
+                media_type: "audio/wav".into(),
+                data: "UklGRg==".into(),
+                path: "/a/one.wav".into(),
+            },
+            crate::Audio {
+                media_type: "audio/mpeg".into(),
+                data: "SUQz".into(),
+                path: "/a/two.mp3".into(),
+            },
+        ]
+    }
+
+    /// Audio attached to a prompt is sent as inline data parts, Gemini's name for the MP3 type being `audio/mp3`, in a user turn of its own after the prompt's text.
+    #[test]
+    fn attached_audio_is_sent_as_inline_data() {
+        let contents = contents_json(
+            &[Message::User("listen".into()), Message::Audio(clips())],
+            "gemini-2.5-flash",
+        );
+        let parts = contents.last().unwrap()["parts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(parts.iter().any(|part| part
+            == &json!({ "inlineData": { "mimeType": "audio/wav", "data": "UklGRg==" } })));
+        assert!(
+            parts.iter().any(|part| part
+                == &json!({ "inlineData": { "mimeType": "audio/mp3", "data": "SUQz" } }))
         );
     }
 }

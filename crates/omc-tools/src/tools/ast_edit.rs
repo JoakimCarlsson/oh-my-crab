@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::ast::{Patterns, Query, files, language_name, language_names, line_at, read_source};
-use super::atomic::write_atomic;
 use super::generated;
 use super::snapshot::tag;
 use crate::tool::{marked_lines, parse_args};
@@ -179,14 +178,16 @@ fn headline(code: &str) -> String {
     }
 }
 
-/// Plans the rewrite and, unless it is a dry run, writes every changed file or none.
+/// Plans the rewrite and, unless it is a dry run, writes every changed file or none, through the client when it serves files. A file whose text the client has differently from the disk, as when it has unsaved changes, counts as changed, so that they are not written over.
+///
+/// Runs on a blocking thread, which waits for the client's answers.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError::InvalidArguments`] for a bad pattern, rewrite, glob or
 /// language; [`ToolError::Failed`] when a file changed while the rewrite was
-/// being prepared; [`ToolError::Io`] when writing fails, after putting back
-/// the files already written.
+/// being prepared or the client cannot write one; [`ToolError::Io`] when
+/// writing fails, after putting back the files already written.
 fn apply(sandbox: &Sandbox, target: &Path, args: &Args) -> Result<ToolOutput, ToolError> {
     let (pending, notes) = plan(sandbox, target, args)?;
     if pending.is_empty() {
@@ -198,7 +199,9 @@ fn apply(sandbox: &Sandbox, target: &Path, args: &Args) -> Result<ToolOutput, To
     }
     if !args.dry_run {
         for item in &pending {
-            if read_source(&item.path).as_deref() != Some(item.old.as_str()) {
+            if read_source(&item.path).as_deref() != Some(item.old.as_str())
+                || client_differs(sandbox, item)
+            {
                 return Err(ToolError::Failed(format!(
                     "{} changed while the rewrite was being prepared; nothing was written, \
                      run the rewrite again",
@@ -206,7 +209,7 @@ fn apply(sandbox: &Sandbox, target: &Path, args: &Args) -> Result<ToolOutput, To
                 )));
             }
         }
-        write_all(&pending)?;
+        write_all(sandbox, &pending)?;
     }
     let total: usize = pending.iter().map(|item| item.spans.len()).sum();
     let mut text = if args.dry_run {
@@ -381,16 +384,25 @@ fn check_rewrite(rewrite: &str, pattern: &Patterns, lang: SupportLang) -> Result
     )))
 }
 
-/// Writes every pending file; when one write fails, puts the files already written back as they were.
+/// Whether the client serves files and has `item`'s file with other text than the rewrite was planned from.
+fn client_differs(sandbox: &Sandbox, item: &Pending) -> bool {
+    sandbox.serves_files()
+        && tokio::runtime::Handle::current()
+            .block_on(sandbox.client_text(&item.path))
+            .is_some_and(|text| text != item.old)
+}
+
+/// Writes every pending file through `sandbox`; when one write fails, puts the files already written back as they were.
 ///
 /// # Errors
 ///
 /// Returns the error of the write that failed.
-fn write_all(pending: &[Pending]) -> Result<(), ToolError> {
+fn write_all(sandbox: &Sandbox, pending: &[Pending]) -> Result<(), ToolError> {
+    let runtime = tokio::runtime::Handle::current();
     for (done, item) in pending.iter().enumerate() {
-        if let Err(error) = write_atomic(&item.path, item.new.as_bytes()) {
+        if let Err(error) = runtime.block_on(sandbox.store(&item.path, &item.new)) {
             for written in &pending[..done] {
-                let _ = write_atomic(&written.path, written.old.as_bytes());
+                let _ = runtime.block_on(sandbox.store(&written.path, &written.old));
             }
             return Err(error);
         }

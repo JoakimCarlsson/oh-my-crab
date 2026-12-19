@@ -42,9 +42,11 @@ impl Mailbox {
 }
 
 impl Steering for Mailbox {
-    /// Takes the notice that has waited longest, without images.
-    fn next(&self, _at: usize) -> Option<(String, Vec<omc_providers::Image>)> {
-        self.lock().pop_front().map(|note| (note, Vec::new()))
+    /// Takes the notice that has waited longest, without attachments.
+    fn next(&self, _at: usize) -> Option<(String, omc_providers::Attachments)> {
+        self.lock()
+            .pop_front()
+            .map(|note| (note, Default::default()))
     }
 }
 

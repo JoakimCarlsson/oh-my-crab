@@ -314,6 +314,11 @@ fn summary_message(compaction: &Compaction) -> String {
     text
 }
 
+/// The characters a clip of audio is counted as when tokens are estimated: a token for each thousand bytes of the file, at least one, which is about what models charge for speech.
+fn audio_chars(audio: &omc_providers::Audio) -> usize {
+    (audio.data.len() / 4 * 3 / 1000).max(1) * 4
+}
+
 /// About how many tokens `result` takes, counted as [`estimate`] counts them.
 pub(crate) fn result_tokens(result: &ToolResult) -> u64 {
     ((result.text.len() + result.images.len() * IMAGE_CHARS) as u64).div_ceil(4)
@@ -336,6 +341,7 @@ pub(crate) fn estimate(message: &Message) -> u64 {
             return results.iter().map(result_tokens).sum();
         }
         Message::Images(images) => images.len() * IMAGE_CHARS,
+        Message::Audio(audio) => audio.iter().map(audio_chars).sum(),
         Message::Compaction(compaction) => summary_message(compaction).len(),
         Message::Pruning(_) => 0,
     };
@@ -553,6 +559,9 @@ pub(crate) fn transcript(history: &[Message], positions: &[usize]) -> String {
     for message in positions.iter().map(|&at| &history[at]) {
         match message {
             Message::User(text) => parts.push(format!("[User]: {text}")),
+            Message::Audio(audio) => {
+                parts.push(format!("[User attached {} audio clip(s)]", audio.len()));
+            }
             Message::Images(images) => {
                 parts.push(format!("[User attached {} image(s)]", images.len()));
             }

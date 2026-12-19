@@ -537,7 +537,12 @@ impl Journal {
             && target.is_none()
             && matches!(
                 history.last(),
-                Some(Message::User(_) | Message::Images(_) | Message::ToolResults(_))
+                Some(
+                    Message::User(_)
+                        | Message::Images(_)
+                        | Message::Audio(_)
+                        | Message::ToolResults(_)
+                )
             )
             && !lost.iter().any(|held| held.at == history.len());
         marks.retain(|(at, _)| *at < history.len());
@@ -905,7 +910,10 @@ impl Journal {
         self.cut_losing(history.len(), reason)?;
         if closing.is_none()
             && said.is_empty()
-            && !matches!(history.last(), Some(Message::User(_) | Message::Images(_)))
+            && !matches!(
+                history.last(),
+                Some(Message::User(_) | Message::Images(_) | Message::Audio(_))
+            )
         {
             return Ok(history);
         }
@@ -1695,6 +1703,46 @@ mod tests {
         drop(journal);
         let (_, loaded) = Journal::open(&path, None).unwrap();
         assert_eq!(loaded, messages);
+    }
+
+    /// A prompt's images and audio are saved with it and replayed on opening, and a conversation saved before audio could be attached, which holds neither the variant nor any field for it, still opens.
+    #[test]
+    fn attached_audio_is_saved_and_older_files_still_open() {
+        let path = scratch("audio-replay.jsonl");
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let messages = vec![
+            Message::User("listen".into()),
+            Message::Images(vec![omc_providers::Image {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+            }]),
+            Message::Audio(vec![omc_providers::Audio {
+                media_type: "audio/wav".into(),
+                data: "UklGRg==".into(),
+                path: "/a/one.wav".into(),
+            }]),
+            said("heard"),
+        ];
+        append_all(&journal, &messages);
+        drop(journal);
+        let (_, loaded) = Journal::open(&path, None).unwrap();
+        assert_eq!(loaded, messages);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let older: String = text
+            .lines()
+            .filter(|line| !line.contains("Audio"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        std::fs::write(&path, older).unwrap();
+        let (_, loaded) = Journal::open(&path, None).unwrap();
+        assert_eq!(
+            loaded,
+            [
+                messages[0].clone(),
+                messages[1].clone(),
+                messages[3].clone()
+            ]
+        );
     }
 
     /// A cut-back record makes the replay drop what came after the length, and later records go on from there.

@@ -1,6 +1,5 @@
 //! The `crab` binary: the harness, served to another program over standard input and output.
 
-mod acp;
 mod diagnostics;
 mod exec;
 
@@ -44,8 +43,8 @@ async fn main() -> anyhow::Result<()> {
             let telemetry = diagnostics::start_telemetry();
             share_language_servers();
             tokio::spawn(omc_providers::refresh_catalog());
-            let acp = acp::parse(std::env::args().skip(2))?;
-            let ran = acp::run(acp).await;
+            let acp = omc_acp::parse(std::env::args().skip(2))?;
+            let ran = omc_acp::run(acp).await;
             if let Some(telemetry) = telemetry {
                 telemetry.shutdown();
             }

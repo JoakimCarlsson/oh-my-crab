@@ -49,18 +49,29 @@ impl Fold {
 ///
 /// Returns `None` when the file should be read whole instead: its language has
 /// no outline, it is too short, too large or not UTF-8, it does not parse
-/// cleanly, or folding would hide too little of it.
+/// cleanly, or folding would hide too little of it. The file is read from the
+/// disk unless `held` is given, the text the client has for it.
 ///
 /// # Errors
 ///
 /// Returns the I/O error when the file's metadata or contents cannot be read.
-pub(super) fn read(path: &Path, label: &str) -> std::io::Result<Option<String>> {
-    if detect(path).is_none_or(|lang| !outlined(lang))
-        || std::fs::metadata(path)?.len() > MAX_SOURCE_BYTES
-    {
+pub(super) fn read(
+    path: &Path,
+    label: &str,
+    held: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    if detect(path).is_none_or(|lang| !outlined(lang)) {
         return Ok(None);
     }
-    let bytes = std::fs::read(path)?;
+    let bytes = match held {
+        Some(text) => text.as_bytes().to_vec(),
+        None => {
+            if std::fs::metadata(path)?.len() > MAX_SOURCE_BYTES {
+                return Ok(None);
+            }
+            std::fs::read(path)?
+        }
+    };
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Ok(None);
     };

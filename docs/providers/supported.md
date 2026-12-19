@@ -138,7 +138,9 @@ with the five-minute lifetime and not kept warm.
 `openai` speaks the Responses API at `https://api.openai.com/v1/responses`
 with `OPENAI_API_KEY` as a bearer token; `OMC_OPENAI_URL` points it at another
 host that serves the same API. Replies stream, tools are function tools, and
-images go as `input_image` parts. A model that reasons (the GPT generations
+images go as `input_image` parts and audio the reader attached to a prompt,
+for a model the catalog says takes audio input, as `input_audio` parts holding
+a data URL. A model that reasons (the GPT generations
 from the fifth on, the `o` series, Codex and the open-weight GPT models) is
 sent `reasoning` with the effort picked, clamped to the levels the model takes,
 and `summary: "auto"`, so its reasoning summary streams as thinking. Every
@@ -200,6 +202,11 @@ Completions model it does not know is given a 128,000-token window.
   before the fifth generation are held to 200,000 tokens on every host, since
   their longer window needs the long-context beta crab does not send.
 - The output limit is what Claude requests ask for as `max_tokens`.
+- Audio the reader attaches to a prompt (`.wav`, `.mp3`) is played only to a
+  model whose catalog entry lists audio input, on the wires that have a part
+  for it: Chat Completions (`input_audio`, which Mistral's Voxtral models take
+  too), Responses and Gemini. The Claude wires have none. Any other model is
+  told in the prompt where the file is and that it could not be played.
 - Efforts are offered as the catalog lists them on the Anthropic wire; a model
   the catalog says reasons only within a token budget gets the ladder of its
   generation. Chat Completions models are offered none, since that wire sends
