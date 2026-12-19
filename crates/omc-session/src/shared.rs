@@ -111,6 +111,8 @@ pub(crate) struct Shared {
     pub(crate) fusion_memory: crate::fusion::Memory,
     /// What the conversation cost so far.
     pub(crate) ledger: crate::spend::Ledger,
+    /// The spans of what the conversation does, written beside its saved history while it is saved.
+    pub(crate) trace: Arc<omc_trace::Trace>,
     /// Where the model slots are kept: the user's file, and the project's once a trusted project is open.
     slot_files: Mutex<crate::slots::SlotFiles>,
     /// The date turns tell the agent instead of today's, in tests.
@@ -153,7 +155,12 @@ impl Shared {
         given: Option<Arc<dyn LanguageService>>,
     ) -> Arc<Self> {
         let lifecycle = Arc::new(Lifecycle::default());
-        let questions = Arc::new(Questions::new(out.clone()).heeded_by(lifecycle.clone()));
+        let trace = Arc::new(omc_trace::Trace::new());
+        let questions = Arc::new(
+            Questions::new(out.clone())
+                .heeded_by(lifecycle.clone())
+                .traced_by(trace.clone()),
+        );
         let announce = out.clone();
         Arc::new(Self {
             languages: Languages::default(),
@@ -197,6 +204,7 @@ impl Shared {
             prefix: Mutex::new(None),
             tree: Mutex::new(None),
             warmer: Arc::new(Warmer::default()),
+            trace,
             goals: crate::goal::Goals::default(),
             reviews: crate::review::Reviews::default(),
             fusion: Mutex::new(crate::fusion::Level::Off),
@@ -288,6 +296,8 @@ impl Shared {
     pub(crate) fn attach(&self, journal: Option<Arc<omc_agent::Journal>>) {
         let mut naming = self.naming.lock().unwrap_or_else(|held| held.into_inner());
         naming.title = journal.as_ref().and_then(|journal| journal.title());
+        self.trace
+            .attach(journal.as_ref().map(|journal| journal.path()));
         naming.journal = journal;
     }
 

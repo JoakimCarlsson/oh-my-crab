@@ -35,6 +35,7 @@ mod snapshots;
 mod spend;
 mod toolset;
 mod touched;
+mod traced;
 mod translate;
 mod turn;
 mod wake;

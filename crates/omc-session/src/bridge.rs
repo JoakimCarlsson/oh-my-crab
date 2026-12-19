@@ -86,6 +86,8 @@ pub(crate) struct Questions {
     next: AtomicU64,
     /// The hooks told that crab waits on the reader whenever a question is put, when there are any.
     lifecycle: Option<Arc<Lifecycle>>,
+    /// Where each permission question is written as a span, with its answer, when the questions are traced.
+    trace: Option<Arc<omc_trace::Trace>>,
 }
 
 impl Questions {
@@ -97,6 +99,7 @@ impl Questions {
             forms: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             lifecycle: None,
+            trace: None,
         }
     }
 
@@ -106,6 +109,42 @@ impl Questions {
             lifecycle: Some(lifecycle),
             ..self
         }
+    }
+
+    /// The same questions, each permission question written to `trace` as a `permission` span
+    /// from when it was put to when it was answered, with the answer.
+    pub(crate) fn traced_by(self, trace: Arc<omc_trace::Trace>) -> Self {
+        Self {
+            trace: Some(trace),
+            ..self
+        }
+    }
+
+    /// Writes the permission question `request`, put at `start`, and the answer `decision` to the trace, when the questions are traced.
+    fn traced(&self, request: &ApprovalRequest, start: u64, decision: Decision) {
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let answer = match decision {
+            Decision::AllowOnce => "allow_once",
+            Decision::AllowAlways => "allow_always",
+            Decision::AllowAndKeep(_) => "allow_and_keep",
+            Decision::Deny => "deny",
+        };
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("gen_ai.operation.name".into(), "permission".into());
+        attributes.insert("crab.permission.tool".into(), request.tool.clone().into());
+        attributes.insert(
+            "crab.permission.summary".into(),
+            first_line(&request.summary).into(),
+        );
+        attributes.insert("crab.permission.decision".into(), answer.into());
+        trace.record(
+            &format!("permission {}", request.tool),
+            start,
+            attributes,
+            None,
+        );
     }
 
     /// Tells the `Notification` hooks, when there are any, that crab waits on the reader: `kind` is the kind of notification, `title` and `message` what it says.
@@ -191,6 +230,7 @@ impl Questions {
 impl Prompter for Questions {
     /// Puts `request` to the client and waits; declines when the client is gone.
     async fn ask(&self, request: &ApprovalRequest) -> Decision {
+        let start = omc_trace::now_nanos();
         let ticket = self.next.fetch_add(1, Ordering::Relaxed);
         let (reply, answer) = oneshot::channel();
         match self.pending.lock() {
@@ -217,9 +257,11 @@ impl Prompter for Questions {
             "Permission needed",
             &format!("crab needs your permission to use {}", request.tool),
         );
-        answer
+        let decision = answer
             .await
-            .map_or(Decision::Deny, |picked| picked.decision())
+            .map_or(Decision::Deny, |picked| picked.decision());
+        self.traced(request, start, decision);
+        decision
     }
 }
 

@@ -356,6 +356,15 @@ conversation without an id keeps them under `unsaved-<process id>`.
 {"Undone":{"turn":"t-4","files":["calc.py"]}}
 ```
 
+`Rate` says what the reader thought of the reply to a turn: `good` true or
+false, with an optional `note`. crab answers nothing and keeps it in the
+conversation's trace, where it counts toward how good the turns were (see
+[Traces](trace.md)).
+
+```json
+{"Rate":{"turn":"t-4","good":false,"note":"renamed the wrong function"}}
+```
+
 ### Tool events are updates
 
 A tool call is reported by several `Tool` events with the same `id`. The first
@@ -817,6 +826,22 @@ turn changed were changed again since. See
 
 ```json
 {"Undo":{"turn":"t-4","paths":["calc.py"]}}
+```
+
+### `Rate`
+
+Says what the reader thought of the reply to a turn. crab answers nothing and
+writes a `rated_good` or `rated_bad` outcome to the conversation's trace (see
+[Traces](trace.md)).
+
+| Field  | Type   | Presence | Meaning                                         |
+| ------ | ------ | -------- | ----------------------------------------------- |
+| `turn` | string | required | The id the client gave the turn in `Prompt`.    |
+| `good` | bool   | required | Whether the reply was good.                     |
+| `note` | string | optional | What the reader said about it.                  |
+
+```json
+{"Rate":{"turn":"t-4","good":true}}
 ```
 
 ### `Close`

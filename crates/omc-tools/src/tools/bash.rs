@@ -198,6 +198,18 @@ struct Args {
     background: bool,
     /// A regular expression; the lines of a background command's output it matches are reported as they come.
     watch: Option<String>,
+    /// Whether the command runs the project's tests; it then runs with `pipefail`, so its exit code is the first failing command's, and that code says whether the tests passed.
+    #[serde(default)]
+    tests: bool,
+}
+
+/// `command` as it runs: under `pipefail` when it runs the project's `tests`, so a pipe such as `| tail` cannot hide a failing test run's exit code.
+fn as_run(command: &str, tests: bool) -> String {
+    if tests {
+        format!("set -o pipefail\n{command}")
+    } else {
+        command.to_owned()
+    }
 }
 
 #[async_trait]
@@ -218,7 +230,8 @@ impl Tool for Bash {
             "type": "object",
             "properties": {
                 "command": { "type": "string", "description": "The command line to run." },
-                "timeout": { "type": "integer", "minimum": 1, "description": "Timeout in seconds. Defaults to 120, at most 600; a background command has none unless given." }
+                "timeout": { "type": "integer", "minimum": 1, "description": "Timeout in seconds. Defaults to 120, at most 600; a background command has none unless given." },
+                "tests": { "type": "boolean", "description": "Set true when the command runs the project's tests, in any language (cargo test, npm run test:unit, pytest, go test, dotnet test, make check…). It then runs with pipefail, and its exit code records whether the tests passed: never hide it with `|| true` or `; exit 0`." }
             },
             "required": ["command"]
         });
@@ -303,7 +316,7 @@ impl Tool for Bash {
                 .unwrap_or(DEFAULT_TIMEOUT_SECS)
                 .clamp(1, MAX_TIMEOUT_SECS);
             let mut output = run_process(
-                self.command(&args.command),
+                self.command(&as_run(&args.command, args.tests)),
                 &self.sandbox,
                 Some(Duration::from_secs(seconds)),
                 rules,
@@ -321,7 +334,7 @@ impl Tool for Bash {
             .timeout
             .map(|seconds| Duration::from_secs(seconds.clamp(1, MAX_TIMEOUT_SECS)));
         let sandbox = self.sandbox.clone();
-        let command = args.command;
+        let command = as_run(&args.command, args.tests);
         let label: String = command
             .lines()
             .next()
@@ -592,6 +605,23 @@ mod tests {
                 .contains(&format!("--- stdout ---\n{}", dir.display()))
         );
         assert!(out.text.contains("--- stderr ---\noops"));
+    }
+
+    /// A test run keeps a failing command's exit code through a pipe, and other commands keep
+    /// the last command's, as the shell does.
+    #[tokio::test]
+    async fn a_test_run_keeps_a_failure_through_a_pipe() {
+        let (tool, _) = tool("bash-pipefail");
+        let tests = tool
+            .call(json!({ "command": "false | tail -n 1", "tests": true }))
+            .await
+            .unwrap();
+        assert!(tests.text.starts_with("exit code: 1"), "{}", tests.text);
+        let plain = tool
+            .call(json!({ "command": "false | tail -n 1" }))
+            .await
+            .unwrap();
+        assert!(plain.text.starts_with("exit code: 0"), "{}", plain.text);
     }
 
     /// A command past its timeout is killed, including background children.
