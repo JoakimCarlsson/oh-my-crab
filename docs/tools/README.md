@@ -77,6 +77,7 @@ any other file is shown as `path:line:text`.
 | `read`       | Given a URL, `pr://`, `issue://` or `gh://` path, reads a web page or GitHub      | yes, per site     | yes  | [web and GitHub](web-and-github.md)     |
 | `web_search` | Sends one query to a search service and returns ranked results                    | yes, all searches | yes  | [web and GitHub](web-and-github.md)     |
 | `github`     | Views, diffs and checks out pull requests, views issues, searches GitHub and waits for Actions runs, through `gh` | yes; checkout apart | yes, but not `pr_checkout` | [web and GitHub](web-and-github.md#the-github-tool) |
+| `dependency_audit` | Gives the kept audit of the project's lockfiles, or audits them against the OSV vulnerability database and the package registries when there is none: vulnerable packages with CVEs and fixed versions, and outdated or deprecated direct dependencies | yes, when it audits | yes | [configuration](../configuration.md) |
 
 ## Debug
 

@@ -1555,9 +1555,11 @@ dependencies = [
 name = "omc-audit"
 version = "0.1.11"
 dependencies = [
+ "dirs",
  "futures-util",
  "ignore",
  "reqwest 0.13.5",
+ "serde",
  "serde_json",
  "tokio",
  "toml",
@@ -1788,6 +1790,7 @@ dependencies = [
  "image",
  "libc",
  "markup5ever_rcdom",
+ "omc-audit",
  "omc-context",
  "omc-memory",
  "omc-wire",

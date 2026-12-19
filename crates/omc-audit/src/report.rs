@@ -23,7 +23,7 @@ const MAX_LOOKUPS: usize = 400;
 const USER_AGENT: &str = concat!("omc-audit/", env!("CARGO_PKG_VERSION"));
 
 /// One advisory that affects a package version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Advisory {
     /// Its OSV id, such as `GHSA-xxxx-xxxx-xxxx` or `RUSTSEC-2024-0001`.
     pub id: String,
@@ -51,7 +51,7 @@ impl Advisory {
 }
 
 /// A package version with known advisories.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Vulnerable {
     /// Its registry.
     pub ecosystem: Ecosystem,
@@ -68,7 +68,7 @@ pub struct Vulnerable {
 }
 
 /// A direct dependency behind its newest release, or deprecated.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outdated {
     /// Its registry.
     pub ecosystem: Ecosystem,
@@ -85,7 +85,7 @@ pub struct Outdated {
 }
 
 /// What an audit found.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     /// The lockfiles read, relative to the folder audited.
     pub files: Vec<String>,

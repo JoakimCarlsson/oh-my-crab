@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use crate::cache::{kept, remember};
 use crate::report::{Report, audit_blocking, fingerprint};
 
 /// Whether the auditor was dropped, and what wakes its thread when it is.
@@ -16,7 +17,7 @@ pub struct Auditor {
 }
 
 impl Auditor {
-    /// Starts auditing the folder `root`: it is audited at once, then its lockfiles are looked at every `every`, and audited again when one was added, removed or rewritten. `tell` gets each report, or why an audit failed; a failed audit is tried again at the next look, and the same failure is told once. The package names and versions leave the machine for the OSV database and the package registries.
+    /// Starts auditing the folder `root`: it is audited at once, unless a report kept from an earlier audit of the same lockfiles is told instead, then its lockfiles are looked at every `every`, and audited again when one was added, removed or rewritten. Each report is kept on disk for whoever asks next. `tell` gets each report, or why an audit failed; a failed audit is tried again at the next look, and the same failure is told once. The package names and versions leave the machine for the OSV database and the package registries.
     pub fn start(
         root: PathBuf,
         every: Duration,
@@ -30,13 +31,17 @@ impl Auditor {
             loop {
                 let current = fingerprint(&root);
                 if known != Some(current) {
-                    let outcome = audit_blocking(&root);
+                    let outcome = match kept(&root, current) {
+                        Some(report) => Ok(report),
+                        None => audit_blocking(&root),
+                    };
                     if stopped(&held) {
                         return;
                     }
                     match outcome {
                         Ok(report) => {
                             known = Some(current);
+                            remember(&root, current, &report);
                             failure = None;
                             tell(Ok(report));
                         }

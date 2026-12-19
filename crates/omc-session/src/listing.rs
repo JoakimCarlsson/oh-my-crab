@@ -137,6 +137,7 @@ mod tests {
                 "bash",
                 "context_notes",
                 "debug",
+                "dependency_audit",
                 "edit",
                 "eval",
                 "exit_plan_mode",

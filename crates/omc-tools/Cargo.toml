@@ -8,6 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+omc-audit = { version = "0.1.11", path = "../omc-audit" }
 omc-context = { version = "0.1.11", path = "../omc-context" }
 omc-wire = { version = "0.1.11", path = "../omc-wire" }
 omc-memory = { version = "0.1.11", path = "../omc-memory" }
