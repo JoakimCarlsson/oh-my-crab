@@ -308,7 +308,7 @@ fn text_content(text: &str) -> Value {
 }
 
 /// The id of the option the client's answer to a permission request selected; nothing when it was cancelled, failed or is not an outcome.
-fn selected(answer: &Result<Value, RpcError>) -> Option<&str> {
+pub(super) fn selected(answer: &Result<Value, RpcError>) -> Option<&str> {
     let outcome = answer.as_ref().ok()?.get("outcome")?;
     if outcome.get("outcome")?.as_str()? != "selected" {
         return None;

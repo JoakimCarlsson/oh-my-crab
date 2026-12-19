@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod connection;
 mod content;
+mod inquiry;
 mod rpc;
 mod saved;
 mod session;

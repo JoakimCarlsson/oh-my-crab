@@ -24,6 +24,8 @@ pub(super) struct Capabilities {
     pub(super) terminal: bool,
     /// Whether it takes config options of type `boolean`, which it says by having `session.configOptions.boolean`.
     pub(super) boolean: bool,
+    /// Whether it takes forms from the agent, which it says by having `elicitation.form`.
+    pub(super) form: bool,
 }
 
 impl Capabilities {
@@ -43,6 +45,7 @@ impl Capabilities {
             terminal: flag(&["terminal"]),
             boolean: at(&["session", "configOptions", "boolean"])
                 .is_some_and(|value| !value.is_null()),
+            form: at(&["elicitation", "form"]).is_some_and(|value| !value.is_null()),
         }
     }
 
@@ -305,6 +308,7 @@ mod tests {
         write: true,
         terminal: true,
         boolean: false,
+        form: false,
     };
 
     /// What a scripted client says to every file and terminal request.
@@ -338,7 +342,8 @@ mod tests {
                 read: true,
                 write: false,
                 terminal: true,
-                boolean: true
+                boolean: true,
+                form: false
             }
         );
         assert!(said.files());
@@ -347,6 +352,11 @@ mod tests {
         assert!(!Capabilities::of(&Value::Null).terminal);
         let session = json!({"clientCapabilities":{"session":{"configOptions":{}}}});
         assert!(!Capabilities::of(&session).boolean);
+        let forms = json!({"clientCapabilities":{"elicitation":{"form":{},"url":null}}});
+        assert!(Capabilities::of(&forms).form);
+        let none = json!({"clientCapabilities":{"elicitation":{"form":null,"url":{}}}});
+        assert!(!Capabilities::of(&none).form);
+        assert!(!Capabilities::of(&json!({"clientCapabilities":{"elicitation":{}}})).form);
     }
 
     /// A read is asked of the client with the path and the lines wanted, and its text comes back as the text; an error comes back as a failure, which makes crab read the disk.
@@ -406,6 +416,7 @@ mod tests {
             write: true,
             terminal: false,
             boolean: false,
+            form: false,
         };
         let (served_writes, fake) = served(writes_only, scripted);
         let read = FileAsk::Read {
@@ -424,6 +435,7 @@ mod tests {
             write: false,
             terminal: false,
             boolean: false,
+            form: false,
         };
         let (served_reads, fake) = served(reads_only, scripted);
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/tests/omc-acp-fs");

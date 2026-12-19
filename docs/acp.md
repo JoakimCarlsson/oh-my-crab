@@ -254,10 +254,54 @@ leaves out until the project is trusted (see [project trust](extending/project-t
 crab asks the same way with three options: trust for this conversation, always
 trust, and do not trust. Cancelling leaves the question open.
 
-Crab's own forms of questions to the reader (the `ask` tool) have no ACP
-counterpart and are abandoned, so the agent carries on without an answer.
 Crab's requests for the client's language services are answered as
 unsupported, and crab uses its own.
+
+### Questions from the agent
+
+The agent's `ask` tool puts one or more questions to the reader, each with a
+header, the question, alternatives that have a label and what they mean, and
+whether several may be picked. Crab asks them of the client in one of two ways,
+tied to the `ask` tool call, which is the call that is open when the questions
+arrive.
+
+**As a form**, when the client's `initialize` has `clientCapabilities.elicitation.form`.
+This follows the elicitation page and the `elicitation/create` schema of ACP
+protocol version 1 on agentclientprotocol.com, as read on 19 December 2026,
+where it is not marked unstable. All the questions go in one request with
+`mode` `form`, the `sessionId` and the `toolCallId` of the `ask` call, and a
+`requestedSchema` whose properties are, for question *n*:
+
+- `q<n>`: for a single choice a string with `oneOf` of `{ const, title,
+  description }` for each alternative, for a question that allows several an
+  array whose `items` are `anyOf` the same; its `title` is the header (the
+  question when there is none) and its `description` the question;
+- `q<n>_other`: a string titled "Other", where the reader may say something
+  else, which crab passes on as the answer typed in place of the choices.
+
+No property is required, so the reader can leave a question unanswered. The
+`message` is the question when there is one, otherwise a line saying how many
+there are. An `accept` answer is read property by property, a value that is not
+one of the alternatives counting as no answer; `decline`, `cancel` and an error
+abandon the whole form.
+
+**As permission requests**, for any other client: one
+`session/request_permission` for each question, in order, after the last of
+which the answers are given to the agent together. The question is the title of
+the tool call, which also carries, as text, the header, "question *n* of *m*"
+and what each alternative means; each alternative is an option named by its
+label with the kind `allow_once`, which is the kind that fits choosing one
+thing among several without judging it, and a last option, `Skip this question`
+with the kind `reject_once`, leaves it unanswered. Only one answer can be given
+this way, so a question that allows several asks for one and says so, a reader
+cannot type an answer of their own, and a question with no alternatives to
+choose from is not asked. A cancelled outcome, an error or `session/cancel` at
+any point abandons the whole form, whatever was answered before.
+
+The agent reads an abandoned form as `The user cancelled the questions.` and a
+question left unanswered, by a skip or because it was not asked, as
+`<question>: the user did not answer`, so it can tell the two apart. A form
+still being asked when the turn is cancelled is dropped.
 
 ### The client's files
 
@@ -317,6 +361,9 @@ A client that does not say it has terminals gets crab's own shell, as before.
 - `session/set_title`, `additionalDirectories` and `systemPrompt`.
 - Sessions with no recorded folder in `session/list`; see
   [Saved sessions](#saved-sessions).
+- Mockups: the HTML pictures the agent may give the alternatives of a
+  question cannot be shown in a form or in a permission request, and are left
+  out.
 - Text files only: a client's `fs/read_text_file` serves the text crab reads
   and edits, while images, PDFs and other binary files are read from the disk.
 - Commands the agent leaves running in the background, and the read-only

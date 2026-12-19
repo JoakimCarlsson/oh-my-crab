@@ -5,15 +5,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use omc_wire::{Command, Event, LanguageAnswer, Permission, Setting, Slash};
+use omc_wire::{Command, Event, Inquiry, LanguageAnswer, Permission, Setting, Slash};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 
 use super::client::Served;
 use super::config::{self, Requested, Target};
 use super::connection::Connection;
+use super::inquiry::{Way, ask};
 use super::rpc::{AUTH_REQUIRED, INVALID_REQUEST, RpcError};
 use super::session::fresh_id;
 use super::updates::{
@@ -131,6 +132,8 @@ pub(super) struct Actor {
     turn: Option<Turn>,
     /// The questions the client was asked to approve and has not answered, by ticket.
     asks: HashMap<u64, Permission>,
+    /// The forms of the `ask` tool that are being put to the client, by ticket, which are dropped when the turn is cancelled.
+    forms: HashMap<u64, AbortHandle>,
     /// The settings as crab last reported them.
     settings: Vec<Setting>,
     /// Where the outcome of the change of a setting that was asked for goes once crab reports it.
@@ -171,6 +174,7 @@ impl Actor {
             translator: Translator::new(setup.cwd),
             turn: None,
             asks: HashMap::new(),
+            forms: HashMap::new(),
             settings: setup.settings,
             changing: None,
             pictures: setup.pictures,
@@ -261,10 +265,7 @@ impl Actor {
                 let params = trust_request(&self.id, &request);
                 self.request(params, move |answer| Control::Trusted { ticket, answer });
             }
-            Event::Inquire(inquiry) => self.command(Command::Answer {
-                ticket: inquiry.ticket,
-                replies: None,
-            }),
+            Event::Inquire(inquiry) => self.inquire(inquiry),
             Event::File(request) => {
                 let (served, ticket) = (Arc::clone(&self.served), request.ticket);
                 self.reply(async move {
@@ -287,6 +288,31 @@ impl Actor {
             }),
             _ => {}
         }
+    }
+
+    /// Puts the form of questions of the agent's `ask` tool to the client, as one form when the client takes them and as one permission request for each question otherwise, tied to the tool call that is open, which is the `ask` call since the harness reports a call before it runs it; and answers the harness with the replies, or abandons the form when the client does not answer it. A form still being asked when the turn is cancelled is abandoned then.
+    fn inquire(&mut self, inquiry: Inquiry) {
+        self.forms.retain(|_, form| !form.is_finished());
+        let call = self.translator.open_call(None).map(str::to_owned);
+        let way = if self.connection.client().form {
+            Way::Form
+        } else {
+            Way::Permissions
+        };
+        let (connection, session) = (Arc::clone(&self.connection), self.id.clone());
+        let (commands, ticket) = (self.commands.clone(), inquiry.ticket);
+        let form = self.requests.spawn(async move {
+            let replies = ask(
+                &*connection,
+                &session,
+                call.as_deref(),
+                &inquiry.questions,
+                way,
+            )
+            .await;
+            let _ = commands.send(Command::Answer { ticket, replies });
+        });
+        self.forms.insert(ticket, form);
     }
 
     /// Has `work` make a command for the harness without holding up the session: the client may take long to answer, and a command ending is waited for while other requests, such as the one that kills it, are served. Work still going when the session ends is dropped.
@@ -350,6 +376,13 @@ impl Actor {
                         ticket,
                         option: None,
                         note: None,
+                    });
+                }
+                for (ticket, form) in std::mem::take(&mut self.forms) {
+                    form.abort();
+                    self.command(Command::Answer {
+                        ticket,
+                        replies: None,
                     });
                 }
             }
@@ -577,5 +610,24 @@ mod tests {
         actor.event(Event::Failed("a hook kept it".to_owned()));
         let error = outcome.try_recv().unwrap().unwrap_err();
         assert_eq!(error.message, "a hook kept it");
+    }
+
+    /// Cancelling the turn stops the forms still being put to the client and abandons each with the harness, which is answered with no replies.
+    #[tokio::test]
+    async fn cancelling_abandons_the_forms_being_asked() {
+        let (mut actor, mut received) = session();
+        let waiting = actor.requests.spawn(std::future::pending::<()>());
+        actor.forms.insert(7, waiting);
+        actor.control(Control::Cancel);
+        assert_eq!(
+            received.try_recv().unwrap(),
+            Command::Answer {
+                ticket: 7,
+                replies: None
+            }
+        );
+        assert!(actor.forms.is_empty());
+        let ended = actor.requests.join_next().await.unwrap();
+        assert!(ended.unwrap_err().is_cancelled());
     }
 }
