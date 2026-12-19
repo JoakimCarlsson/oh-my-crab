@@ -11,6 +11,12 @@ const MODE: &str = "mode";
 /// The category of the setting that picks the model.
 const MODEL: &str = "model";
 
+/// The value of an on and off setting that is on.
+const ON: &str = "on";
+
+/// The value of an on and off setting that is off.
+const OFF: &str = "off";
+
 /// What a request to change a setting names it by.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Target {
@@ -28,6 +34,15 @@ impl Target {
     pub(super) const MODEL: Self = Self::Category(MODEL);
 }
 
+/// The value a request gives a setting.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Requested {
+    /// One of the setting's picks, as a select option's value is.
+    Text(String),
+    /// A switch, as a boolean option's value is.
+    Flag(bool),
+}
+
 /// The ACP category of `setting`: `mode`, `model` and `thought_level` as they are, any other category under the `_crab_` prefix that ACP leaves free for custom use, and none for a setting without one.
 fn category(setting: &Setting) -> Option<String> {
     match setting.category.as_str() {
@@ -35,6 +50,17 @@ fn category(setting: &Setting) -> Option<String> {
         known @ ("mode" | "model" | "thought_level") => Some(known.to_owned()),
         other => Some(format!("_crab_{other}")),
     }
+}
+
+/// Whether `setting` is a switch: it can only be on or off, which a boolean option shows to a client that takes them.
+fn is_switch(setting: &Setting) -> bool {
+    let mut values: Vec<&str> = setting
+        .picks
+        .iter()
+        .map(|pick| pick.value.as_str())
+        .collect();
+    values.sort_unstable();
+    values == [OFF, ON]
 }
 
 /// A pick as an ACP select option, mode or model: its value under the key `id`, its name, and its description when it has one.
@@ -48,13 +74,18 @@ fn choice(pick: &Pick, id: &str) -> Value {
     Value::Object(choice)
 }
 
-/// The ACP config option that `setting` is: a select of its picks.
-fn option_of(setting: &Setting) -> Value {
+/// The ACP config option that `setting` is: a boolean when `boolean` says the client takes them and the setting is a switch, otherwise a select of its picks.
+fn option_of(setting: &Setting, boolean: bool) -> Value {
     let mut option = Map::new();
     option.insert("id".to_owned(), json!(setting.id));
     option.insert("name".to_owned(), json!(setting.name));
     if let Some(category) = category(setting) {
         option.insert("category".to_owned(), json!(category));
+    }
+    if boolean && is_switch(setting) {
+        option.insert("type".to_owned(), json!("boolean"));
+        option.insert("currentValue".to_owned(), json!(setting.current == ON));
+        return Value::Object(option);
     }
     option.insert("type".to_owned(), json!("select"));
     option.insert("currentValue".to_owned(), json!(setting.current));
@@ -67,12 +98,12 @@ fn option_of(setting: &Setting) -> Value {
     Value::Object(option)
 }
 
-/// The config options for `settings`, in crab's order; a setting with nothing to pick from is left out, since it could not be changed.
-pub(super) fn config_options(settings: &[Setting]) -> Vec<Value> {
+/// The config options for `settings`, in crab's order, with the switches as booleans when `boolean` says the client takes them; a setting with nothing to pick from is left out, since it could not be changed.
+pub(super) fn config_options(settings: &[Setting], boolean: bool) -> Vec<Value> {
     settings
         .iter()
         .filter(|setting| !setting.picks.is_empty())
-        .map(option_of)
+        .map(|setting| option_of(setting, boolean))
         .collect()
 }
 
@@ -105,12 +136,12 @@ fn models(settings: &[Setting]) -> Option<Value> {
     Some(json!({ "currentModelId": setting.current, "availableModels": available }))
 }
 
-/// Adds to the result of a session request what `settings` offers: `configOptions`, and for clients that predate them `modes` and `models`; each only when there is something to show.
-pub(super) fn add_state(result: &mut Value, settings: &[Setting]) {
+/// Adds to the result of a session request what `settings` offers: `configOptions`, and for clients that predate them `modes` and `models`; each only when there is something to show. `boolean` says whether the client takes boolean options.
+pub(super) fn add_state(result: &mut Value, settings: &[Setting], boolean: bool) {
     let Some(result) = result.as_object_mut() else {
         return;
     };
-    let options = config_options(settings);
+    let options = config_options(settings, boolean);
     if !options.is_empty() {
         result.insert("configOptions".to_owned(), Value::Array(options));
     }
@@ -123,13 +154,13 @@ pub(super) fn add_state(result: &mut Value, settings: &[Setting]) {
 }
 
 /// The updates that tell the client `new` settings replace the `old` ones: a `config_option_update`, and a `current_mode_update` when the mode changed; none when nothing did.
-pub(super) fn updates(old: &[Setting], new: &[Setting]) -> Vec<Value> {
+pub(super) fn updates(old: &[Setting], new: &[Setting], boolean: bool) -> Vec<Value> {
     if old == new {
         return Vec::new();
     }
     let mut updates = vec![json!({
         "sessionUpdate": "config_option_update",
-        "configOptions": config_options(new),
+        "configOptions": config_options(new, boolean),
     })];
     let mode_of =
         |settings: &[Setting]| of_category(settings, MODE).map(|setting| setting.current.clone());
@@ -139,16 +170,19 @@ pub(super) fn updates(old: &[Setting], new: &[Setting]) -> Vec<Value> {
     updates
 }
 
-/// The setting `target` names, checked to be one that `value` is a pick of.
+/// The setting `target` names, with the value of its picks that `requested` stands for.
+///
+/// A switch is given a boolean when `boolean` says the client takes boolean options, which is the only way it is given one, and a pick otherwise.
 ///
 /// # Errors
 ///
-/// Fails with invalid parameters when no setting with something to pick from matches `target`, or `value` is not one of its picks.
+/// Fails with invalid parameters when no setting with something to pick from matches `target`, `requested` is not a pick of it, or is of the other type than the option shown to the client.
 pub(super) fn resolve<'a>(
     settings: &'a [Setting],
     target: &Target,
-    value: &str,
-) -> Result<&'a Setting, RpcError> {
+    requested: &Requested,
+    boolean: bool,
+) -> Result<(&'a Setting, String), RpcError> {
     let found = match target {
         Target::Id(id) => settings
             .iter()
@@ -161,13 +195,26 @@ pub(super) fn resolve<'a>(
             RpcError::invalid_params(format!("this session has no setting for its {category}"))
         }
     })?;
-    if setting.picks.iter().any(|pick| pick.value == value) {
-        Ok(setting)
-    } else {
-        Err(RpcError::invalid_params(format!(
+    let shown_as_boolean = boolean && is_switch(setting);
+    match requested {
+        Requested::Flag(on) if shown_as_boolean => {
+            Ok((setting, if *on { ON } else { OFF }.to_owned()))
+        }
+        Requested::Flag(_) => Err(RpcError::invalid_params(format!(
+            "{} is not a boolean option",
+            setting.id
+        ))),
+        Requested::Text(_) if shown_as_boolean => Err(RpcError::invalid_params(format!(
+            "{} is a boolean option and takes true or false",
+            setting.id
+        ))),
+        Requested::Text(value) if setting.picks.iter().any(|pick| pick.value == *value) => {
+            Ok((setting, value.clone()))
+        }
+        Requested::Text(value) => Err(RpcError::invalid_params(format!(
             "{value} is not one of the values of {}",
             setting.id
-        )))
+        ))),
     }
 }
 
@@ -195,7 +242,7 @@ mod tests {
         }
     }
 
-    /// The settings a conversation offers: a model, a mode, an effort, a setting of crab's own and one with nothing to pick.
+    /// The settings a conversation offers: a model, a mode, an effort, a setting of crab's own, a switch and one with nothing to pick.
     fn settings() -> Vec<Setting> {
         vec![
             setting(
@@ -212,6 +259,12 @@ mod tests {
             ),
             setting("effort", "thought_level", "low", vec![pick("low", "")]),
             setting("cache", "cache", "5m", vec![pick("5m", "")]),
+            setting(
+                "memory",
+                "memory",
+                "on",
+                vec![pick("on", "Remember"), pick("off", "")],
+            ),
             setting("none", "", "x", Vec::new()),
         ]
     }
@@ -219,8 +272,8 @@ mod tests {
     /// Settings become select options with ACP's categories, crab's own under the custom prefix, and a setting with nothing to pick is left out.
     #[test]
     fn settings_become_config_options() {
-        let options = config_options(&settings());
-        assert_eq!(options.len(), 4);
+        let options = config_options(&settings(), false);
+        assert_eq!(options.len(), 5);
         assert_eq!(
             options[0],
             json!({"id":"model","name":"MODEL","category":"model","type":"select",
@@ -230,13 +283,29 @@ mod tests {
         assert_eq!(options[1]["category"], "mode");
         assert_eq!(options[2]["category"], "thought_level");
         assert_eq!(options[3]["category"], "_crab_cache");
+        assert_eq!(options[4]["type"], "select");
+    }
+
+    /// A switch is a boolean option for a client that takes them, and nothing else is.
+    #[test]
+    fn switches_are_booleans_for_clients_that_take_them() {
+        let options = config_options(&settings(), true);
+        assert_eq!(
+            options[4],
+            json!({"id":"memory","name":"MEMORY","category":"_crab_memory",
+                "type":"boolean","currentValue":true})
+        );
+        assert!(options[..4].iter().all(|option| option["type"] == "select"));
+        let mut off = settings();
+        off[4].current = "off".to_owned();
+        assert_eq!(config_options(&off, true)[4]["currentValue"], false);
     }
 
     /// Modes and models come from the settings of those categories, in the shapes of their own state, and are left out when there is no such setting.
     #[test]
     fn modes_and_models_are_state_of_their_own() {
         let mut result = json!({ "sessionId": "s" });
-        add_state(&mut result, &settings());
+        add_state(&mut result, &settings(), false);
         assert_eq!(
             result["modes"],
             json!({"currentModeId":"default","availableModes":[
@@ -249,9 +318,9 @@ mod tests {
                 {"modelId":"m1","name":"M1"},
                 {"modelId":"m2","name":"M2","description":"Big"}]})
         );
-        assert_eq!(result["configOptions"].as_array().unwrap().len(), 4);
+        assert_eq!(result["configOptions"].as_array().unwrap().len(), 5);
         let mut bare = json!({ "sessionId": "s" });
-        add_state(&mut bare, &[]);
+        add_state(&mut bare, &[], false);
         assert_eq!(bare, json!({ "sessionId": "s" }));
     }
 
@@ -259,15 +328,15 @@ mod tests {
     #[test]
     fn changes_are_told_whole() {
         let old = settings();
-        assert!(updates(&old, &old).is_empty());
+        assert!(updates(&old, &old, false).is_empty());
         let mut new = old.clone();
         new[0].current = "m2".to_owned();
-        let told = updates(&old, &new);
+        let told = updates(&old, &new, false);
         assert_eq!(told.len(), 1);
         assert_eq!(told[0]["sessionUpdate"], "config_option_update");
         assert_eq!(told[0]["configOptions"][0]["currentValue"], "m2");
         new[1].current = "yolo".to_owned();
-        let told = updates(&old, &new);
+        let told = updates(&old, &new, false);
         assert_eq!(told.len(), 2);
         assert_eq!(
             told[1],
@@ -279,19 +348,53 @@ mod tests {
     #[test]
     fn targets_are_checked() {
         let all = settings();
-        let found = resolve(&all, &Target::Id("effort".to_owned()), "low").unwrap();
-        assert_eq!(found.id, "effort");
-        assert_eq!(resolve(&all, &Target::MODE, "yolo").unwrap().id, "mode");
-        assert_eq!(resolve(&all, &Target::MODEL, "m2").unwrap().id, "model");
+        let text = |value: &str| Requested::Text(value.to_owned());
+        let (found, value) =
+            resolve(&all, &Target::Id("effort".to_owned()), &text("low"), false).unwrap();
+        assert_eq!((found.id.as_str(), value.as_str()), ("effort", "low"));
+        let mode = resolve(&all, &Target::MODE, &text("yolo"), false).unwrap();
+        assert_eq!(mode.0.id, "mode");
+        assert_eq!(
+            resolve(&all, &Target::MODEL, &text("m2"), false)
+                .unwrap()
+                .0
+                .id,
+            "model"
+        );
         for (target, value) in [
             (Target::Id("nope".to_owned()), "low"),
             (Target::Id("none".to_owned()), "x"),
             (Target::Id("effort".to_owned()), "high"),
             (Target::MODE, "plan"),
         ] {
-            let error = resolve(&all, &target, value).unwrap_err();
+            let error = resolve(&all, &target, &text(value), false).unwrap_err();
             assert_eq!(error.code, super::super::rpc::INVALID_PARAMS);
         }
-        assert!(resolve(&[], &Target::MODEL, "m1").is_err());
+        assert!(resolve(&[], &Target::MODEL, &text("m1"), false).is_err());
+    }
+
+    /// A boolean value is the on or off pick of a switch that is shown as a boolean, and is refused for any other option and for a client that takes no booleans; a pick is refused for a switch shown as a boolean.
+    #[test]
+    fn booleans_are_switches() {
+        let all = settings();
+        let memory = Target::Id("memory".to_owned());
+        let on = resolve(&all, &memory, &Requested::Flag(false), true).unwrap();
+        assert_eq!(on.1, "off");
+        assert_eq!(
+            resolve(&all, &memory, &Requested::Flag(true), true)
+                .unwrap()
+                .1,
+            "on"
+        );
+        assert!(resolve(&all, &memory, &Requested::Flag(true), false).is_err());
+        assert!(resolve(&all, &memory, &Requested::Text("on".to_owned()), true).is_err());
+        assert_eq!(
+            resolve(&all, &memory, &Requested::Text("on".to_owned()), false)
+                .unwrap()
+                .1,
+            "on"
+        );
+        let model = Target::Id("model".to_owned());
+        assert!(resolve(&all, &model, &Requested::Flag(true), true).is_err());
     }
 }

@@ -10,6 +10,8 @@ crab providers                  print the providers, as a JSON list of id, name 
 crab account <p> [folder]       print who provider <p> is signed in as, or nothing
 crab limits [p] [--json]        print how much of its subscription allowance each signed-in provider has used
 crab history <id> [folder]      print a saved conversation: title, settings, turns and branches
+crab conversations [folder] [--directory <d>]  list the saved conversations, newest first, as JSON: id, title, working folder, last change, turns, whether open
+crab delete <id> [folder]       delete a saved conversation nobody has open, with everything saved for it
 crab rename <id> <folder> <t>   name a saved conversation nobody has open
 crab import <id> <folder>       save a conversation a client kept itself, read as JSON
 crab fork <id> <copy> <folder> [turn]  copy a conversation's branch, up to before a turn, to a new one

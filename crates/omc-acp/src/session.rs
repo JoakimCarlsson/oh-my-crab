@@ -6,21 +6,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use super::Acp;
+use super::actor::{Actor, Control, Setup};
+use super::client::Served;
+use super::config::{self, Requested, Target};
+use super::connection::Connection;
+use super::content::{prompt_text, tool_servers};
+use super::rpc::{AUTH_REQUIRED, RpcError};
+use super::updates::{Translator, user_message};
 use omc_wire::{Command, Conversation, Event, Opening, Setting, Slash};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-
-use super::Acp;
-use super::actor::{Actor, Control, Setup};
-use super::client::Served;
-use super::config::{self, Target};
-use super::connection::Connection;
-use super::content::{prompt_text, tool_servers};
-use super::rpc::{AUTH_REQUIRED, RpcError};
-use super::updates::{Translator, user_message};
 
 /// How long a change of a setting is waited for before the request that asked for it fails.
 const CHANGE_PATIENCE: Duration = Duration::from_secs(30);
@@ -151,29 +150,40 @@ async fn open(opening: Opening) -> Result<Opened, RpcError> {
     Err(failure)
 }
 
-/// Starts a session for `session/new`, or for `session/load` when `load` is set: opens its conversation under the session's id, replays the saved turns to the client when loading, and keeps the session on the connection.
+/// How a session is started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum How {
+    /// `session/new`: a conversation under an id made for it.
+    New,
+    /// `session/load`: the saved conversation, replayed to the client.
+    Load,
+    /// `session/resume`: the saved conversation, not replayed.
+    Resume,
+}
+
+/// Starts a session for `session/new`, `session/load` or `session/resume`, as `how` says: opens its conversation under the session's id, replays the saved turns to the client when loading, and keeps the session on the connection.
 ///
 /// # Errors
 ///
-/// Fails when the parameters are not a folder, tool servers and, for `load`, a session id, when the folder is not absolute, when the session to load is already open on this connection, or when the conversation cannot be opened.
+/// Fails when the parameters are not a folder, tool servers and, unless the session is new, a session id, when the folder is not absolute, when the session to load or resume is already open on this connection, or when the conversation cannot be opened.
 pub(super) async fn start(
     acp: &Acp,
     connection: &Arc<Connection>,
     sessions: &Arc<Sessions>,
     params: Value,
-    load: bool,
+    how: How,
 ) -> Result<Reply, RpcError> {
     let start: Start = serde_json::from_value(params)
         .map_err(|error| RpcError::invalid_params(error.to_string()))?;
     if !start.cwd.is_absolute() {
         return Err(RpcError::invalid_params("cwd must be an absolute path"));
     }
-    let id = match (load, start.session_id) {
-        (true, Some(id)) => id,
-        (true, None) => return Err(RpcError::invalid_params("sessionId is missing")),
-        (false, _) => fresh_id("crab"),
+    let id = match (how, start.session_id) {
+        (How::New, _) => fresh_id("crab"),
+        (_, Some(id)) => id,
+        (_, None) => return Err(RpcError::invalid_params("sessionId is missing")),
     };
-    if load && lock(sessions).contains_key(&id) {
+    if how != How::New && lock(sessions).contains_key(&id) {
         return Err(RpcError::invalid_params("that session is already open"));
     }
     let capabilities = connection.client();
@@ -198,16 +208,16 @@ pub(super) async fn start(
         terminals: capabilities.terminal,
     };
     let opened = open(opening).await?;
-    if load {
+    if how == How::Load {
         replay(connection, &id, &start.cwd, &opened.conversation);
     }
     let (controls, requests) = unbounded_channel();
-    let mut result = if load {
-        json!({})
-    } else {
+    let mut result = if how == How::New {
         json!({ "sessionId": id })
+    } else {
+        json!({})
     };
-    config::add_state(&mut result, &opened.settings);
+    config::add_state(&mut result, &opened.settings, capabilities.boolean);
     let served = Arc::new(Served::new(
         Arc::clone(connection),
         id.clone(),
@@ -292,15 +302,16 @@ pub(super) async fn prompt(sessions: &Sessions, params: Value) -> Result<Value, 
     Ok(json!({ "stopReason": reason }))
 }
 
-/// Handles `session/set_config_option`, `session/set_mode` and `session/set_model`, as `method` says: gives the setting the value and waits for crab to report it changed. `session/set_config_option` answers with every config option as it now stands, the others with nothing.
+/// Handles `session/set_config_option`, `session/set_mode` and `session/set_model`, as `method` says: gives the setting the value and waits for crab to report it changed. `session/set_config_option` answers with every config option as it now stands, the others with nothing. `boolean` says whether the client takes boolean options, which the answer then shows the switches as.
 ///
 /// # Errors
 ///
-/// Fails when the parameters lack the session and the id or value the method takes, the session is not open, the value is not one the setting offers, crab refuses it, or it does not report the change in time.
+/// Fails when the parameters lack the session and the id or value the method takes, the session is not open, the value is not one the setting offers or is of the other type than the option, crab refuses it, or it does not report the change in time.
 pub(super) async fn configure(
     sessions: &Sessions,
     params: &Value,
     method: &str,
+    boolean: bool,
 ) -> Result<Value, RpcError> {
     let text = |name: &str| {
         params
@@ -310,9 +321,15 @@ pub(super) async fn configure(
             .ok_or_else(|| RpcError::invalid_params(format!("{name} is missing or not a string")))
     };
     let (target, value) = match method {
-        "session/set_config_option" => (Target::Id(text("configId")?), text("value")?),
-        "session/set_mode" => (Target::MODE, text("modeId")?),
-        _ => (Target::MODEL, text("modelId")?),
+        "session/set_config_option" => {
+            let value = match params.get("value") {
+                Some(Value::Bool(on)) => Requested::Flag(*on),
+                _ => Requested::Text(text("value")?),
+            };
+            (Target::Id(text("configId")?), value)
+        }
+        "session/set_mode" => (Target::MODE, Requested::Text(text("modeId")?)),
+        _ => (Target::MODEL, Requested::Text(text("modelId")?)),
     };
     let controls = controls_of(sessions, &text("sessionId")?)?;
     let (done, changed) = oneshot::channel();
@@ -329,10 +346,64 @@ pub(super) async fn configure(
         .map_err(|_| RpcError::internal("crab did not report the change in time"))?
         .unwrap_or_else(|_| Err(RpcError::internal("the session ended before the change")))?;
     if method == "session/set_config_option" {
-        Ok(json!({ "configOptions": config::config_options(&settings) }))
+        Ok(json!({ "configOptions": config::config_options(&settings, boolean) }))
     } else {
         Ok(json!({}))
     }
+}
+
+/// Handles `session/close`: ends the session, stopping the turn that runs in it, and frees it, so that it can be loaded or resumed again.
+///
+/// # Errors
+///
+/// Fails when the parameters have no session id or the session is not open on the connection.
+pub(super) async fn close(sessions: &Sessions, params: &Value) -> Result<Value, RpcError> {
+    let id = session_id(params)?;
+    if !shut(sessions, &id).await {
+        return Err(RpcError::invalid_params(format!(
+            "no session has the id {id}"
+        )));
+    }
+    Ok(json!({}))
+}
+
+/// Handles `session/delete`: removes the saved session from crab's own folder, ending it first when it is open on this connection, since the user asking to delete it settles that it is not wanted. A session nothing is saved under is deleted quietly.
+///
+/// # Errors
+///
+/// Fails when the parameters have no session id, the id cannot name a saved session, the session is open in another process, or its files cannot be removed.
+pub(super) async fn delete(sessions: &Sessions, params: &Value) -> Result<Value, RpcError> {
+    let id = session_id(params)?;
+    shut(sessions, &id).await;
+    let named = id.clone();
+    tokio::task::spawn_blocking(move || omc_session::delete(&named, None))
+        .await
+        .map_err(|error| RpcError::internal(error.to_string()))?
+        .map_err(RpcError::internal)?;
+    Ok(json!({}))
+}
+
+/// The `sessionId` of the parameters of a request.
+///
+/// # Errors
+///
+/// Fails with invalid parameters when there is none, or it is not a string.
+fn session_id(params: &Value) -> Result<String, RpcError> {
+    params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| RpcError::invalid_params("sessionId is missing or not a string"))
+}
+
+/// Ends the session `id` if it is open on the connection and waits for it to wind down, which leaves its conversation closed; whether there was such a session.
+async fn shut(sessions: &Sessions, id: &str) -> bool {
+    let Some(handle) = lock(sessions).remove(id) else {
+        return false;
+    };
+    let _ = handle.controls.send(Control::Close);
+    let _ = handle.task.await;
+    true
 }
 
 /// Handles the `session/cancel` notification in `params`: stops the session's running turn; a session that is not open, or parameters that name none, are ignored.
@@ -414,8 +485,38 @@ mod tests {
                 json!({"sessionId":"x","configId":"mode","value":true}),
             ),
         ] {
-            let error = configure(&sessions, &params, method).await.unwrap_err();
+            let error = configure(&sessions, &params, method, false)
+                .await
+                .unwrap_err();
             assert_eq!(error.code, super::super::rpc::INVALID_PARAMS, "{params}");
         }
+    }
+
+    /// Closing a session needs the id of one that is open on the connection, and a session that is closed is gone from it, so that it can be started again.
+    #[tokio::test]
+    async fn closing_needs_an_open_session() {
+        let sessions = Sessions::default();
+        for params in [
+            json!({}),
+            json!({"sessionId":3}),
+            json!({"sessionId":"nope"}),
+        ] {
+            let error = close(&sessions, &params).await.unwrap_err();
+            assert_eq!(error.code, super::super::rpc::INVALID_PARAMS, "{params}");
+        }
+        let error = delete(&sessions, &json!({})).await.unwrap_err();
+        assert_eq!(error.code, super::super::rpc::INVALID_PARAMS);
+        let (controls, mut requests) = unbounded_channel();
+        let task = tokio::spawn(async move {
+            assert!(matches!(requests.recv().await, Some(Control::Close)));
+        });
+        lock(&sessions).insert("open".to_owned(), Handle { controls, task });
+        assert_eq!(
+            close(&sessions, &json!({"sessionId":"open"}))
+                .await
+                .unwrap(),
+            json!({})
+        );
+        assert!(lock(&sessions).is_empty());
     }
 }

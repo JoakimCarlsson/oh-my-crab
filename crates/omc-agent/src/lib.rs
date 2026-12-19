@@ -49,7 +49,8 @@ pub use hooks::{
 };
 pub use journal::{
     Branch, FIRST_BRANCH, INTERRUPTED, INTERRUPTED_CALL, Journal, JournalError, Lost, Mark, Marked,
-    STOPPED, STOPPED_NOTE, Saved, Scribe,
+    STOPPED, STOPPED_NOTE, Saved, Scribe, Summary, delete_history, history_is_open,
+    summarize_history,
 };
 pub use meter::charge;
 pub use nesting::{DEFAULT_DEPTH, DEPTH_VARIABLE, MOST_DEPTH, Nesting, Throttle, max_depth};

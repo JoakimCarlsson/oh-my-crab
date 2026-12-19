@@ -1429,6 +1429,147 @@ fn end_of_turns(history: &[Message], turns: usize) -> usize {
         .map_or(history.len(), |(index, _)| index)
 }
 
+/// What a saved conversation's file says of it, found without replaying the conversation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Summary {
+    /// The conversation's name, when it has one.
+    pub title: Option<String>,
+    /// The folder the conversation was opened in, when the file says; histories saved before it was recorded do not.
+    pub directory: Option<PathBuf>,
+    /// How many turns the conversation holds: the prompts on its current branch.
+    pub turns: usize,
+}
+
+/// The record tags a history file's lines start with, each as the start of a JSON line.
+const TAGS: [&str; 12] = [
+    "turn", "message", "cut", "notes", "title", "setting", "lost", "forget", "changes", "fact",
+    "branch", "switch",
+];
+
+/// Whether `line` starts as one of the records of a history file.
+fn is_record(line: &[u8]) -> bool {
+    TAGS.iter().any(|tag| {
+        let start = format!("{{\"{tag}\":");
+        line.starts_with(start.as_bytes())
+    })
+}
+
+/// What the history file at `path` says of its conversation, without parsing the messages: each line is told by how it starts, and only the short lines that name the conversation, say where it was opened or cut it back are read as JSON. A history that has more than one branch is replayed, since which messages are on its current branch depends on the whole file. A last line without its newline, which a crash leaves, is left out.
+///
+/// # Errors
+///
+/// Returns [`JournalError::Io`] when the file cannot be read and [`JournalError::Corrupt`] when a line is not a record, so that a file that is not a history is told from one.
+pub fn summarize_history(path: &Path) -> Result<Summary, JournalError> {
+    use std::io::BufRead;
+    let io = |source| JournalError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut reader = io::BufReader::new(File::open(path).map_err(io)?);
+    let mut summary = Summary::default();
+    let mut users: Vec<bool> = Vec::new();
+    let mut line = Vec::new();
+    let mut number = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        number += 1;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if !is_record(&line) {
+            return Err(JournalError::Corrupt {
+                path: path.to_path_buf(),
+                line: number,
+                reason: "not a record".to_owned(),
+            });
+        }
+        if line.starts_with(b"{\"message\":") {
+            users.push(line.starts_with(b"{\"message\":{\"User\":"));
+        } else if line.starts_with(b"{\"cut\":") {
+            let length = std::str::from_utf8(&line[7..])
+                .ok()
+                .and_then(|rest| rest.trim_end().strip_suffix('}'))
+                .and_then(|digits| digits.parse::<usize>().ok());
+            users.truncate(length.unwrap_or(users.len()));
+        } else if line.starts_with(b"{\"branch\":") || line.starts_with(b"{\"switch\":") {
+            let saved = Journal::read(path)?;
+            return Ok(Summary {
+                turns: saved
+                    .history
+                    .iter()
+                    .filter(|message| matches!(message, Message::User(_)))
+                    .count(),
+                directory: saved.fact::<Option<PathBuf>>("directory"),
+                title: saved.title,
+            });
+        } else if line.starts_with(b"{\"title\":") {
+            if let Ok(serde_json::Value::Object(record)) = serde_json::from_slice(&line) {
+                summary.title = record
+                    .get("title")
+                    .and_then(|title| title.as_str())
+                    .map(str::to_owned);
+            }
+        } else if line.starts_with(b"{\"fact\":[\"directory\"")
+            && let Ok(serde_json::Value::Object(record)) = serde_json::from_slice(&line)
+        {
+            summary.directory = record
+                .get("fact")
+                .and_then(|fact| fact.get(1))
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from);
+        }
+    }
+    summary.turns = users.into_iter().filter(|user| *user).count();
+    Ok(summary)
+}
+
+/// Whether the conversation saved at `path` is open, here or in another process: its lock file exists and is held. A lock that looks held for a few milliseconds is looked at again, since a process another thread is starting holds a copy of every open file until it runs its program.
+pub fn history_is_open(path: &Path) -> bool {
+    let Ok(held) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path(path))
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(60);
+    loop {
+        match held.try_lock() {
+            Ok(()) => {
+                let _ = held.unlock();
+                return false;
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Deletes the history file at `path` and the lock file beside it, which works on a conversation nobody has open; nothing is done when there is no file.
+///
+/// # Errors
+///
+/// Returns [`JournalError::Io`] when the conversation is open elsewhere, as [`Journal::open`] does, or a file cannot be removed.
+pub fn delete_history(path: &Path) -> Result<(), JournalError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let io = |source| JournalError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let held = open_private(&lock_path(path)).map_err(io)?;
+    lock(&held).map_err(io)?;
+    let removed = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(lock_path(path));
+    removed.map_err(io)
+}
+
 /// Tests for appending, replaying and cutting back a history.
 #[cfg(test)]
 mod tests {
@@ -2357,5 +2498,51 @@ mod tests {
         assert!(Journal::fork(&path, &copy, None, &[]).is_err());
         assert!(Journal::fork(&path, &scratch("fork-none.jsonl"), Some("zzz"), &[]).is_err());
         assert_eq!(Journal::read(&path).unwrap().history.len(), 6);
+    }
+
+    /// A saved history is summarized by line, with the folder and name it last recorded and the prompts it still holds; a history with branches is counted on its current branch; a file that is not a history is refused and a missing one is an error; an open history is told from one nobody has open, and deleting one that is open is refused.
+    #[test]
+    fn summaries_read_the_tail_and_deletion_respects_the_lock() {
+        let path = scratch("summary.jsonl");
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let scribe = journal.scribe();
+        for id in ["a", "b"] {
+            journal
+                .mark(
+                    if id == "a" { 0 } else { 2 },
+                    &Mark {
+                        id: id.into(),
+                        text: id.into(),
+                        files: Vec::new(),
+                    },
+                )
+                .unwrap();
+            scribe.append(&Message::User(id.into())).unwrap();
+            scribe
+                .append(&Message::Assistant(Reply::default()))
+                .unwrap();
+        }
+        journal.save_title("first").unwrap();
+        journal.save_title("second").unwrap();
+        journal.save_fact("directory", &json!("/work/x")).unwrap();
+        assert!(history_is_open(&path));
+        assert!(delete_history(&path).is_err());
+        drop(scribe);
+        drop(journal);
+        assert!(!history_is_open(&path));
+        let summary = summarize_history(&path).unwrap();
+        assert_eq!(
+            (summary.title.as_deref(), summary.directory, summary.turns),
+            (Some("second"), Some(PathBuf::from("/work/x")), 2)
+        );
+        drop(Journal::open_before(&path, None, Some("b")).unwrap());
+        assert_eq!(summarize_history(&path).unwrap().turns, 1);
+        let foreign = scratch("foreign.jsonl");
+        std::fs::write(&foreign, "hello\n").unwrap();
+        assert!(summarize_history(&foreign).is_err());
+        assert!(summarize_history(&scratch("missing.jsonl")).is_err());
+        delete_history(&path).unwrap();
+        assert!(!path.exists());
+        delete_history(&path).unwrap();
     }
 }

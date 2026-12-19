@@ -31,6 +31,10 @@ crab acp [--provider <id>] [--model <id>] [--yolo]
 | `authenticate` | Fails: crab offers no authentication methods. Sign in with crab's own means before starting it. |
 | `session/new` | Opens a conversation in `cwd` and answers with a new `sessionId`, `configOptions`, `modes` and `models`. |
 | `session/load` | Opens the saved conversation named `sessionId`, replays it, then answers with `configOptions`, `modes` and `models`. |
+| `session/resume` | Opens the saved conversation named `sessionId` without replaying it, and answers as `session/load` does. |
+| `session/list` | Lists the saved sessions, newest first, optionally of one `cwd`, in pages. |
+| `session/close` | Ends one session on the connection. |
+| `session/delete` | Deletes a saved session. |
 | `session/prompt` | Runs one turn and answers with its `stopReason`. |
 | `session/cancel` | Notification: stops the session's running turn. |
 | `session/set_config_option` | Changes a setting; answers with every config option as it now stands. |
@@ -49,7 +53,8 @@ notification or response with -32600, and parameters a method cannot use with
 - `loadSession`: true.
 - `promptCapabilities`: `embeddedContext` true, `image` true, `audio` true.
 - `mcpCapabilities`: `http` true, `sse` true.
-- No `sessionCapabilities`.
+- `sessionCapabilities`: `list`, `resume`, `close` and `delete`; see
+  [Saved sessions](#saved-sessions).
 
 ### Sessions
 
@@ -172,8 +177,12 @@ kept in step:
   the prompt cache or memory; a client may ignore categories it does not know.
   `session/set_config_option` with a `configId` and a `value` that is one of
   the option's values changes the setting and answers with the whole list once
-  crab has reported the change. Boolean options are never offered, so a
-  boolean `value` is refused.
+  crab has reported the change. A setting that can only be on or off, such as
+  the memory or the prompt cache's warming, is offered as a `boolean` option to
+  a client that says it takes them (`clientCapabilities.session.configOptions.boolean`),
+  whose `value` is then `true` or `false`; to any other client it is a select
+  of `on` and `off`, and a boolean or a pick for the wrong kind of option is
+  refused with -32602.
 - **`modes`** and **`session/set_mode`**, from the setting of the mode
   category, with `current_mode_update` when the mode changes by itself, such as
   when a plan is approved.
@@ -186,6 +195,42 @@ id, or a value that is not one of the setting's values, is refused with
 -32602. A change crab refuses, such as one a hook blocks, fails the request
 with the reason, and one crab does not report within thirty seconds fails it
 too.
+
+### Saved sessions
+
+Every session is saved in crab's own folder under its id, and a few methods
+work on what is saved (crab's capabilities `sessionCapabilities.list`,
+`resume`, `close` and `delete`, and `loadSession` for `session/load`):
+
+- **`session/list`** lists the saved sessions, newest change first. The
+  optional `cwd` (an absolute path) lists only those opened in that folder.
+  Each entry has `sessionId`, `cwd`, `updatedAt` (an ISO 8601 time in UTC, to
+  the second, of the last change) and, when the conversation has a name,
+  `title`. ACP requires a `cwd` for every entry, so a conversation saved
+  before crab recorded its folder is left out. A page holds at most 50
+  sessions, a size that fills a picker in one request and keeps the message
+  small; when more follow, `nextCursor` names where the page ended, by the time
+  and id of its last session, so that the next page continues from the same
+  place even if sessions were saved or deleted meanwhile. A cursor crab did
+  not give is refused with -32602. A session that is open in another process
+  is listed like any other.
+- **`session/load`** opens a saved session and replays it; **`session/resume`**
+  opens it without replaying it, for a client that has the conversation
+  already. Both answer with `configOptions`, `modes` and `models`, fail when
+  the session is already open on the connection, and, for an id nothing is
+  saved under, start an empty session with it.
+- **`session/close`** ends one session on the connection: the turn that runs
+  in it is stopped, and its prompt request answers `cancelled`; its terminals
+  are released, its conversation is closed and its images are removed. The
+  session can be loaded or resumed again afterwards.
+- **`session/delete`** removes a saved session and what crab kept for it. A
+  session that is open on this connection is closed first, since asking to
+  delete it settles that it is not wanted; one open in another process is
+  refused with an error carrying the reason, and one nothing is saved under is
+  deleted quietly.
+
+The protocol published these methods and their capabilities in its stable
+schema; `session/set_model` and `models` are the only unstable parts crab uses.
 
 ### Approvals
 
@@ -263,11 +308,15 @@ A client that does not say it has terminals gets crab's own shell, as before.
 
 ## What is not supported
 
-- `session/list`: crab's library has no call that lists the saved
-  conversations of a folder, so the capability is not offered.
-- `session/options`, `session/resume`, `session/close`, `session/delete`, and
-  initial `configOptions` on `session/new` and `session/load`.
-- Config options of type `boolean`.
+- `session/options` and initial `configOptions` on `session/new`,
+  `session/load` and `session/resume`, which the protocol ties to one
+  capability. Answering `session/options` for a session that does not exist yet
+  would mean starting a conversation, with its hooks, language servers and tool
+  servers, which the method says an agent should not do, and crab has no
+  cheaper way to learn what a new conversation offers.
+- `session/set_title`, `additionalDirectories` and `systemPrompt`.
+- Sessions with no recorded folder in `session/list`; see
+  [Saved sessions](#saved-sessions).
 - Text files only: a client's `fs/read_text_file` serves the text crab reads
   and edits, while images, PDFs and other binary files are read from the disk.
 - Commands the agent leaves running in the background, and the read-only
@@ -296,7 +345,7 @@ markers are not part of the protocol and long lines are cut:
 
 ```text
 > {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
-< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true}},"agentInfo":{"name":"crab","title":"crab","version":"0.1.11"},"authMethods":[]}}
+< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{}},"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true}},"agentInfo":{"name":"crab","title":"crab","version":"0.1.11"},"authMethods":[]}}
 > {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/home/me/project","mcpServers":[]}}
 < {"jsonrpc":"2.0","id":2,"result":{"sessionId":"crab-18a2f3c4d5e6f708-0","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-haiku-5-5","options":[…]},…],"modes":{…},"models":{…}}}
 > {"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","configId":"effort","value":"high"}}

@@ -14,6 +14,13 @@ fn start() -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_crab"))
         .arg("acp")
         .env("OMC_MODELS_REFRESH", "0")
+        .env(
+            "XDG_DATA_HOME",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../build/tests/omc/acp-data"
+            ),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -56,7 +63,10 @@ fn initialize_errors_and_end_of_input() {
     assert_eq!(capabilities["promptCapabilities"]["audio"], true);
     assert_eq!(capabilities["mcpCapabilities"]["http"], true);
     assert_eq!(capabilities["mcpCapabilities"]["sse"], true);
-    assert!(capabilities.get("sessionCapabilities").is_none());
+    assert_eq!(
+        capabilities["sessionCapabilities"],
+        json!({"list": {}, "resume": {}, "close": {}, "delete": {}})
+    );
 
     writeln!(
         input,
@@ -85,6 +95,34 @@ fn initialize_errors_and_end_of_input() {
     let relative = next(&mut output);
     assert_eq!(relative["id"], 2);
     assert_eq!(relative["error"]["code"], -32602);
+
+    let scratch = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../build/tests/omc/acp-no-sessions");
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"session/list","params":{"cwd":scratch}})
+    )
+    .unwrap();
+    let listed = next(&mut output);
+    assert_eq!(listed["id"], 3);
+    assert_eq!(listed["result"], json!({"sessions": []}));
+
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":4,"method":"session/list","params":{"cwd":"relative"}})
+    )
+    .unwrap();
+    assert_eq!(next(&mut output)["error"]["code"], -32602);
+
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":"none"}})
+    )
+    .unwrap();
+    assert_eq!(next(&mut output)["error"]["code"], -32602);
 
     drop(input);
     let started = Instant::now();

@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::client::Served;
-use super::config::{self, Target};
+use super::config::{self, Requested, Target};
 use super::connection::Connection;
 use super::rpc::{AUTH_REQUIRED, INVALID_REQUEST, RpcError};
 use super::session::fresh_id;
@@ -48,7 +48,7 @@ pub(super) enum Control {
         /// The setting.
         target: Target,
         /// The value, one of the setting's picks.
-        value: String,
+        value: Requested,
         /// Where the outcome is reported.
         done: oneshot::Sender<Changed>,
     },
@@ -201,6 +201,7 @@ impl Actor {
                 },
             }
         }
+        self.end_turn(Ok("cancelled"));
         self.requests.abort_all();
         self.served.release_all().await;
         let _ = self.commands.send(Command::Close);
@@ -305,7 +306,8 @@ impl Actor {
             .take()
             .is_some_and(|done| done.send(Ok(self.settings.clone())).is_ok());
         if !answered {
-            for update in config::updates(&old, &self.settings) {
+            let boolean = self.connection.client().boolean;
+            for update in config::updates(&old, &self.settings, boolean) {
                 self.update(update);
             }
         }
@@ -394,17 +396,18 @@ impl Actor {
     }
 
     /// Gives the setting `target` names the value `value`: refused when it is not one of the setting's picks, answered at once when the setting has it already, and otherwise asked of crab, which answers `done` when it reports the settings changed.
-    fn configure(&mut self, target: &Target, value: String, done: oneshot::Sender<Changed>) {
-        let found = config::resolve(&self.settings, target, &value)
-            .map(|setting| (setting.id.clone(), setting.current == value));
+    fn configure(&mut self, target: &Target, value: Requested, done: oneshot::Sender<Changed>) {
+        let boolean = self.connection.client().boolean;
+        let found = config::resolve(&self.settings, target, &value, boolean)
+            .map(|(setting, value)| (setting.id.clone(), setting.current == value, value));
         match found {
             Err(error) => {
                 let _ = done.send(Err(error));
             }
-            Ok((_, true)) => {
+            Ok((_, true, _)) => {
                 let _ = done.send(Ok(self.settings.clone()));
             }
-            Ok((setting, false)) => {
+            Ok((setting, false, value)) => {
                 self.changing = Some(done);
                 self.command(Command::Set { setting, value });
             }
@@ -536,7 +539,7 @@ mod tests {
             let (done, outcome) = oneshot::channel();
             actor.control(Control::Configure {
                 target,
-                value: value.to_owned(),
+                value: Requested::Text(value.to_owned()),
                 done,
             });
             outcome
@@ -568,7 +571,7 @@ mod tests {
         let (done, mut outcome) = oneshot::channel();
         actor.control(Control::Configure {
             target: Target::MODEL,
-            value: "m2".to_owned(),
+            value: Requested::Text("m2".to_owned()),
             done,
         });
         actor.event(Event::Failed("a hook kept it".to_owned()));

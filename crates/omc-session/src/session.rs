@@ -643,6 +643,8 @@ impl Session {
             .set(self.languages_for(&directory, languages, trusted));
         self.shared.announce();
         self.shared.save_fact("commands", &commands_value);
+        self.shared
+            .save_fact("directory", &serde_json::json!(directory));
         self.say(Event::Commands(commands));
         let saved = self
             .journal
@@ -1925,6 +1927,14 @@ fn isolation_for(
 ///
 /// Returns what to tell the client when `id` is not usable as a file name or there is no data folder.
 fn history_file(id: &str, folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    if !usable_id(id) {
+        return Err(format!("unusable conversation id: {id}"));
+    }
+    Ok(history_path(&history_folder(folder)?, id))
+}
+
+/// Whether `id` can name a history file: letters, digits, `-`, `_` and `.`, not starting with a dot and not a name Windows reserves for a device.
+fn usable_id(id: &str) -> bool {
     let usable = !id.is_empty()
         && !id.starts_with('.')
         && id
@@ -1934,17 +1944,22 @@ fn history_file(id: &str, folder: Option<PathBuf>) -> Result<PathBuf, String> {
         .split('.')
         .next()
         .is_some_and(|stem| RESERVED_NAMES.contains(&stem.to_ascii_uppercase().as_str()));
-    if !usable || device {
-        return Err(format!("unusable conversation id: {id}"));
-    }
-    let folder = match folder {
-        Some(folder) => folder,
-        None => dirs::data_dir()
+    usable && !device
+}
+
+/// The folder saved histories are kept in: `folder`, or a folder under the harness's own data folder.
+///
+/// # Errors
+///
+/// Returns what to tell the client when there is no data folder.
+fn history_folder(folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    match folder {
+        Some(folder) => Ok(folder),
+        None => Ok(dirs::data_dir()
             .ok_or_else(|| "no data folder available".to_owned())?
             .join("oh-my-crab")
-            .join("conversations"),
-    };
-    Ok(history_path(&folder, id))
+            .join("conversations")),
+    }
 }
 
 /// Opens the saved history of the conversation `id` in `folder`, or in a folder under the harness's own data folder, keeping `keep` turns when that is given and cutting it back to before the turn `before` when that is.
@@ -2043,6 +2058,106 @@ pub fn fork(
 pub fn rename(id: &str, folder: Option<PathBuf>, title: &str) -> Result<(), String> {
     let path = history_file(id, folder)?;
     Journal::rename(&path, title).map_err(|error| error.to_string())
+}
+
+/// The saved conversations in `folder`, or in the folder under the harness's own data folder, newest change first and, among those that changed at the same moment, by id; only those opened in the folder `directory` when that is given, which leaves out conversations saved before the harness recorded where they were opened. A folder that does not exist holds none.
+///
+/// Each conversation's file is read by line, telling what each line is by how it starts, and only the few lines that name the conversation, say where it was opened or cut it back are parsed as JSON, so that the messages, which are most of a file, are never parsed. A conversation with more than one branch is replayed whole, since which turns are on its current branch depends on the whole file. Files that are not histories, whose ids are not usable or that cannot be read are left out. Whether a conversation is open is read from its lock file.
+///
+/// # Errors
+///
+/// Returns what to tell the client when there is no data folder or the folder cannot be read.
+pub fn conversations(
+    folder: Option<PathBuf>,
+    directory: Option<&Path>,
+) -> Result<Vec<omc_wire::SavedConversation>, String> {
+    let folder = history_folder(folder)?;
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", folder.display())),
+    };
+    let wanted = directory.map(|directory| directory.canonicalize().unwrap_or(directory.into()));
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .filter(|id| usable_id(id))
+        else {
+            continue;
+        };
+        let Ok(summary) = omc_agent::summarize_history(&path) else {
+            continue;
+        };
+        if let Some(wanted) = &wanted
+            && !summary.directory.as_ref().is_some_and(|saved| {
+                saved == wanted || saved.canonicalize().is_ok_and(|saved| saved == *wanted)
+            })
+        {
+            continue;
+        }
+        let changed = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        found.push(omc_wire::SavedConversation {
+            id: id.to_owned(),
+            title: summary.title,
+            directory: summary.directory,
+            changed,
+            turns: summary.turns as u64,
+            open: omc_agent::history_is_open(&path),
+        });
+    }
+    found.sort_by(|left, right| {
+        right
+            .changed
+            .cmp(&left.changed)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(found)
+}
+
+/// Deletes the saved conversation `id` in `folder`, or in the folder under the harness's own data folder, with everything the harness kept for it: its history file and lock file, the plans saved beside it, the output saved for it under the cache folder, the folders its subagents worked in, and the files kept for restoring and undoing its turns, which are git references in the repository of the folder it was opened in, when the history says where that was and it is still a repository. An id nothing is saved under is deleted quietly, as [`history`] reads it as empty.
+///
+/// # Errors
+///
+/// Returns what to tell the client when `id` is not usable, the conversation is open elsewhere, in which case nothing is deleted, or a file cannot be removed.
+pub fn delete(id: &str, folder: Option<PathBuf>) -> Result<(), String> {
+    let path = history_file(id, folder)?;
+    let directory = omc_agent::summarize_history(&path)
+        .ok()
+        .and_then(|summary| summary.directory);
+    omc_agent::delete_history(&path).map_err(|error| error.to_string())?;
+    match std::fs::remove_file(omc_trace::spans_path(&path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("the trace spans: {error}"));
+        }
+        _ => {}
+    }
+    let mut leftovers = vec![crate::plans::conversation_folder(&path)];
+    leftovers.extend(Spill::for_conversation(id).dir().map(Path::to_path_buf));
+    leftovers
+        .extend(dirs::cache_dir().map(|cache| cache.join("oh-my-crab").join("worktrees").join(id)));
+    for leftover in leftovers {
+        match std::fs::remove_dir_all(&leftover) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {error}", leftover.display()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(directory) = directory {
+        let _ = Snapshots::new(&directory, Some(id), Some(&path)).forget();
+    }
+    Ok(())
 }
 
 /// Saves a conversation a client kept itself as the saved conversation `id` in `folder`: its turns as the reader's prompts and the agent's replies, without the tools the agent used, its name, its settings and what was offered.
@@ -4264,5 +4379,197 @@ mod tests {
             told.iter()
                 .all(|event| !matches!(event, Event::File(_) | Event::Terminal(_)))
         );
+    }
+
+    /// A scratch history folder named `name`, empty.
+    fn history_folder_of(name: &str) -> PathBuf {
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/conversations")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.canonicalize().unwrap()
+    }
+
+    /// Saves a conversation `id` in `folder` with `turns` prompts, opened in `directory` when that is given and named `title` when that is, and sets its file's age to `age` seconds.
+    fn save_conversation(
+        folder: &Path,
+        id: &str,
+        turns: usize,
+        directory: Option<&Path>,
+        title: Option<&str>,
+        age: u64,
+    ) {
+        let path = history_path(folder, id);
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let scribe = journal.scribe();
+        for turn in 0..turns {
+            scribe
+                .append(&Message::User(format!("prompt {turn}")))
+                .unwrap();
+            scribe
+                .append(&Message::Assistant(omc_providers::Reply {
+                    text: "done".into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        if let Some(directory) = directory {
+            journal
+                .save_fact("directory", &serde_json::json!(directory))
+                .unwrap();
+        }
+        if let Some(title) = title {
+            journal.save_title(title).unwrap();
+        }
+        drop(journal);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    }
+
+    /// Conversations are listed newest change first with their title, folder and turns, only those opened in a folder when one is given, and a file that is not a history and an id that cannot name one are left out, while a history from before the folder was recorded is listed without one.
+    #[test]
+    fn saved_conversations_are_listed_newest_first() {
+        let folder = history_folder_of("list");
+        let (one, two) = (Path::new("/work/one"), Path::new("/work/two"));
+        save_conversation(&folder, "old", 1, None, None, 300);
+        save_conversation(&folder, "mid", 2, Some(one), Some("Fix it"), 200);
+        save_conversation(&folder, "new", 3, Some(two), None, 100);
+        std::fs::write(folder.join("foreign.jsonl"), "{\"hello\":1}\n").unwrap();
+        std::fs::write(folder.join(".hidden.jsonl"), "").unwrap();
+        std::fs::write(folder.join("notes.txt"), "text").unwrap();
+        let listed = conversations(Some(folder.clone()), None).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|saved| saved.id.as_str()).collect();
+        assert_eq!(ids, ["new", "mid", "old"]);
+        assert_eq!(
+            (
+                listed[1].title.as_deref(),
+                listed[1].turns,
+                listed[1].directory.as_deref()
+            ),
+            (Some("Fix it"), 2, Some(one))
+        );
+        assert_eq!(
+            (listed[2].directory.clone(), listed[2].turns, listed[2].open),
+            (None, 1, false)
+        );
+        assert!(listed[0].changed > listed[1].changed);
+        let only = conversations(Some(folder.clone()), Some(one)).unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].id, "mid");
+        assert!(
+            conversations(Some(folder.join("missing")), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A conversation that was cut back is counted by the prompts it still holds.
+    #[test]
+    fn turns_are_counted_after_a_cut_back() {
+        let folder = history_folder_of("turns");
+        let path = history_path(&folder, "c");
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let scribe = journal.scribe();
+        for text in ["a", "b", "c"] {
+            scribe.append(&Message::User(text.into())).unwrap();
+            scribe
+                .append(&Message::Assistant(omc_providers::Reply {
+                    text: "ok".into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        scribe.cut_losing(2, "stopped").unwrap();
+        drop(journal);
+        assert_eq!(conversations(Some(folder), None).unwrap()[0].turns, 1);
+    }
+
+    /// A conversation open in a running harness is listed as open.
+    #[test]
+    fn an_open_conversation_is_listed_as_open() {
+        let folder = history_folder_of("open-listed");
+        let (journal, _) = Journal::open(&history_path(&folder, "c"), None).unwrap();
+        assert!(conversations(Some(folder.clone()), None).unwrap()[0].open);
+        drop(journal);
+        assert!(!conversations(Some(folder), None).unwrap()[0].open);
+    }
+
+    /// Deleting removes the history and lock file, the plans saved beside it, the output saved for it and the files kept for its turns; one open elsewhere is refused and left whole; an id nothing is saved under is deleted quietly; an id that cannot name a file is refused.
+    #[test]
+    fn deleting_removes_everything_saved_for_a_conversation() {
+        let folder = history_folder_of("delete");
+        let repository = history_folder_of("delete-repository");
+        let id = "delete-test-conversation";
+        for arguments in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "t"][..],
+        ] {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&repository)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(repository.join("a.txt"), "one\n").unwrap();
+        save_conversation(&folder, id, 1, Some(&repository), None, 10);
+        let path = history_path(&folder, id);
+        let snapshots = Snapshots::new(&repository, Some(id), Some(&path));
+        snapshots.keep_before("t1").unwrap();
+        let refs = |repository: &Path| {
+            let out = std::process::Command::new("git")
+                .args(["for-each-ref", "refs/worktree/oh-my-crab/"])
+                .current_dir(repository)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(!refs(&repository).is_empty());
+        let plans = crate::plans::conversation_folder(&path);
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(plans.join("plan-1.md"), "plan").unwrap();
+        let spans = omc_trace::spans_path(&path);
+        std::fs::write(&spans, "{}\n").unwrap();
+        let spilled = omc_tools::Spill::for_conversation(id);
+        let output = spilled.dir().map(Path::to_path_buf);
+        if let Some(output) = &output {
+            std::fs::create_dir_all(output).unwrap();
+            std::fs::write(output.join("a.log"), "x").unwrap();
+        }
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let refused = delete(id, Some(folder.clone())).unwrap_err();
+        assert!(refused.contains("open elsewhere"), "{refused}");
+        assert!(path.exists() && plans.exists() && !refs(&repository).is_empty());
+        drop(journal);
+        delete(id, Some(folder.clone())).unwrap();
+        assert!(!path.exists() && !plans.exists() && !spans.exists());
+        assert!(!folder.join(format!("{id}.jsonl.lock")).exists());
+        assert!(output.is_none_or(|output| !output.exists()));
+        assert!(refs(&repository).is_empty());
+        assert!(
+            conversations(Some(folder.clone()), None)
+                .unwrap()
+                .is_empty()
+        );
+        delete(id, Some(folder.clone())).unwrap();
+        assert!(delete("../escape", Some(folder)).is_err());
+    }
+
+    /// Opening a conversation records the folder it was opened in, which the list then gives.
+    #[tokio::test]
+    async fn opening_records_the_working_folder() {
+        let folder = history_folder_of("records-directory");
+        let (session, _events, directory, _) = opened_with(
+            "records-directory-work",
+            serde_json::json!({"conversation": "c-1", "history": folder}),
+        )
+        .await;
+        let listed = conversations(Some(folder), Some(&directory)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].directory.as_deref(), Some(directory.as_path()));
+        assert!(listed[0].open);
+        drop(session);
     }
 }

@@ -6,6 +6,7 @@ mod config;
 mod connection;
 mod content;
 mod rpc;
+mod saved;
 mod session;
 mod updates;
 
@@ -17,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use client::Capabilities;
 use connection::Connection;
 use rpc::{Incoming, RpcError};
-use session::{Reply, Sessions};
+use session::{How, Reply, Sessions};
 
 /// The version of ACP crab speaks.
 const PROTOCOL_VERSION: u64 = 1;
@@ -132,14 +133,22 @@ async fn call(
         "authenticate" => Err(RpcError::invalid_params(
             "crab offers no authentication methods; sign in with crab's own means, as docs/getting-started.md describes",
         )),
-        "session/new" => session::start(acp, connection, sessions, params, false).await,
-        "session/load" => session::start(acp, connection, sessions, params, true).await,
+        "session/new" => session::start(acp, connection, sessions, params, How::New).await,
+        "session/load" => session::start(acp, connection, sessions, params, How::Load).await,
+        "session/resume" => session::start(acp, connection, sessions, params, How::Resume).await,
         "session/prompt" => session::prompt(sessions, params).await.map(plain),
         "session/set_config_option" | "session/set_mode" | "session/set_model" => {
-            session::configure(sessions, &params, method)
+            let boolean = connection.client().boolean;
+            session::configure(sessions, &params, method, boolean)
                 .await
                 .map(plain)
         }
+        "session/list" => tokio::task::spawn_blocking(move || saved::list(&params))
+            .await
+            .map_err(|error| RpcError::internal(error.to_string()))?
+            .map(plain),
+        "session/close" => session::close(sessions, &params).await.map(plain),
+        "session/delete" => session::delete(sessions, &params).await.map(plain),
         other => Err(RpcError::new(
             rpc::METHOD_NOT_FOUND,
             format!("crab does not have the method {other}"),
@@ -166,6 +175,7 @@ fn initialize(params: &Value) -> Result<Value, RpcError> {
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
             "loadSession": true,
+            "sessionCapabilities": { "list": {}, "resume": {}, "close": {}, "delete": {} },
             "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
             "mcpCapabilities": { "http": true, "sse": true },
         },
@@ -208,10 +218,9 @@ mod tests {
         assert_eq!(prompts["audio"], true);
         assert_eq!(result["agentCapabilities"]["mcpCapabilities"]["sse"], true);
         assert_eq!(result["agentCapabilities"]["mcpCapabilities"]["http"], true);
-        assert!(
-            result["agentCapabilities"]
-                .get("sessionCapabilities")
-                .is_none()
+        assert_eq!(
+            result["agentCapabilities"]["sessionCapabilities"],
+            json!({"list": {}, "resume": {}, "close": {}, "delete": {}})
         );
         assert_eq!(
             result["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
@@ -250,7 +259,12 @@ mod tests {
         );
         assert_eq!(refused("session/set_mode").await.code, rpc::INVALID_PARAMS);
         assert_eq!(refused("session/set_model").await.code, rpc::INVALID_PARAMS);
-        assert_eq!(refused("session/list").await.code, rpc::METHOD_NOT_FOUND);
+        let list = saved::list(&json!({"cwd": "relative"})).unwrap_err();
+        assert_eq!(list.code, rpc::INVALID_PARAMS);
+        assert_eq!(refused("session/resume").await.code, rpc::INVALID_PARAMS);
+        assert_eq!(refused("session/close").await.code, rpc::INVALID_PARAMS);
+        assert_eq!(refused("session/delete").await.code, rpc::INVALID_PARAMS);
+        assert_eq!(refused("session/options").await.code, rpc::METHOD_NOT_FOUND);
         assert_eq!(refused("session/new").await.code, rpc::INVALID_PARAMS);
     }
 }

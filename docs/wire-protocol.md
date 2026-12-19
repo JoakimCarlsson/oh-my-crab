@@ -1904,6 +1904,11 @@ A `BranchTurn`:
 `crab history <id> [folder]` prints the same `Conversation` without opening
 the conversation, with `window` taken from what was saved.
 
+`crab conversations [folder] [--directory <folder>]` prints the saved
+conversations of a history folder, newest first, as a list of
+[`SavedConversation`](#savedconversation), and `crab delete <id> [folder]`
+deletes one with everything saved for it.
+
 ### `Titled`
 
 The conversation was named, by the agent or by `Rename`, or a saved
@@ -2329,6 +2334,33 @@ A `MemoryEntry` has `id`, `scope` (`project` or `user`), `text`, `tags`
 
 ```json
 {"enabled":true,"name":"project","project":"/home/me/project","project_folder":"/home/me/.local/share/oh-my-crab/memory/projects/project-9e371259b705fcaa","user_folder":"/home/me/.local/share/oh-my-crab/memory/user","memories":[]}
+```
+
+### `SavedConversation`
+
+`crab conversations [folder] [--directory <folder>]` prints a list of these, newest
+change first, for the conversations saved in the history folder; with
+`--directory` only those opened in that folder.
+
+| Field       | Type    | Presence | Meaning                                                                                |
+| ----------- | ------- | -------- | -------------------------------------------------------------------------------------- |
+| `id`        | string  | required | The id the client gave the conversation, which names its file.                         |
+| `title`     | string  | optional | The conversation's name.                                                               |
+| `directory` | path    | optional | The folder it was opened in; `null` for a conversation saved before crab recorded it.  |
+| `changed`   | integer | required | When its file last changed, in milliseconds since the Unix epoch.                      |
+| `turns`     | integer | required | How many prompts the branch it is on holds.                                            |
+| `open`      | bool    | default  | Whether it is open in a running crab, this one or another, right now.                  |
+
+The list is made by reading each file by line, without parsing messages. Files
+in the folder that are not histories are left out. `crab delete <id> [folder]`
+refuses a conversation that is open elsewhere, deletes nothing for an id with
+nothing saved, and otherwise removes the history and its lock file, the plans
+saved beside it, its trace spans file (`<id>.spans.jsonl`), the output saved for
+it, the folders its subagents worked in and the files kept for `Restore` and
+`Undo`.
+
+```json
+[{"id":"first-chat","title":"Summarize project purpose","directory":"/home/me/project","changed":1767225600000,"turns":4,"open":false},{"id":"old","title":null,"directory":null,"changed":1700000000000,"turns":1,"open":false}]
 ```
 
 ### `Imported` and `ImportedTurn`

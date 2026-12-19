@@ -58,4 +58,4 @@ pub use providers::{
 };
 pub use serve::serve;
 pub use session::{Options, run, run_with};
-pub use session::{fork, history, import, rename};
+pub use session::{conversations, delete, fork, history, import, rename};

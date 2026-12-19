@@ -22,22 +22,27 @@ pub(super) struct Capabilities {
     pub(super) write: bool,
     /// Whether it runs commands in terminals, answering the `terminal/*` methods.
     pub(super) terminal: bool,
+    /// Whether it takes config options of type `boolean`, which it says by having `session.configOptions.boolean`.
+    pub(super) boolean: bool,
 }
 
 impl Capabilities {
     /// What the `params` of `initialize` say the client can do; what they leave out it cannot.
     pub(super) fn of(params: &Value) -> Self {
-        let flag = |path: &[&str]| {
+        let at = |path: &[&str]| {
             let mut at = params.get("clientCapabilities");
             for key in path {
                 at = at.and_then(|value| value.get(key));
             }
-            at.and_then(Value::as_bool).unwrap_or(false)
+            at
         };
+        let flag = |path: &[&str]| at(path).and_then(Value::as_bool).unwrap_or(false);
         Self {
             read: flag(&["fs", "readTextFile"]),
             write: flag(&["fs", "writeTextFile"]),
             terminal: flag(&["terminal"]),
+            boolean: at(&["session", "configOptions", "boolean"])
+                .is_some_and(|value| !value.is_null()),
         }
     }
 
@@ -299,6 +304,7 @@ mod tests {
         read: true,
         write: true,
         terminal: true,
+        boolean: false,
     };
 
     /// What a scripted client says to every file and terminal request.
@@ -323,20 +329,24 @@ mod tests {
     #[test]
     fn capabilities_are_read_from_initialize() {
         let params = json!({"protocolVersion":1,"clientCapabilities":{
-            "fs":{"readTextFile":true,"writeTextFile":false},"terminal":true}});
+            "fs":{"readTextFile":true,"writeTextFile":false},"terminal":true,
+            "session":{"configOptions":{"boolean":{}}}}});
         let said = Capabilities::of(&params);
         assert_eq!(
             said,
             Capabilities {
                 read: true,
                 write: false,
-                terminal: true
+                terminal: true,
+                boolean: true
             }
         );
         assert!(said.files());
         assert_eq!(Capabilities::of(&json!({})), Capabilities::default());
         assert!(!Capabilities::of(&json!({"clientCapabilities":{"fs":{}}})).files());
         assert!(!Capabilities::of(&Value::Null).terminal);
+        let session = json!({"clientCapabilities":{"session":{"configOptions":{}}}});
+        assert!(!Capabilities::of(&session).boolean);
     }
 
     /// A read is asked of the client with the path and the lines wanted, and its text comes back as the text; an error comes back as a failure, which makes crab read the disk.
@@ -395,6 +405,7 @@ mod tests {
             read: false,
             write: true,
             terminal: false,
+            boolean: false,
         };
         let (served_writes, fake) = served(writes_only, scripted);
         let read = FileAsk::Read {
@@ -412,6 +423,7 @@ mod tests {
             read: true,
             write: false,
             terminal: false,
+            boolean: false,
         };
         let (served_reads, fake) = served(reads_only, scripted);
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/tests/omc-acp-fs");

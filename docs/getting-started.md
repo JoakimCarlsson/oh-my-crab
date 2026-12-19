@@ -336,6 +336,9 @@ $ crab history first-chat
 {"title":"Summarize project purpose in one sentence","settings":[["mode","yolo"]],"turns":[{"id":"t1","prompt":"In one sentence, what does this project do?","files":[],"events":[{"Started":"Thinking"},{"Thought":"The question itself is simple, …"},…,{"Started":"Text"},{"Said":"This project is a tiny Python greeter: `greet.py` defines a `greet(name)` function that returns `\"Hello, {name}!\"`."},{"Used":{"used":23416,"size":1000000}}]},{"id":"t2",…},{"id":"t3",…},{"id":"t4",…}],"offered":[…],"commands":[…],"window":1000000}
 ```
 
+`crab conversations` lists what is saved, newest first, and `crab delete
+first-chat` removes a conversation and everything saved for it.
+
 Sending the same `Open` again brings it all back in a `Resumed` event, and the
 model sees the whole conversation. Chunks of a reply are joined into one
 `Said` or `Thought` in the saved turns.
