@@ -413,6 +413,7 @@ fn fitting_lists_the_tools_and_withholds_some() {
         Script::with_tools(Spill::disabled(), &tools.read_only()).exposed(),
         [
             "ast_grep",
+            "dependency_audit",
             "github",
             "glob",
             "grep",
