@@ -2074,6 +2074,7 @@ mod tests {
                 "ast_edit",
                 "ast_grep",
                 "bash",
+                "dependency_audit",
                 "edit",
                 "eval",
                 "github",
