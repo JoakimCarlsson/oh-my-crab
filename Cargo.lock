@@ -1552,6 +1552,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "omc-audit"
+version = "0.1.11"
+dependencies = [
+ "futures-util",
+ "ignore",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "omc-auth"
 version = "0.1.11"
 dependencies = [
