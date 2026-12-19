@@ -1143,11 +1143,17 @@ version = "2.1.3"
         std::fs::write(root.join("web/bun.lockb"), [0u8, 1, 2]).unwrap();
         std::fs::write(root.join("web/node_modules/x/yarn.lock"), "").unwrap();
         let found = scan(&root);
-        let names: Vec<String> = found
+        let names: Vec<PathBuf> = found
             .iter()
-            .map(|f| f.path.strip_prefix(&root).unwrap().display().to_string())
+            .map(|f| f.path.strip_prefix(&root).unwrap().to_path_buf())
             .collect();
-        assert_eq!(names, ["requirements.txt", "web/bun.lockb"]);
+        assert_eq!(
+            names,
+            [
+                PathBuf::from("requirements.txt"),
+                PathBuf::from("web").join("bun.lockb")
+            ]
+        );
         assert_eq!(found[0].read.packages.len(), 1);
         assert_eq!(found[1].read.notes.len(), 1);
     }
