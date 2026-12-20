@@ -270,7 +270,7 @@ impl Session {
                     .filter_map(|file| file.file_name())
                     .map(|name| name.to_string_lossy().into_owned())
                     .collect();
-                let (composed, images) = compose(&text, &files);
+                let (composed, images) = compose(&text, &files, self.shared.plays_audio());
                 let told = format!("{}{composed}", context.unwrap_or_default());
                 self.prompt(told, images, turn, text, names);
             }
@@ -305,6 +305,12 @@ impl Session {
             Command::Login { provider } => self.login(&provider),
             Command::Language { ticket, answer } => {
                 self.shared.client_languages.answer(ticket, answer);
+            }
+            Command::File { ticket, answer } => {
+                self.shared.client_files.answer(ticket, answer);
+            }
+            Command::Terminal { ticket, answer } => {
+                self.shared.client_terminals.answer(ticket, answer);
             }
             Command::Trust { ticket, verdict } => {
                 self.trust(ticket, verdict);
@@ -385,6 +391,41 @@ impl Session {
         self.shared.say(event);
     }
 
+    /// Puts the conversation's settings where opening it puts them: its memories and mode, the model and effort it starts on, and then each of `defaults` and of what the saved conversation chose, the saved choices winning. `started` says whether a model was asked for by name, which no saved or default model then replaces, and the effort that model brings.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &mut self,
+        provider: Provider,
+        models: Vec<String>,
+        model: String,
+        started: (bool, Option<omc_providers::Effort>),
+        yolo: bool,
+        defaults: &[(String, String)],
+        directory: &Path,
+        conversation: Option<String>,
+    ) {
+        let (has_model, opening_effort) = started;
+        let mode = if yolo { Mode::Yolo } else { Mode::Asking };
+        self.shared
+            .set_memories(memories_for(directory, conversation));
+        self.shared.open(provider, models, model, mode);
+        self.shared.plans.set_directory(directory.to_path_buf());
+        let chosen = self
+            .journal
+            .as_ref()
+            .map(|journal| journal.settings())
+            .unwrap_or_default();
+        if let Some(effort) = opening_effort {
+            self.shared.set_effort(effort.as_str());
+        }
+        let wanted = restored_settings(defaults, &chosen);
+        for (id, value) in &wanted {
+            if id != MODEL || !has_model {
+                self.apply(id, value);
+            }
+        }
+    }
+
     /// Opens the conversation: finds the provider, the tools, the skills and the agents, and says what can be set.
     ///
     /// A turn of the conversation open before is cancelled first, and the prompts queued for it are dropped, so that nothing of it reaches the conversation opened now; its background runs and long-lived subagents are stopped, its debugging sessions disconnected, and its `SessionEnd` hooks run. Once open, the `SessionStart` hooks start, for a resumed conversation when it was saved, and their context is told to the model with the first prompt.
@@ -406,12 +447,19 @@ impl Session {
             languages,
             navigation,
             exhibits,
+            files,
+            terminals,
+            additional_directories,
+            system_prompt,
         } = opening;
         let provider = provider.as_str();
         self.shared.set_home(home);
         let Some(provider) = Provider::from_id(provider) else {
             return self.say(Event::Failed(format!("unknown provider: {provider}")));
         };
+        if let Err(reason) = refuse_setup(&additional_directories, system_prompt.as_deref()) {
+            return self.say(Event::Failed(reason));
+        }
         self.cancel();
         let replaced = self.open.is_some();
         self.journal = None;
@@ -445,10 +493,18 @@ impl Session {
         let spill = spill_for(conversation.as_deref());
         let own_languages = self.shared.given_languages.is_none() && !languages;
         let isolation = isolation_for(&directory, &spill, conversation.as_deref(), own_languages);
-        let sandbox = match Sandbox::new(&directory) {
-            Ok(sandbox) => sandbox.with_spill(spill.clone()),
+        let mut sandbox = match Sandbox::new(&directory) {
+            Ok(sandbox) => sandbox
+                .with_spill(spill.clone())
+                .with_roots(&additional_directories),
             Err(error) => return self.say(Event::Failed(error.to_string())),
         };
+        if files {
+            sandbox = sandbox.with_files(self.shared.client_files.clone());
+        }
+        if terminals {
+            sandbox = sandbox.with_terminals(self.shared.client_terminals.clone());
+        }
         let mut registry = Registry::builtin_for(
             sandbox.clone(),
             Some(self.shared.jobs.clone()),
@@ -469,7 +525,9 @@ impl Session {
         self.put_rules_in_force(&Locations::detect(&directory), &assessment);
         let locations = assessment.locations.clone();
         let hooks = engine_for(&assessment, setting());
-        let discovered = discover(&locations, &disabled);
+        let mut discovered = discover(&locations, &disabled);
+        discovered.client_system = system_prompt;
+        discovered.extra_folders = additional_directories.clone();
         register_skills(&mut registry, &discovered.skills);
         let hub = omc_mcp::Hub::new(
             spill.clone(),
@@ -526,23 +584,9 @@ impl Session {
         if let Some(accounts) = layers.accounts.as_mut() {
             accounts.listed.clone_from(&models);
         }
-        let (model, opening_effort) = match model {
-            Some(named) => {
-                match slot_commands::conversation_model(&layers, provider, &models, None, &named) {
-                    Ok((model, effort)) => (Some(model), effort),
-                    Err(reason) => return self.say(Event::Failed(reason)),
-                }
-            }
-            None => match slot_commands::conversation_model(
-                &layers,
-                provider,
-                &models,
-                None,
-                &format!("@{}", crate::slots::MAIN),
-            ) {
-                Ok((model, effort)) => (Some(model), effort),
-                Err(_) => (None, None),
-            },
+        let (model, opening_effort) = match requested_model(&layers, provider, &models, model) {
+            Ok(found) => found,
+            Err(reason) => return self.say(Event::Failed(reason)),
         };
         let has_model = model.is_some();
         let model = match model.or_else(|| models.first().cloned()) {
@@ -600,25 +644,16 @@ impl Session {
             extensions,
             user_extensions,
         });
-        let mode = if yolo { Mode::Yolo } else { Mode::Asking };
-        self.shared
-            .set_memories(memories_for(&directory, conversation.clone()));
-        self.shared.open(provider, models, model, mode);
-        self.shared.plans.set_directory(directory.clone());
-        let chosen = self
-            .journal
-            .as_ref()
-            .map(|journal| journal.settings())
-            .unwrap_or_default();
-        if let Some(effort) = opening_effort {
-            self.shared.set_effort(effort.as_str());
-        }
-        let wanted = restored_settings(&defaults, &chosen);
-        for (id, value) in &wanted {
-            if id != MODEL || !has_model {
-                self.apply(id, value);
-            }
-        }
+        self.settle(
+            provider,
+            models,
+            model,
+            (has_model, opening_effort),
+            yolo,
+            &defaults,
+            &directory,
+            conversation.clone(),
+        );
         let trusted = self.shared.mode() == Mode::Yolo
             && self
                 .open
@@ -629,6 +664,8 @@ impl Session {
             .set(self.languages_for(&directory, languages, trusted));
         self.shared.announce();
         self.shared.save_fact("commands", &commands_value);
+        self.shared
+            .save_fact("directory", &serde_json::json!(directory));
         self.say(Event::Commands(commands));
         let saved = self
             .journal
@@ -885,7 +922,7 @@ impl Session {
     fn prompt(
         &mut self,
         told: String,
-        images: Vec<omc_providers::Image>,
+        images: omc_providers::Attachments,
         turn: Option<String>,
         text: String,
         files: Vec<String>,
@@ -1143,7 +1180,13 @@ impl Session {
         self.shared.lifecycle.set_engine(open.hooks.clone());
         open.locations = Arc::new(assessment.locations.clone());
         open.trust.assessment = Arc::new(assessment);
-        let found = discover(&open.locations, &open.disabled);
+        let mut found = discover(&open.locations, &open.disabled);
+        found
+            .client_system
+            .clone_from(&open.discovered.client_system);
+        found
+            .extra_folders
+            .clone_from(&open.discovered.extra_folders);
         let changed = found.skills != open.discovered.skills;
         if changed {
             let mut registry = open.base.filtered(|tool| tool.name() != SKILL_TOOL);
@@ -1276,7 +1319,7 @@ impl Session {
             text: prompt.clone(),
             files: Vec::new(),
         };
-        self.start(Job::Prompt(prompt, Vec::new()), Some(mark));
+        self.start(Job::Prompt(prompt, Default::default()), Some(mark));
         if self.running.is_none() {
             self.pause_goal("the turn toward it could not start");
         }
@@ -1309,7 +1352,7 @@ impl Session {
             text: prompt.clone(),
             files: Vec::new(),
         };
-        self.start(Job::Prompt(prompt, Vec::new()), Some(mark));
+        self.start(Job::Prompt(prompt, Default::default()), Some(mark));
     }
 
     /// Carries out the `/goal` command the client sent as `text` under the turn id `turn` with `files`, which `asked` reads as: shows, sets, pauses, resumes, clears or gives a budget to the goal, telling the client how it stands with a `Goal` event, and starts a turn toward it, under the reader's turn id, when it was set or resumed. Files, images among them, go with a goal that is set or worked out with the reader, into the prompt of the turn that starts.
@@ -1376,7 +1419,7 @@ impl Session {
             text,
             files: names,
         });
-        let (told, images) = compose(&prompt, files);
+        let (told, images) = compose(&prompt, files, self.shared.plays_audio());
         self.start(Job::Prompt(told, images), mark);
         if self.running.is_none() {
             self.pause_goal("the turn toward it could not start");
@@ -1579,7 +1622,7 @@ impl Session {
     /// Gives the setting `setting` the value `value` without saving it; whether the setting took it.
     fn apply(&mut self, setting: &str, value: &str) -> bool {
         match setting {
-            MODEL if self.open.is_some() => match self.conversation_model(value) {
+            MODEL if self.shared.model().is_some() => match self.conversation_model(value) {
                 Ok((model, effort)) => {
                     self.shared.set_model(&model);
                     if let Some(effort) = effort {
@@ -1651,7 +1694,7 @@ impl Session {
                 }
                 _ => false,
             },
-            PLAN_MODEL if self.open.is_some() => self.shared.set_plan_model(value),
+            PLAN_MODEL if self.shared.model().is_some() => self.shared.set_plan_model(value),
             PLAN_AUTOSAVE => match value {
                 ON | OFF => {
                     self.shared.plans.set_autosave(value == ON);
@@ -1911,6 +1954,14 @@ fn isolation_for(
 ///
 /// Returns what to tell the client when `id` is not usable as a file name or there is no data folder.
 fn history_file(id: &str, folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    if !usable_id(id) {
+        return Err(format!("unusable conversation id: {id}"));
+    }
+    Ok(history_path(&history_folder(folder)?, id))
+}
+
+/// Whether `id` can name a history file: letters, digits, `-`, `_` and `.`, not starting with a dot and not a name Windows reserves for a device.
+fn usable_id(id: &str) -> bool {
     let usable = !id.is_empty()
         && !id.starts_with('.')
         && id
@@ -1920,17 +1971,22 @@ fn history_file(id: &str, folder: Option<PathBuf>) -> Result<PathBuf, String> {
         .split('.')
         .next()
         .is_some_and(|stem| RESERVED_NAMES.contains(&stem.to_ascii_uppercase().as_str()));
-    if !usable || device {
-        return Err(format!("unusable conversation id: {id}"));
-    }
-    let folder = match folder {
-        Some(folder) => folder,
-        None => dirs::data_dir()
+    usable && !device
+}
+
+/// The folder saved histories are kept in: `folder`, or a folder under the harness's own data folder.
+///
+/// # Errors
+///
+/// Returns what to tell the client when there is no data folder.
+fn history_folder(folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    match folder {
+        Some(folder) => Ok(folder),
+        None => Ok(dirs::data_dir()
             .ok_or_else(|| "no data folder available".to_owned())?
             .join("oh-my-crab")
-            .join("conversations"),
-    };
-    Ok(history_path(&folder, id))
+            .join("conversations")),
+    }
 }
 
 /// Opens the saved history of the conversation `id` in `folder`, or in a folder under the harness's own data folder, keeping `keep` turns when that is given and cutting it back to before the turn `before` when that is.
@@ -1993,6 +2049,149 @@ pub fn history(id: &str, folder: Option<PathBuf>) -> Result<omc_wire::Conversati
     })
 }
 
+/// Why a conversation cannot be opened with the folders `folders` added and the instructions `prompt` given by the client: a folder that is not an absolute path or not a folder that exists, or instructions with nothing in them.
+///
+/// # Errors
+///
+/// Returns what to tell the client for the first that cannot be used.
+fn refuse_setup(folders: &[PathBuf], prompt: Option<&str>) -> Result<(), String> {
+    for folder in folders {
+        if !folder.is_absolute() {
+            return Err(format!(
+                "the additional folder {} is not an absolute path",
+                folder.display()
+            ));
+        }
+        if !folder.is_dir() {
+            return Err(format!(
+                "the additional folder {} is not a folder that exists",
+                folder.display()
+            ));
+        }
+    }
+    match prompt {
+        Some(text) if text.trim().is_empty() => Err("the system prompt is empty".to_owned()),
+        _ => Ok(()),
+    }
+}
+
+/// The model a conversation opened with `named` starts on, and the effort that goes with it: what the slot or alias says, as [`slot_commands::conversation_model`] finds it. A conversation opened with no model starts on the `main` slot's, when there is one, and otherwise on none.
+///
+/// # Errors
+///
+/// Returns why `named` cannot be used, when it is given.
+fn requested_model(
+    layers: &crate::slots::Layers,
+    provider: Provider,
+    models: &[String],
+    named: Option<String>,
+) -> Result<(Option<String>, Option<omc_providers::Effort>), String> {
+    match named {
+        Some(named) => slot_commands::conversation_model(layers, provider, models, None, &named)
+            .map(|(model, effort)| (Some(model), effort)),
+        None => Ok(slot_commands::conversation_model(
+            layers,
+            provider,
+            models,
+            None,
+            &format!("@{}", crate::slots::MAIN),
+        )
+        .map_or((None, None), |(model, effort)| (Some(model), effort))),
+    }
+}
+
+/// What a conversation opened with `provider`, `model` (or the model the slots and the provider choose), `directory`, `home` and `defaults` would offer, found without opening one: the settings it would report in its first `Settings` event, by the code that makes that event, and the slash commands of its `Commands` event. No hook runs, no language or tool server starts, nothing is written and nothing is fetched: the models are those of the model catalog the harness keeps, not the ones the provider lists to a signed-in account, so a model only the account has is not among the picks. What the project's files say counts only when the project is trusted, as when a conversation is opened.
+///
+/// # Errors
+///
+/// Returns what to tell the client when `provider` is unknown, `model` or a default cannot be used, or the provider has no model the harness can name without asking it.
+pub fn options(
+    provider: &str,
+    model: Option<String>,
+    directory: &Path,
+    home: Option<PathBuf>,
+    defaults: &[(String, String)],
+) -> Result<omc_wire::Offered, String> {
+    let provider =
+        Provider::from_id(provider).ok_or_else(|| format!("unknown provider: {provider}"))?;
+    let (out, mut events) = unbounded_channel();
+    let (ended, _finished) = unbounded_channel();
+    let mut session = Session {
+        shared: Shared::new(out),
+        history: Vec::new(),
+        journal: None,
+        open: None,
+        running: None,
+        turns: 0,
+        resets_at_start: 0,
+        ended,
+        trust_tickets: 0,
+        idle: None,
+        snapshots: None,
+        turn_id: None,
+        put_back: None,
+    };
+    session.shared.set_home(home);
+    let assessment = assessed(
+        &Locations::detect(directory),
+        omc_hooks::own_file().as_deref(),
+        TrustStore::locate().as_ref(),
+        false,
+        &[],
+    );
+    let project = assessment.standing.reads_project().then_some(directory);
+    session
+        .shared
+        .set_slot_files(crate::slots::SlotFiles::locate(project));
+    let mut models: Vec<String> = omc_providers::catalog_models(provider)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if let Some(default) = provider.def().default_model
+        && let Some(at) = models.iter().position(|id| id == default)
+    {
+        let default = models.remove(at);
+        models.insert(0, default);
+    }
+    let mut layers = session
+        .shared
+        .slot_layers()
+        .for_provider(Some(provider.def().id));
+    if let Some(accounts) = layers.accounts.as_mut() {
+        accounts.listed.clone_from(&models);
+    }
+    let (named, opening_effort) = requested_model(&layers, provider, &models, model)?;
+    let has_model = named.is_some();
+    let model = named
+        .or_else(|| models.first().cloned())
+        .or_else(|| provider.def().default_model.map(str::to_owned))
+        .ok_or_else(|| format!("{} lists no model without asking it", provider.label()))?;
+    session.settle(
+        provider,
+        models,
+        model,
+        (has_model, opening_effort),
+        false,
+        defaults,
+        directory,
+        None,
+    );
+    session.shared.announce();
+    let mut settings = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::Settings(offered) => settings = offered,
+            Event::Failed(reason) => return Err(reason),
+            _ => {}
+        }
+    }
+    let discovered = discover(&assessment.locations, &[]);
+    Ok(omc_wire::Offered {
+        settings,
+        commands: commands_of(&discovered),
+    })
+}
+
 /// Copies the branch the saved conversation `id` in `folder` is on, up to the turn `before` when that is given or whole otherwise, to the new saved conversation `copy` in the same folder, which a client can then open as a conversation of its own. It works while `id` is open elsewhere. The copy starts having cost nothing: what `id` cost stays with `id`.
 ///
 /// # Errors
@@ -2004,8 +2203,23 @@ pub fn fork(
     folder: Option<PathBuf>,
     before: Option<&str>,
 ) -> Result<(), String> {
-    let source = history_file(id, folder.clone())?;
-    let destination = history_file(copy, folder)?;
+    fork_into(id, folder.clone(), copy, folder, before)
+}
+
+/// Copies the branch the saved conversation `id` in `folder` is on, up to the turn `before` when that is given or whole otherwise, to the new saved conversation `copy` in `copy_folder`, which may be another history folder; both are the harness's own folder when none. It carries what [`fork`] carries: the messages and turns, the name, the settings, the notebook, the files the tool calls changed and the facts saved with it, the folder it was opened in among them, which opening the copy replaces with the folder it is opened in; not what `id` cost, nor the plans, trace spans and kept files of `id`, which stay with `id`. It works while `id` is open elsewhere.
+///
+/// # Errors
+///
+/// Returns what to tell the client when either id is not usable, `id` cannot be read, is the same conversation as `copy` or has no turn `before`, or `copy` already holds a history, is open elsewhere or cannot be written.
+pub fn fork_into(
+    id: &str,
+    folder: Option<PathBuf>,
+    copy: &str,
+    copy_folder: Option<PathBuf>,
+    before: Option<&str>,
+) -> Result<(), String> {
+    let source = history_file(id, folder)?;
+    let destination = history_file(copy, copy_folder)?;
     if source == destination {
         return Err("a conversation cannot be forked into itself".to_owned());
     }
@@ -2029,6 +2243,106 @@ pub fn fork(
 pub fn rename(id: &str, folder: Option<PathBuf>, title: &str) -> Result<(), String> {
     let path = history_file(id, folder)?;
     Journal::rename(&path, title).map_err(|error| error.to_string())
+}
+
+/// The saved conversations in `folder`, or in the folder under the harness's own data folder, newest change first and, among those that changed at the same moment, by id; only those opened in the folder `directory` when that is given, which leaves out conversations saved before the harness recorded where they were opened. A folder that does not exist holds none.
+///
+/// Each conversation's file is read by line, telling what each line is by how it starts, and only the few lines that name the conversation, say where it was opened or cut it back are parsed as JSON, so that the messages, which are most of a file, are never parsed. A conversation with more than one branch is replayed whole, since which turns are on its current branch depends on the whole file. Files that are not histories, whose ids are not usable or that cannot be read are left out. Whether a conversation is open is read from its lock file.
+///
+/// # Errors
+///
+/// Returns what to tell the client when there is no data folder or the folder cannot be read.
+pub fn conversations(
+    folder: Option<PathBuf>,
+    directory: Option<&Path>,
+) -> Result<Vec<omc_wire::SavedConversation>, String> {
+    let folder = history_folder(folder)?;
+    let entries = match std::fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", folder.display())),
+    };
+    let wanted = directory.map(|directory| directory.canonicalize().unwrap_or(directory.into()));
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .filter(|id| usable_id(id))
+        else {
+            continue;
+        };
+        let Ok(summary) = omc_agent::summarize_history(&path) else {
+            continue;
+        };
+        if let Some(wanted) = &wanted
+            && !summary.directory.as_ref().is_some_and(|saved| {
+                saved == wanted || saved.canonicalize().is_ok_and(|saved| saved == *wanted)
+            })
+        {
+            continue;
+        }
+        let changed = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        found.push(omc_wire::SavedConversation {
+            id: id.to_owned(),
+            title: summary.title,
+            directory: summary.directory,
+            changed,
+            turns: summary.turns as u64,
+            open: omc_agent::history_is_open(&path),
+        });
+    }
+    found.sort_by(|left, right| {
+        right
+            .changed
+            .cmp(&left.changed)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(found)
+}
+
+/// Deletes the saved conversation `id` in `folder`, or in the folder under the harness's own data folder, with everything the harness kept for it: its history file and lock file, the plans saved beside it, the output saved for it under the cache folder, the folders its subagents worked in, and the files kept for restoring and undoing its turns, which are git references in the repository of the folder it was opened in, when the history says where that was and it is still a repository. An id nothing is saved under is deleted quietly, as [`history`] reads it as empty.
+///
+/// # Errors
+///
+/// Returns what to tell the client when `id` is not usable, the conversation is open elsewhere, in which case nothing is deleted, or a file cannot be removed.
+pub fn delete(id: &str, folder: Option<PathBuf>) -> Result<(), String> {
+    let path = history_file(id, folder)?;
+    let directory = omc_agent::summarize_history(&path)
+        .ok()
+        .and_then(|summary| summary.directory);
+    omc_agent::delete_history(&path).map_err(|error| error.to_string())?;
+    match std::fs::remove_file(omc_trace::spans_path(&path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("the trace spans: {error}"));
+        }
+        _ => {}
+    }
+    let mut leftovers = vec![crate::plans::conversation_folder(&path)];
+    leftovers.extend(Spill::for_conversation(id).dir().map(Path::to_path_buf));
+    leftovers
+        .extend(dirs::cache_dir().map(|cache| cache.join("oh-my-crab").join("worktrees").join(id)));
+    for leftover in leftovers {
+        match std::fs::remove_dir_all(&leftover) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {error}", leftover.display()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(directory) = directory {
+        let _ = Snapshots::new(&directory, Some(id), Some(&path)).forget();
+    }
+    Ok(())
 }
 
 /// Saves a conversation a client kept itself as the saved conversation `id` in `folder`: its turns as the reader's prompts and the agent's replies, without the tools the agent used, its name, its settings and what was offered.
@@ -3728,6 +4042,10 @@ mod tests {
                 languages: false,
                 navigation: false,
                 exhibits: false,
+                files: false,
+                terminals: false,
+                additional_directories: Vec::new(),
+                system_prompt: None,
             }))
             .await;
         assert!(session.running.is_none());
@@ -4001,7 +4319,10 @@ mod tests {
             text: "change it".to_owned(),
             files: Vec::new(),
         };
-        let job = session.keep_before(Job::Prompt("change it".to_owned(), Vec::new()), Some(&mark));
+        let job = session.keep_before(
+            Job::Prompt("change it".to_owned(), Default::default()),
+            Some(&mark),
+        );
         assert!(matches!(&job, Job::Prompt(told, _) if told == "change it"));
         assert_eq!(session.turn_id.as_deref(), Some("t-1"));
         std::fs::write(directory.join("a.txt"), "two\n").unwrap();
@@ -4047,7 +4368,7 @@ mod tests {
             std::fs::read_to_string(directory.join("a.txt")).unwrap(),
             "two\n"
         );
-        let told = session.keep_before(Job::Prompt("next".to_owned(), Vec::new()), None);
+        let told = session.keep_before(Job::Prompt("next".to_owned(), Default::default()), None);
         assert!(
             matches!(&told, Job::Prompt(told, _) if told.contains("b.txt") && told.ends_with("next"))
         );
@@ -4073,11 +4394,564 @@ mod tests {
             text: String::new(),
             files: Vec::new(),
         };
-        session.keep_before(Job::Prompt(String::new(), Vec::new()), Some(&mark));
+        session.keep_before(Job::Prompt(String::new(), Default::default()), Some(&mark));
         assert_eq!(session.turn_id, None);
         session
             .handle(Command::Changes { turn: "t-2".into() })
             .await;
         assert_eq!(file_events(&mut events), ["failed"]);
+    }
+
+    /// A session opened on the scratch folder `name` with the fields of `extra` set besides the folder, which is made, its events, the folder and the tools the open built.
+    async fn opened_with(
+        name: &str,
+        extra: serde_json::Value,
+    ) -> (Session, UnboundedReceiver<Event>, PathBuf, Arc<Registry>) {
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let mut opening = serde_json::json!({"directory": directory, "provider": "ollama", "model": "none", "yolo": true});
+        opening
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (out, events) = unbounded_channel();
+        let (ended, _finished) = unbounded_channel();
+        let mut session = Session {
+            shared: Shared::new(out),
+            history: Vec::new(),
+            journal: None,
+            open: None,
+            running: None,
+            turns: 0,
+            resets_at_start: 0,
+            ended,
+            trust_tickets: 0,
+            idle: None,
+            snapshots: None,
+            turn_id: None,
+            put_back: None,
+        };
+        session
+            .handle(omc_wire::decode(&serde_json::json!({ "Open": opening }).to_string()).unwrap())
+            .await;
+        let registry = session.open.as_ref().unwrap().base.clone();
+        (session, events, directory, registry)
+    }
+
+    /// The next file or terminal request among the events, with the other events put in `skipped`.
+    async fn next_request(
+        events: &mut UnboundedReceiver<Event>,
+        skipped: &mut Vec<Event>,
+    ) -> Event {
+        loop {
+            match events.recv().await {
+                Some(event @ (Event::File(_) | Event::Terminal(_))) => return event,
+                Some(other) => skipped.push(other),
+                None => panic!("no request came"),
+            }
+        }
+    }
+
+    /// A client that said it serves files and runs commands is sent the requests of the tools over the wire, and its answers end up in the tools' results: a file written is written by the client and not on the disk, and a command runs in a terminal the call's `Tool` event names, which is released at the end.
+    #[tokio::test]
+    async fn a_client_serving_files_and_terminals_is_asked_over_the_wire() {
+        let (mut session, mut events, directory, registry) = opened_with(
+            "client-files-terminals",
+            serde_json::json!({"files": true, "terminals": true}),
+        )
+        .await;
+        let write = registry.get("write").unwrap().clone();
+        let writing = tokio::spawn(async move {
+            write
+                .call(serde_json::json!({"path": "out.txt", "content": "hi\n"}))
+                .await
+        });
+        let mut skipped = Vec::new();
+        let Event::File(request) = next_request(&mut events, &mut skipped).await else {
+            panic!("not a file request");
+        };
+        assert_eq!(
+            request.ask,
+            omc_wire::FileAsk::Write {
+                path: directory.join("out.txt"),
+                content: "hi\n".into()
+            }
+        );
+        session
+            .handle(Command::File {
+                ticket: request.ticket,
+                answer: omc_wire::FileAnswer::Written {},
+            })
+            .await;
+        writing.await.unwrap().unwrap();
+        assert!(!directory.join("out.txt").exists());
+
+        let bash = registry.get("bash").unwrap().clone();
+        let running = tokio::spawn(async move {
+            bash.call_as("c1", serde_json::json!({"command": "make test"}))
+                .await
+        });
+        let mut told = Vec::new();
+        for _ in 0..4 {
+            let Event::Terminal(request) = next_request(&mut events, &mut skipped).await else {
+                panic!("not a terminal request");
+            };
+            let answer = match &request.ask {
+                omc_wire::TerminalAsk::Create { .. } => {
+                    omc_wire::TerminalAnswer::Created { id: "t9".into() }
+                }
+                omc_wire::TerminalAsk::WaitForExit { .. } => omc_wire::TerminalAnswer::Exited {
+                    exit: omc_wire::TerminalExit {
+                        code: Some(0),
+                        signal: None,
+                    },
+                },
+                omc_wire::TerminalAsk::Output { .. } => omc_wire::TerminalAnswer::Output {
+                    output: "fine\n".into(),
+                    truncated: false,
+                    exit: None,
+                },
+                _ => omc_wire::TerminalAnswer::Done {},
+            };
+            told.push(request.ask.clone());
+            session
+                .handle(Command::Terminal {
+                    ticket: request.ticket,
+                    answer,
+                })
+                .await;
+        }
+        let out = running.await.unwrap().unwrap();
+        assert!(out.text.starts_with("exit code: 0\n--- output ---\nfine"));
+        assert!(matches!(told[3], omc_wire::TerminalAsk::Release { ref id } if id == "t9"));
+    }
+
+    /// A client that did not say it serves files or runs commands is never sent a request for either: the tools use the disk and run commands themselves.
+    #[tokio::test]
+    async fn without_the_flags_no_request_is_ever_sent() {
+        let (_session, mut events, directory, registry) =
+            opened_with("client-flags-off", serde_json::json!({})).await;
+        std::fs::write(directory.join("a.txt"), "on disk\n").unwrap();
+        let read = registry
+            .get("read")
+            .unwrap()
+            .call(serde_json::json!({"path": "a.txt"}))
+            .await
+            .unwrap();
+        assert!(read.text.contains("on disk"));
+        registry
+            .get("write")
+            .unwrap()
+            .call(serde_json::json!({"path": "b.txt", "content": "x\n"}))
+            .await
+            .unwrap();
+        let out = registry
+            .get("bash")
+            .unwrap()
+            .call(serde_json::json!({"command": "echo ran"}))
+            .await
+            .unwrap();
+        assert!(out.text.contains("ran"));
+        assert_eq!(
+            std::fs::read_to_string(directory.join("b.txt")).unwrap(),
+            "x\n"
+        );
+        let told: Vec<Event> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(
+            told.iter()
+                .all(|event| !matches!(event, Event::File(_) | Event::Terminal(_)))
+        );
+    }
+
+    /// A scratch history folder named `name`, empty.
+    fn history_folder_of(name: &str) -> PathBuf {
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/conversations")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.canonicalize().unwrap()
+    }
+
+    /// Saves a conversation `id` in `folder` with `turns` prompts, opened in `directory` when that is given and named `title` when that is, and sets its file's age to `age` seconds.
+    fn save_conversation(
+        folder: &Path,
+        id: &str,
+        turns: usize,
+        directory: Option<&Path>,
+        title: Option<&str>,
+        age: u64,
+    ) {
+        let path = history_path(folder, id);
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let scribe = journal.scribe();
+        for turn in 0..turns {
+            scribe
+                .append(&Message::User(format!("prompt {turn}")))
+                .unwrap();
+            scribe
+                .append(&Message::Assistant(omc_providers::Reply {
+                    text: "done".into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        if let Some(directory) = directory {
+            journal
+                .save_fact("directory", &serde_json::json!(directory))
+                .unwrap();
+        }
+        if let Some(title) = title {
+            journal.save_title(title).unwrap();
+        }
+        drop(journal);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    }
+
+    /// Conversations are listed newest change first with their title, folder and turns, only those opened in a folder when one is given, and a file that is not a history and an id that cannot name one are left out, while a history from before the folder was recorded is listed without one.
+    #[test]
+    fn saved_conversations_are_listed_newest_first() {
+        let folder = history_folder_of("list");
+        let (one, two) = (Path::new("/work/one"), Path::new("/work/two"));
+        save_conversation(&folder, "old", 1, None, None, 300);
+        save_conversation(&folder, "mid", 2, Some(one), Some("Fix it"), 200);
+        save_conversation(&folder, "new", 3, Some(two), None, 100);
+        std::fs::write(folder.join("foreign.jsonl"), "{\"hello\":1}\n").unwrap();
+        std::fs::write(folder.join(".hidden.jsonl"), "").unwrap();
+        std::fs::write(folder.join("notes.txt"), "text").unwrap();
+        let listed = conversations(Some(folder.clone()), None).unwrap();
+        let ids: Vec<&str> = listed.iter().map(|saved| saved.id.as_str()).collect();
+        assert_eq!(ids, ["new", "mid", "old"]);
+        assert_eq!(
+            (
+                listed[1].title.as_deref(),
+                listed[1].turns,
+                listed[1].directory.as_deref()
+            ),
+            (Some("Fix it"), 2, Some(one))
+        );
+        assert_eq!(
+            (listed[2].directory.clone(), listed[2].turns, listed[2].open),
+            (None, 1, false)
+        );
+        assert!(listed[0].changed > listed[1].changed);
+        let only = conversations(Some(folder.clone()), Some(one)).unwrap();
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].id, "mid");
+        assert!(
+            conversations(Some(folder.join("missing")), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A conversation that was cut back is counted by the prompts it still holds.
+    #[test]
+    fn turns_are_counted_after_a_cut_back() {
+        let folder = history_folder_of("turns");
+        let path = history_path(&folder, "c");
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let scribe = journal.scribe();
+        for text in ["a", "b", "c"] {
+            scribe.append(&Message::User(text.into())).unwrap();
+            scribe
+                .append(&Message::Assistant(omc_providers::Reply {
+                    text: "ok".into(),
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        scribe.cut_losing(2, "stopped").unwrap();
+        drop(journal);
+        assert_eq!(conversations(Some(folder), None).unwrap()[0].turns, 1);
+    }
+
+    /// A conversation open in a running harness is listed as open.
+    #[test]
+    fn an_open_conversation_is_listed_as_open() {
+        let folder = history_folder_of("open-listed");
+        let (journal, _) = Journal::open(&history_path(&folder, "c"), None).unwrap();
+        assert!(conversations(Some(folder.clone()), None).unwrap()[0].open);
+        drop(journal);
+        assert!(!conversations(Some(folder), None).unwrap()[0].open);
+    }
+
+    /// Deleting removes the history and lock file, the plans saved beside it, the output saved for it and the files kept for its turns; one open elsewhere is refused and left whole; an id nothing is saved under is deleted quietly; an id that cannot name a file is refused.
+    #[test]
+    fn deleting_removes_everything_saved_for_a_conversation() {
+        let folder = history_folder_of("delete");
+        let repository = history_folder_of("delete-repository");
+        let id = "delete-test-conversation";
+        for arguments in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "t"][..],
+        ] {
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&repository)
+                .output()
+                .unwrap();
+        }
+        std::fs::write(repository.join("a.txt"), "one\n").unwrap();
+        save_conversation(&folder, id, 1, Some(&repository), None, 10);
+        let path = history_path(&folder, id);
+        let snapshots = Snapshots::new(&repository, Some(id), Some(&path));
+        snapshots.keep_before("t1").unwrap();
+        let refs = |repository: &Path| {
+            let out = std::process::Command::new("git")
+                .args(["for-each-ref", "refs/worktree/oh-my-crab/"])
+                .current_dir(repository)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(!refs(&repository).is_empty());
+        let plans = crate::plans::conversation_folder(&path);
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::write(plans.join("plan-1.md"), "plan").unwrap();
+        let spans = omc_trace::spans_path(&path);
+        std::fs::write(&spans, "{}\n").unwrap();
+        let spilled = omc_tools::Spill::for_conversation(id);
+        let output = spilled.dir().map(Path::to_path_buf);
+        if let Some(output) = &output {
+            std::fs::create_dir_all(output).unwrap();
+            std::fs::write(output.join("a.log"), "x").unwrap();
+        }
+        let (journal, _) = Journal::open(&path, None).unwrap();
+        let refused = delete(id, Some(folder.clone())).unwrap_err();
+        assert!(refused.contains("open elsewhere"), "{refused}");
+        assert!(path.exists() && plans.exists() && !refs(&repository).is_empty());
+        drop(journal);
+        delete(id, Some(folder.clone())).unwrap();
+        assert!(!path.exists() && !plans.exists() && !spans.exists());
+        assert!(!folder.join(format!("{id}.jsonl.lock")).exists());
+        assert!(output.is_none_or(|output| !output.exists()));
+        assert!(refs(&repository).is_empty());
+        assert!(
+            conversations(Some(folder.clone()), None)
+                .unwrap()
+                .is_empty()
+        );
+        delete(id, Some(folder.clone())).unwrap();
+        assert!(delete("../escape", Some(folder)).is_err());
+    }
+
+    /// Opening a conversation records the folder it was opened in, which the list then gives.
+    #[tokio::test]
+    async fn opening_records_the_working_folder() {
+        let folder = history_folder_of("records-directory");
+        let (session, _events, directory, _) = opened_with(
+            "records-directory-work",
+            serde_json::json!({"conversation": "c-1", "history": folder}),
+        )
+        .await;
+        let listed = conversations(Some(folder), Some(&directory)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].directory.as_deref(), Some(directory.as_path()));
+        assert!(listed[0].open);
+        drop(session);
+    }
+
+    /// A conversation forked into another history folder under the same id keeps what `fork` keeps, including the folder it was opened in, and leaves behind what it cost, the plans and the trace of the original; one forked up to before a turn is cut there, and one forked onto a conversation that exists, or onto itself, is refused.
+    #[test]
+    fn a_conversation_forks_into_another_folder() {
+        let (from, to) = (history_folder_of("fork-from"), history_folder_of("fork-to"));
+        let work = Path::new("/work/x");
+        save_conversation(&from, "history", 2, Some(work), Some("Named"), 10);
+        let source = history_path(&from, "history");
+        let (journal, _) = Journal::open(&source, None).unwrap();
+        journal
+            .save_fact(crate::spend::SPENT_FACT, &serde_json::json!({"a": 1}))
+            .unwrap();
+        drop(journal);
+        std::fs::create_dir_all(crate::plans::conversation_folder(&source)).unwrap();
+        std::fs::write(omc_trace::spans_path(&source), "{}\n").unwrap();
+        fork_into(
+            "history",
+            Some(from.clone()),
+            "history",
+            Some(to.clone()),
+            None,
+        )
+        .unwrap();
+        let copy = Journal::read(&history_path(&to, "history")).unwrap();
+        assert_eq!(copy.title.as_deref(), Some("Named"));
+        assert_eq!(copy.history.len(), 4);
+        assert!(copy.facts.iter().any(|(key, _)| key == "directory"));
+        assert!(
+            copy.facts
+                .iter()
+                .all(|(key, _)| key != crate::spend::SPENT_FACT)
+        );
+        let listed = conversations(Some(to.clone()), Some(work)).unwrap();
+        assert_eq!((listed.len(), listed[0].turns), (1, 2));
+        assert!(!crate::plans::conversation_folder(&history_path(&to, "history")).exists());
+        assert!(!omc_trace::spans_path(&history_path(&to, "history")).exists());
+        assert!(fork_into("history", Some(from.clone()), "history", Some(to), None).is_err());
+        assert!(fork_into("history", Some(from.clone()), "history", Some(from), None).is_err());
+    }
+
+    /// The options of a new conversation are the settings and commands an opened one would say, with defaults applied, found without writing a file; an unknown provider is refused.
+    #[tokio::test]
+    async fn a_new_conversations_options_are_found_without_opening_it() {
+        let folder = history_folder_of("options");
+        let offered = options(
+            "gemini",
+            None,
+            &folder,
+            None,
+            &[("mode".to_owned(), "plan".to_owned())],
+        )
+        .unwrap();
+        let ids: Vec<&str> = offered
+            .settings
+            .iter()
+            .map(|setting| setting.id.as_str())
+            .collect();
+        assert!(ids.contains(&"model") && ids.contains(&"mode"));
+        let mode = offered
+            .settings
+            .iter()
+            .find(|setting| setting.id == "mode")
+            .unwrap();
+        assert_eq!(mode.current, "plan");
+        let model = offered
+            .settings
+            .iter()
+            .find(|setting| setting.id == "model")
+            .unwrap();
+        assert!(
+            !model.current.is_empty() && model.picks.iter().any(|pick| pick.value == model.current)
+        );
+        assert!(
+            offered
+                .commands
+                .iter()
+                .any(|command| command.name == "compact")
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        let named = options(
+            "gemini",
+            Some("gemini-2.5-flash".into()),
+            &folder,
+            None,
+            &[],
+        )
+        .unwrap();
+        let model = named
+            .settings
+            .iter()
+            .find(|setting| setting.id == "model")
+            .unwrap();
+        assert_eq!(model.current, "gemini-2.5-flash");
+        assert!(options("nope", None, &folder, None, &[]).is_err());
+    }
+
+    /// A conversation is not opened with an additional folder that is relative or missing, or with client instructions that are blank, and the client is told why; the conversation open before is left alone.
+    #[tokio::test]
+    async fn bad_additional_folders_and_instructions_refuse_the_opening() {
+        let folder = history_folder_of("refused-open");
+        let mut session = bare_session();
+        let (out, mut events) = unbounded_channel();
+        session.shared = Shared::new(out);
+        for (extra, wanted) in [
+            (
+                serde_json::json!({"additional_directories": ["relative/dir"]}),
+                "not an absolute path",
+            ),
+            (
+                serde_json::json!({"additional_directories": [folder.join("absent")]}),
+                "not a folder that exists",
+            ),
+            (
+                serde_json::json!({"system_prompt": "  \n"}),
+                "system prompt is empty",
+            ),
+        ] {
+            let mut opening =
+                serde_json::json!({"directory": folder, "provider": "claude", "yolo": false});
+            opening
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            session
+                .handle(
+                    omc_wire::decode(&serde_json::json!({ "Open": opening }).to_string()).unwrap(),
+                )
+                .await;
+            let Some(Event::Failed(reason)) = events.recv().await else {
+                panic!("the opening was not refused");
+            };
+            assert!(reason.contains(wanted), "{reason}");
+            assert!(session.open.is_none());
+        }
+    }
+
+    /// A conversation run with `run` whose model server answers with an error, closed while its turn is still under way and deleted by id the moment its lock is free, leaves no file for the id behind once everything has finished, the spans of the turn included.
+    #[tokio::test]
+    async fn a_closed_conversation_deleted_at_once_leaves_nothing_behind() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buffer = [0u8; 8192];
+                    let _ = stream.read(&mut buffer).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        unsafe { std::env::set_var("OMC_OLLAMA_URL", format!("http://{address}/v1")) };
+        let folder = history_folder_of("closed-then-deleted");
+        let (commands, received) = unbounded_channel();
+        let (out, mut events) = unbounded_channel();
+        let running = tokio::spawn(run(received, out));
+        let opening = serde_json::json!({"Open": {"directory": folder, "provider": "ollama", "model": "none", "yolo": true, "conversation": "gone", "history": folder}});
+        commands
+            .send(omc_wire::decode(&opening.to_string()).unwrap())
+            .unwrap();
+        loop {
+            match events.recv().await {
+                Some(Event::Commands(_)) => break,
+                Some(Event::Failed(reason) | Event::SignedOut { reason, .. }) => panic!("{reason}"),
+                Some(_) => {}
+                None => panic!("the conversation ended before it opened"),
+            }
+        }
+        let prompt = serde_json::json!({"Prompt": {"text": "hi", "files": [], "turn": "t1"}});
+        commands
+            .send(omc_wire::decode(&prompt.to_string()).unwrap())
+            .unwrap();
+        tokio::task::yield_now().await;
+        commands.send(Command::Close).unwrap();
+        drop(commands);
+        drop(events);
+        running.abort();
+        let mut tries = 0;
+        while delete("gone", Some(folder.clone())).is_err() {
+            tries += 1;
+            assert!(tries < 100_000, "the conversation never let go");
+            tokio::task::yield_now().await;
+        }
+        let _ = running.await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let left: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

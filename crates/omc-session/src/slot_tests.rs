@@ -189,7 +189,7 @@ async fn an_overloaded_model_falls_back_on_the_main_backups() {
     );
     let turn = turn_in(&dir, &shared, Vec::new());
     let Ended::Done(history) = turn
-        .run_with(main.clone(), Job::Prompt("go".into(), Vec::new()))
+        .run_with(main.clone(), Job::Prompt("go".into(), Default::default()))
         .await
     else {
         panic!("the turn failed");
@@ -217,7 +217,7 @@ async fn an_overloaded_model_falls_back_on_the_main_backups() {
     });
     let turn = turn_in(&dir, &shared, Vec::new());
     let Ended::Unanswered(..) = turn
-        .run_with(refused, Job::Prompt("go".into(), Vec::new()))
+        .run_with(refused, Job::Prompt("go".into(), Default::default()))
         .await
     else {
         panic!("the turn did not fail");

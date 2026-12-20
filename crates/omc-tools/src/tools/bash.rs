@@ -6,6 +6,7 @@ mod condense;
 mod intercept;
 mod looking;
 mod shell;
+mod terminal;
 
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,9 @@ use tokio::process::Command;
 
 use super::capture::Capture;
 use crate::tool::parse_args;
-use crate::{Feed, JobKind, Jobs, Launch, Sandbox, Subject, Tool, ToolError, ToolOutput};
+use crate::{
+    Caller, Feed, JobKind, Jobs, Launch, NoCaller, Sandbox, Subject, Tool, ToolError, ToolOutput,
+};
 pub(super) use condense::Condenser;
 use condense::{Rules, rules_for};
 use intercept::Verdict;
@@ -295,8 +298,18 @@ impl Tool for Bash {
         self.call_as("", args).await
     }
 
-    /// Runs the command, killing its whole process group on timeout, or starts it in the background under the call `id`; turns it away first when a dedicated tool does the job, and in the read-only copy when it asks for a background run or, in vetted mode, could change something.
+    /// Runs the call as [`Bash::call_through`] does, with no caller to tell of a terminal.
     async fn call_as(&self, id: &str, args: Value) -> Result<ToolOutput, ToolError> {
+        self.call_through(id, args, &NoCaller).await
+    }
+
+    /// Runs the command, killing its whole process group on timeout, or starts it in the background under the call `id`; turns it away first when a dedicated tool does the job, and in the read-only copy when it asks for a background run or, in vetted mode, could change something. A foreground command that runs in the client's terminal has `caller` told of the terminal as soon as it exists.
+    async fn call_through(
+        &self,
+        id: &str,
+        args: Value,
+        caller: &dyn Caller,
+    ) -> Result<ToolOutput, ToolError> {
         let args: Args = parse_args(args)?;
         if self.looking.is_some() && args.background {
             return Err(ToolError::Failed(
@@ -315,13 +328,14 @@ impl Tool for Bash {
                 .timeout
                 .unwrap_or(DEFAULT_TIMEOUT_SECS)
                 .clamp(1, MAX_TIMEOUT_SECS);
-            let mut output = run_process(
-                self.command(&as_run(&args.command, args.tests)),
-                &self.sandbox,
-                Some(Duration::from_secs(seconds)),
-                rules,
-            )
-            .await?;
+            let limit = Duration::from_secs(seconds);
+            let line = as_run(&args.command, args.tests);
+            let mut output = match self.sandbox.terminals().filter(|_| self.looking.is_none()) {
+                Some(terminals) => {
+                    terminal::run(terminals, caller, &line, &self.sandbox, limit, rules).await?
+                }
+                None => run_process(self.command(&line), &self.sandbox, Some(limit), rules).await?,
+            };
             if let Some(tip) = tip {
                 output.text = format!("{}\n{tip}", output.text);
             }
@@ -509,19 +523,25 @@ async fn capture<R: AsyncRead + Unpin>(
     }
 }
 
-/// Builds the command that runs `command` in a shell: `bash -c` in a process group of its own, so the whole group can be killed.
+/// The program and arguments that run `command` in a shell: `bash -c`.
 #[cfg(unix)]
-fn shell(command: &str) -> Command {
-    let mut shell = Command::new("bash");
-    shell.arg("-c").arg(command).process_group(0);
-    shell
+fn shell_argv(command: &str) -> (&'static str, Vec<String>) {
+    ("bash", vec!["-c".to_owned(), command.to_owned()])
 }
 
-/// Builds the command that runs `command` in a shell: `cmd /C`.
+/// The program and arguments that run `command` in a shell: `cmd /C`.
 #[cfg(windows)]
+fn shell_argv(command: &str) -> (&'static str, Vec<String>) {
+    ("cmd", vec!["/C".to_owned(), command.to_owned()])
+}
+
+/// Builds the command that runs `command` in a shell, in a process group of its own where there are such, so the whole group can be killed.
 fn shell(command: &str) -> Command {
-    let mut shell = Command::new("cmd");
-    shell.arg("/C").arg(command);
+    let (program, args) = shell_argv(command);
+    let mut shell = Command::new(program);
+    shell.args(args);
+    #[cfg(unix)]
+    shell.process_group(0);
     shell
 }
 
@@ -548,21 +568,26 @@ fn format_output(
     stdout: &Mutex<Capture>,
     stderr: &Mutex<Capture>,
 ) -> String {
-    let mut text = match status {
+    let head = match status {
         Some(status) => match status.code() {
             Some(code) => format!("exit code: {code}"),
             None => "terminated by a signal".to_string(),
         },
         None => "no exit code".to_string(),
     };
-    for capture in [stdout, stderr] {
+    report(head, &[stdout, stderr])
+}
+
+/// `head`, the line saying how the command ended, followed by each of the `streams` that printed anything, rendered for the model.
+fn report(mut head: String, streams: &[&Mutex<Capture>]) -> String {
+    for capture in streams {
         let rendered = capture.lock().unwrap().render();
         if let Some(stream) = rendered {
-            text.push('\n');
-            text.push_str(&stream);
+            head.push('\n');
+            head.push_str(&stream);
         }
     }
-    text
+    head
 }
 
 #[cfg(all(test, unix))]

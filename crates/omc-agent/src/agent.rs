@@ -83,6 +83,13 @@ pub enum AgentEvent {
         /// What became of its changes, once it ended.
         merge: Option<crate::Merge>,
     },
+    /// The command the tool call `id` runs is in the terminal `terminal` of the client, which can show it in place of the call's text output; sent as soon as the terminal exists.
+    Terminal {
+        /// Id of the call.
+        id: String,
+        /// The client's terminal.
+        terminal: String,
+    },
     /// A subagent started, or ended; its `call` is the id of the `task` call that started it, as the agent that made the call sees it.
     Subagent(crate::SubagentNotice),
     /// A tool call finished, successfully or not.
@@ -301,10 +308,19 @@ pub async fn run_turn_recorded(
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
 ) -> Result<(), AgentError> {
-    run_turn_steered(context, history, prompt, Vec::new(), events, scribe, None).await
+    run_turn_steered(
+        context,
+        history,
+        prompt,
+        Default::default(),
+        events,
+        scribe,
+        None,
+    )
+    .await
 }
 
-/// Runs a turn like [`run_turn_recorded`], showing the model `images`, which the reader attached to `prompt`, with it, and puts the messages waiting in `steering`, when there is one, into the conversation at each safe point: after a batch of tool calls and any compaction, before the next model request. Each is added to `history` and recorded as the reader's.
+/// Runs a turn like [`run_turn_recorded`], showing the model `attached`, the images and audio the reader attached to `prompt`, with it, and puts the messages waiting in `steering`, when there is one, into the conversation at each safe point: after a batch of tool calls and any compaction, before the next model request. Each is added to `history` and recorded as the reader's.
 ///
 /// A message that is still waiting when the model answers without calling a tool is left in `steering` for the caller. When the turn fails, the messages put into it are cut back with it.
 ///
@@ -317,7 +333,7 @@ pub async fn run_turn_steered(
     context: &Context<'_>,
     history: &mut Vec<Message>,
     prompt: String,
-    images: Vec<omc_providers::Image>,
+    attached: omc_providers::Attachments,
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
     steering: Option<&dyn Steering>,
@@ -328,9 +344,7 @@ pub async fn run_turn_steered(
     }
     let start = history.len();
     history.push(Message::User(prompt));
-    if !images.is_empty() {
-        history.push(Message::Images(images));
-    }
+    history.extend(attached.messages());
     for message in &history[start..] {
         record(scribe, message);
     }
@@ -1656,6 +1670,14 @@ impl Caller for Nested<'_> {
     fn waited(&self) -> Duration {
         let waiting = self.lock_waiting();
         waiting.0 + waiting.1.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Reports the terminal of the client the calling tool's command runs in, under the tool's call.
+    fn terminal(&self, terminal: &str) {
+        (self.batch.events)(AgentEvent::Terminal {
+            id: self.parent.to_owned(),
+            terminal: terminal.to_owned(),
+        });
     }
 }
 

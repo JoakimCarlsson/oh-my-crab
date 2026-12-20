@@ -3,6 +3,7 @@
 use crate::branch::Branch;
 use crate::change::TurnChange;
 use crate::exhibit::Exhibit;
+use crate::file::FileRequest;
 use crate::goal::Goal;
 use crate::inquiry::Inquiry;
 use crate::language::LanguageRequest;
@@ -13,6 +14,7 @@ use crate::server::Server;
 use crate::setting::{Setting, Slash};
 use crate::slot::{PresetInfo, SlotInfo};
 use crate::spend::Spent;
+use crate::terminal::TerminalRequest;
 use crate::tool::{Background, Subagent, Tool};
 use crate::trust::TrustRequest;
 use crate::usage::Usage;
@@ -96,6 +98,10 @@ pub enum Event {
     Show(Exhibit),
     /// The harness asks the client's language services this, and waits for a [`crate::Command::Language`] answer under its ticket; sent only to a client that said, when it opened the conversation, that it answers them.
     Language(LanguageRequest),
+    /// The harness asks the client for a text file, or has it write one, and waits for a [`crate::Command::File`] answer under its ticket; sent only to a client that said, when it opened the conversation, that it serves files.
+    File(FileRequest),
+    /// The harness asks the client to run a command or to do something with the terminal of one, and waits for a [`crate::Command::Terminal`] answer under its ticket; sent only to a client that said, when it opened the conversation, that it runs commands.
+    Terminal(TerminalRequest),
     /// The turn ended, with the reason it failed where it did.
     Finished(Option<String>),
     /// The turn ended because the account needs signing in again.

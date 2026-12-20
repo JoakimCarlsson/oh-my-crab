@@ -49,7 +49,10 @@ pub use load_tools::{LOAD_TOOLS, LoadTools, one_line_summary};
 pub use lsp::Lsp;
 pub use memory::{MemoryEdit, MemorySearch, Remember};
 pub use notes::{ContextNotes, NewContext};
-pub use read::{Read, attached_image, encoded_image};
+pub use read::{
+    AUDIO_FORMATS, Audio, AudioFormat, MAX_AUDIO_BYTES, Read, attached_audio, attached_image,
+    audio_media_type, encoded_image,
+};
 pub use show::Show;
 pub use skill::Skill;
 pub use snapshot::tag as snapshot_tag;

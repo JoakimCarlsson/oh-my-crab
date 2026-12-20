@@ -17,6 +17,10 @@ pub struct Discovered {
     pub system: Option<Instruction>,
     /// The [`crate::APPEND_SYSTEM_FILE`] in force, whose text ends the prompt of the main agent and of every subagent.
     pub append_system: Option<Instruction>,
+    /// Instructions the client gave the conversation, which follow the [`crate::APPEND_SYSTEM_FILE`] in the prompt of the main agent and of every subagent as a section of their own; nothing for a conversation opened without. They are not found on disk, so [`discover`] leaves them empty.
+    pub client_system: Option<String>,
+    /// The folders the client added to the conversation besides the working directory, which the prompt tells the agent it may also use; they are not searched for instruction files, skills or agents.
+    pub extra_folders: Vec<std::path::PathBuf>,
 }
 
 /// Finds what there is for work in `locations`, leaving out instruction and system prompt files by path, and skills and agents by name, as `disabled` lists them.
@@ -30,6 +34,8 @@ pub fn discover(locations: &Locations, disabled: &[String]) -> Discovered {
         agents: agents::find(locations, disabled),
         system,
         append_system,
+        client_system: None,
+        extra_folders: Vec::new(),
     }
 }
 

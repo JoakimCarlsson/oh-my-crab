@@ -65,7 +65,8 @@ copies a branch, up to a turn, into a conversation of its own. See
 
 The agent names an unnamed conversation itself with `set_title`, and the
 client hears it as `Titled`. A name the client sends with `Rename` always
-wins. `crab history`, `crab rename` and `crab import` work on saved
+wins. `crab conversations` lists the saved ones and `crab delete` removes one with everything
+saved for it; `crab history`, `crab rename` and `crab import` work on saved
 conversations from a shell; see [commands](usage.md) and
 [history replay](wire-protocol.md#history-replay).
 

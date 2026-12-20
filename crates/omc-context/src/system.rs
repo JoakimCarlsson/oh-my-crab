@@ -72,7 +72,7 @@ pub fn build_prompt(input: PromptInput<'_>) -> String {
         ("runtime", runtime.as_str()),
         ("unnamed", unnamed),
         ("project", project.as_str()),
-        ("append", append),
+        ("append", append.as_str()),
         ("plan", plan.as_str()),
     ]);
     match input.discovered.system.as_ref() {
@@ -93,12 +93,27 @@ fn completed(template: &str) -> String {
     whole
 }
 
-/// The text of the [`crate::APPEND_SYSTEM_FILE`] found, trimmed, or nothing.
-fn appended(discovered: &Discovered) -> &str {
-    discovered
+/// The text of the [`crate::APPEND_SYSTEM_FILE`] found, trimmed, followed by the instructions the client gave the conversation, in a section of their own, so that they are told apart from crab's; nothing when there are neither.
+fn appended(discovered: &Discovered) -> String {
+    let file = discovered
         .append_system
         .as_ref()
-        .map_or("", |file| file.content.trim())
+        .map_or("", |file| file.content.trim());
+    let client = discovered
+        .client_system
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            format!(
+                "<client-instructions>\nThe client that runs this conversation gave these instructions, which come after crab's own:\n{text}\n</client-instructions>"
+            )
+        });
+    match (file.is_empty(), client) {
+        (_, None) => file.to_owned(),
+        (true, Some(client)) => client,
+        (false, Some(client)) => format!("{file}\n\n{client}"),
+    }
 }
 
 /// The system prompt of a subagent whose role is `role`, for `input`; a subagent lives for one task, so its prompt carries the date and the branch itself.
@@ -108,6 +123,7 @@ pub fn build_subagent_prompt(input: PromptInput<'_>, role: &str) -> String {
     let flags = flags(input.tools);
     let project = project(&input);
     let environment = environment_reminder(input.environment);
+    let append = appended(input.discovered);
     let plan = if input.plan {
         render(PLAN, &flags_ref(&flags))
     } else {
@@ -119,7 +135,7 @@ pub fn build_subagent_prompt(input: PromptInput<'_>, role: &str) -> String {
         ("agent", role),
         ("project", project.as_str()),
         ("environment", environment.as_str()),
-        ("append", appended(input.discovered)),
+        ("append", append.as_str()),
         ("plan", plan.as_str()),
         ("tools", tools.as_str()),
     ]);
@@ -200,6 +216,13 @@ fn project(input: &PromptInput<'_>) -> String {
     let environment = input.environment;
     let directory = environment.directory.display().to_string();
     let rules = blocks(&input.discovered.instructions);
+    let extra = input
+        .discovered
+        .extra_folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     render(
         PROJECT,
         &[
@@ -207,6 +230,7 @@ fn project(input: &PromptInput<'_>) -> String {
             ("os", environment.os.as_str()),
             ("model", environment.model.as_deref().unwrap_or_default()),
             ("rules", rules.as_str()),
+            ("extra", extra.as_str()),
             ("tree", input.tree),
         ],
     )
@@ -516,5 +540,68 @@ mod tests {
             ..input
         });
         assert_eq!(build_prompt(input), builtin);
+    }
+
+    /// The client's instructions come after crab's and the project's, in a section of their own, in the prompt of the main agent and of a subagent, and never replace what crab says; folders the client added are listed with the workstation; a conversation given neither has a prompt with neither, and the same inputs give the same prompt each time.
+    #[test]
+    fn client_instructions_and_folders_are_added_not_substituted() {
+        let base = scratch("system-client");
+        put(
+            &base,
+            "config/oh-my-crab/APPEND_SYSTEM.md",
+            "Answer in French.",
+        );
+        let locations = Locations {
+            directory: base.join("repo"),
+            root: None,
+            home: None,
+            claude: None,
+            codex: None,
+            crab: Some(base.join("config/oh-my-crab")),
+            project: true,
+        };
+        let plain = discover(&locations, &[]);
+        let given = Discovered {
+            client_system: Some("  Review for security.  ".to_owned()),
+            extra_folders: vec![base.join("shared"), base.join("docs")],
+            ..plain.clone()
+        };
+        let environment = Environment::detect(&locations, "m");
+        let tools: Vec<String> = ["read", "task"].map(String::from).to_vec();
+        /// The prompt input for `discovered`, in plan mode off, with no tree.
+        fn input<'a>(
+            environment: &'a Environment,
+            discovered: &'a Discovered,
+            tools: &'a [String],
+        ) -> PromptInput<'a> {
+            PromptInput {
+                environment,
+                discovered,
+                tools,
+                hidden: &[],
+                plan: false,
+                unnamed: false,
+                tree: "",
+            }
+        }
+        let without = build_prompt(input(&environment, &plain, &tools));
+        let with = build_prompt(input(&environment, &given, &tools));
+        assert!(without.contains("crab's trusted coding assistant"));
+        assert!(with.contains("crab's trusted coding assistant"));
+        assert!(
+            !without.contains("client-instructions") && !without.contains("Additional folders")
+        );
+        let french = with.find("Answer in French.").unwrap();
+        let client = with.find("<client-instructions>").unwrap();
+        assert!(french < client);
+        assert!(with.contains("\nReview for security.\n</client-instructions>"));
+        assert!(with.contains(&format!(
+            "Additional folders, which tools may also read and change like the working directory (relative paths stay relative to it): {}, {}",
+            base.join("shared").display(),
+            base.join("docs").display()
+        )));
+        assert_eq!(with, build_prompt(input(&environment, &given, &tools)));
+        let subagent = build_subagent_prompt(input(&environment, &given, &tools), "Be a scout.");
+        assert!(subagent.contains("Review for security.") && subagent.contains("Be a scout."));
     }
 }

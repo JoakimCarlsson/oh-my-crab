@@ -65,6 +65,69 @@ impl Image {
     }
 }
 
+/// Audio the reader attached to a prompt, to be played to a model that takes audio input.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Audio {
+    /// The MIME type, `audio/wav` or `audio/mpeg`.
+    pub media_type: String,
+    /// The audio file's bytes, base64-encoded.
+    pub data: String,
+    /// Where the file is, which the model is told when it cannot be played to it.
+    pub path: String,
+}
+
+impl Audio {
+    /// The name the OpenAI Chat Completions wire gives the format, `wav` or `mp3`.
+    pub fn format(&self) -> &'static str {
+        if self.media_type == "audio/mpeg" {
+            "mp3"
+        } else {
+            "wav"
+        }
+    }
+
+    /// The audio as a `data:` URL, the form the OpenAI Responses wire takes it in.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
+
+    /// The sentence that tells a model the audio is attached at its path, for a model or wire that cannot play it.
+    pub fn unplayed_note(&self) -> String {
+        format!(
+            "Attached audio {}, which could not be played to this model.",
+            self.path
+        )
+    }
+}
+
+/// What the reader attached to a prompt that the model is shown or played with it, besides the prompt's text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attachments {
+    /// The images.
+    pub images: Vec<Image>,
+    /// The audio.
+    pub audio: Vec<Audio>,
+}
+
+impl Attachments {
+    /// Whether nothing is attached.
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.audio.is_empty()
+    }
+
+    /// The history messages that carry the attachments, images first, to follow the prompt's text.
+    pub fn messages(self) -> Vec<Message> {
+        let mut messages = Vec::new();
+        if !self.images.is_empty() {
+            messages.push(Message::Images(self.images));
+        }
+        if !self.audio.is_empty() {
+            messages.push(Message::Audio(self.audio));
+        }
+        messages
+    }
+}
+
 /// How hard the model is asked to think.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -188,6 +251,8 @@ pub enum Message {
     User(String),
     /// Images the user attached to the prompt before it, which the model is shown with that prompt.
     Images(Vec<Image>),
+    /// Audio the user attached to the prompt before it, which a model that takes audio is played with that prompt; any other is told where the file is. Histories saved before audio could be attached never hold one.
+    Audio(Vec<Audio>),
     /// A model reply, possibly with tool calls.
     Assistant(Reply),
     /// The results for the tool calls of the previous assistant message.
@@ -521,6 +586,11 @@ impl RemoteModel {
         sink: &mut dyn Sink,
         cache: Option<Retention>,
     ) -> Result<Reply, ProviderError> {
+        let messages = playable(self.provider, &self.model, request.messages);
+        let request = Request {
+            messages: &messages,
+            ..request
+        };
         match self.provider.wire() {
             Wire::AnthropicMessages | Wire::Bedrock | Wire::Vertex => {
                 anthropic_messages::complete(
@@ -568,6 +638,11 @@ impl RemoteModel {
         credentials: &Credentials,
         request: Request<'_>,
     ) -> Result<Option<Tokens>, ProviderError> {
+        let messages = playable(self.provider, &self.model, request.messages);
+        let request = Request {
+            messages: &messages,
+            ..request
+        };
         match self.provider.wire() {
             Wire::AnthropicMessages => {
                 anthropic_messages::warm(
@@ -599,8 +674,96 @@ pub fn parse_arguments(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }
 
+/// `messages` as they are sent to `model` of `provider`: audio is kept for a model that takes it, as [`crate::takes_audio`] says, and for any other each clip becomes a user message telling the model where the file is and that it could not be played, so that nothing fails and the request does not change from one send to the next.
+pub fn playable<'a>(
+    provider: Provider,
+    model: &str,
+    messages: &'a [Message],
+) -> std::borrow::Cow<'a, [Message]> {
+    let has_audio = messages
+        .iter()
+        .any(|message| matches!(message, Message::Audio(_)));
+    if !has_audio || crate::takes_audio(provider, model) {
+        return std::borrow::Cow::Borrowed(messages);
+    }
+    std::borrow::Cow::Owned(
+        messages
+            .iter()
+            .map(|message| match message {
+                Message::Audio(clips) => Message::User(
+                    clips
+                        .iter()
+                        .map(Audio::unplayed_note)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                other => other.clone(),
+            })
+            .collect(),
+    )
+}
+
 /// A callback that receives each streamed chunk of reply text.
 ///
 /// A named alias because `async_trait` mishandles the elided lifetime in an
 /// inline `dyn FnMut(&str)`.
 pub type DeltaSink<'a> = &'a mut (dyn FnMut(&str) + Send + 'a);
+
+#[cfg(test)]
+/// Tests for the conversation types.
+mod tests {
+    use super::*;
+
+    /// A history with one clip of audio after a prompt.
+    fn heard() -> Vec<Message> {
+        vec![
+            Message::User("listen".into()),
+            Message::Audio(vec![Audio {
+                media_type: "audio/wav".into(),
+                data: "UklGRg==".into(),
+                path: "/a/one.wav".into(),
+            }]),
+        ]
+    }
+
+    /// A model that takes audio is given the clip as it is, and any other is told in its place, in a user message, that the file is attached at its path and could not be played.
+    #[test]
+    fn audio_is_played_only_to_a_model_that_takes_it() {
+        let history = heard();
+        let kept = playable(Provider::Gemini, "gemini-2.5-flash", &history);
+        assert_eq!(kept.as_ref(), history.as_slice());
+        let told = playable(Provider::Mistral, "codestral-latest", &history);
+        assert_eq!(told.len(), 2);
+        assert_eq!(
+            told[1],
+            Message::User(
+                "Attached audio /a/one.wav, which could not be played to this model.".into()
+            )
+        );
+        let claude = playable(Provider::Claude, "claude-opus-5-5", &history);
+        assert!(matches!(claude[1], Message::User(_)));
+    }
+
+    /// A history without audio is never copied.
+    #[test]
+    fn a_history_without_audio_is_borrowed() {
+        let history = [Message::User("hi".into())];
+        assert!(matches!(
+            playable(Provider::Claude, "claude-opus-5-5", &history),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    /// A saved history written before audio existed reads back, and one with audio round-trips.
+    #[test]
+    fn saved_histories_read_with_and_without_audio() {
+        let old = r#"[{"User":"hi"},{"Images":[{"media_type":"image/png","data":"AAAA"}]}]"#;
+        let read: Vec<Message> = serde_json::from_str(old).unwrap();
+        assert_eq!(read.len(), 2);
+        let with = serde_json::to_string(&heard()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<Message>>(&with).unwrap(),
+            heard()
+        );
+    }
+}

@@ -152,6 +152,13 @@ pub(crate) fn messages_json(
     for message in messages {
         match message {
             Message::User(text) => out.push(json!({"role": "user", "content": text})),
+            Message::Audio(audio) if !audio.is_empty() => {
+                let parts: Vec<Value> = audio
+                    .iter()
+                    .map(|clip| json!({ "type": "input_audio", "input_audio": { "data": clip.data, "format": clip.format() } }))
+                    .collect();
+                out.push(json!({ "role": "user", "content": parts }));
+            }
             Message::Images(images) if !images.is_empty() => {
                 let parts: Vec<Value> = images
                     .iter()
@@ -203,7 +210,10 @@ pub(crate) fn messages_json(
                 }
                 out.extend(result_images(results));
             }
-            Message::Compaction(_) | Message::Pruning(_) | Message::Images(_) => {}
+            Message::Compaction(_)
+            | Message::Pruning(_)
+            | Message::Images(_)
+            | Message::Audio(_) => {}
         }
     }
     out
@@ -949,5 +959,37 @@ mod tests {
         assert_eq!(reply.thinking, "hmm");
         assert_eq!(reply.text, "done");
         assert_eq!(sink.starts, [Part::Thinking, Part::Text]);
+    }
+    /// A WAV clip and an MP3 clip for the audio tests.
+    fn clips() -> Vec<crate::Audio> {
+        vec![
+            crate::Audio {
+                media_type: "audio/wav".into(),
+                data: "UklGRg==".into(),
+                path: "/a/one.wav".into(),
+            },
+            crate::Audio {
+                media_type: "audio/mpeg".into(),
+                data: "SUQz".into(),
+                path: "/a/two.mp3".into(),
+            },
+        ]
+    }
+
+    /// Audio attached to a prompt is sent as `input_audio` parts with the format named wav or mp3, after the prompt's text.
+    #[test]
+    fn attached_audio_is_sent_as_input_audio_parts() {
+        let messages = [Message::User("listen".into()), Message::Audio(clips())];
+        let out = messages_json("sys", &messages, false);
+        assert_eq!(out.len(), 3);
+        assert_eq!(
+            out[2]["content"],
+            json!([
+                { "type": "input_audio", "input_audio": { "data": "UklGRg==", "format": "wav" } },
+                { "type": "input_audio", "input_audio": { "data": "SUQz", "format": "mp3" } },
+            ])
+        );
+        let none = messages_json("sys", &[Message::Audio(Vec::new())], false);
+        assert_eq!(none.len(), 1);
     }
 }

@@ -3,12 +3,17 @@
 ```text
 crab serve                      hold a conversation over standard input and output
 crab exec [options] [prompt]    run one prompt with nobody asked and print the answer
+crab acp [options]              act as an Agent Client Protocol agent on standard input and output
 crab lsp-daemon                 run the language server daemon the user's conversations share
 crab tools                      print the tools the agent can have, as a JSON list
 crab providers                  print the providers, as a JSON list of id, name and sign-in
 crab account <p> [folder]       print who provider <p> is signed in as, or nothing
+crab login <p> [--folder <home>]   sign in to provider <p> from the shell: print and open the page (or the page and code), or read an API key from standard input
+crab logout <p> [--folder <home>]  forget the login or saved key of provider <p>
 crab limits [p] [--json]        print how much of its subscription allowance each signed-in provider has used
 crab history <id> [folder]      print a saved conversation: title, settings, turns and branches
+crab conversations [folder] [--directory <d>]  list the saved conversations, newest first, as JSON: id, title, working folder, last change, turns, whether open
+crab delete <id> [folder]       delete a saved conversation nobody has open, with everything saved for it
 crab rename <id> <folder> <t>   name a saved conversation nobody has open
 crab import <id> <folder>       save a conversation a client kept itself, read as JSON
 crab fork <id> <copy> <folder> [turn]  copy a conversation's branch, up to before a turn, to a new one
@@ -43,6 +48,12 @@ one prints it as an error.
   list prices with subagents included, left out when no model's prices are
   known. It exits 1 when the turn fails. For scripts, CI and
   sandboxes: `crab exec --provider openrouter --model anthropic/claude-sonnet-4.5 --json "fix the failing test"`.
+- **`acp [--provider <id>] [--model <id>] [--yolo]`** makes crab an agent of
+  the Agent Client Protocol, so an editor that speaks it can drive crab: JSON-RPC
+  messages, one per line, on standard input and output, until standard input
+  ends. It holds any number of sessions, asks the client before tools that
+  change things run unless `--yolo` is given, and signs in as for `serve`.
+  [Agent Client Protocol](acp.md) lists the methods and how crab's events map.
 - **`lsp-daemon`** runs the user's
   [language server daemon](language-services.md#sharing-servers-between-conversations),
   which `serve` and `exec` start themselves when it is not running, so it is
@@ -69,6 +80,17 @@ one prints it as an error.
   from `auth.json` in `folder` or in crab's config folder
 (`~/.config/oh-my-crab/` on Linux), and prints
   nothing when there is none.
+- **`login`** signs in to a provider and waits until the login is kept. A
+  provider that signs in in a browser prints the page to open and tries to open
+  it with the system's opener (`xdg-open`, or `open` on macOS), saying whether
+  it did; one that signs in with a code prints the page and the code to enter
+  there. A provider that takes an API key reads it from standard input, one
+  line, not echoed when standard input is a terminal, and keeps it. It then
+  prints who is signed in and exits 0; a failure, or a provider that needs no
+  sign-in, prints the reason and exits non-zero. `--folder` keeps the login in
+  another folder, as `account` reads it. `crab providers` says how each
+  provider signs in.
+- **`logout`** forgets what is kept for a provider, a login or a saved key.
 - **`history`** prints the conversation saved under `id`, in the history
   `folder` or the default one, as the events a live conversation would have
   sent, with the branch those turns are of and every branch of the

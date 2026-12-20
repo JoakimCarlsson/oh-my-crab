@@ -208,7 +208,18 @@ pub(crate) fn input_json(messages: &[Message]) -> Vec<Value> {
                     .map(|image| json!({ "type": "input_image", "image_url": image.data_url() }))
                     .collect::<Vec<_>>(),
             })),
-            Message::Compaction(_) | Message::Pruning(_) | Message::Images(_) => {}
+            Message::Audio(audio) if !audio.is_empty() => items.push(json!({
+                "type": "message",
+                "role": "user",
+                "content": audio
+                    .iter()
+                    .map(|clip| json!({ "type": "input_audio", "audio_url": clip.data_url() }))
+                    .collect::<Vec<_>>(),
+            })),
+            Message::Compaction(_)
+            | Message::Pruning(_)
+            | Message::Images(_)
+            | Message::Audio(_) => {}
         }
     }
     items
@@ -1381,5 +1392,38 @@ mod tests {
             .unwrap();
         assert!(all.contains(&"davinci-002".to_owned()));
         assert!(!all.iter().any(|id| id.contains("embedding")));
+    }
+    /// A WAV clip and an MP3 clip for the audio tests.
+    fn clips() -> Vec<crate::Audio> {
+        vec![
+            crate::Audio {
+                media_type: "audio/wav".into(),
+                data: "UklGRg==".into(),
+                path: "/a/one.wav".into(),
+            },
+            crate::Audio {
+                media_type: "audio/mpeg".into(),
+                data: "SUQz".into(),
+                path: "/a/two.mp3".into(),
+            },
+        ]
+    }
+
+    /// Audio attached to a prompt is sent as `input_audio` parts holding a base64 data URL.
+    #[test]
+    fn attached_audio_is_sent_as_input_audio_parts() {
+        let items = input_json(&[Message::User("listen".into()), Message::Audio(clips())]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[1],
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg==" },
+                    { "type": "input_audio", "audio_url": "data:audio/mpeg;base64,SUQz" },
+                ],
+            })
+        );
     }
 }

@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 
+use crate::file::FileAnswer;
 use crate::inquiry::Reply;
 use crate::language::LanguageAnswer;
 use crate::permission::Verdict;
 use crate::server::Server;
 use crate::slot::SlotScope;
+use crate::terminal::TerminalAnswer;
 use crate::toolserver::ToolServer;
 
 /// How a conversation is opened.
@@ -55,6 +57,18 @@ pub struct Opening {
     /// Whether the client shows the reader the exhibits of [`crate::Event::Show`]: the agent is then given the `show` tool, and is not given it otherwise, so a client written before exhibits existed is never sent one.
     #[serde(default)]
     pub exhibits: bool,
+    /// Whether the client answers [`crate::Event::File`] requests: it serves text files, so the harness asks it, before the disk, for the text of the files the agent reads, and has it write the files the agent writes. A client that leaves it out is never sent one.
+    #[serde(default)]
+    pub files: bool,
+    /// Whether the client answers [`crate::Event::Terminal`] requests: it runs the shell commands the agent starts in the foreground in terminals of its own. Commands left running in the background still run in the harness. A client that leaves it out is never sent one.
+    #[serde(default)]
+    pub terminals: bool,
+    /// Folders besides `directory` the agent may also use, each an absolute path to a folder that exists; opening fails otherwise. The agent is told about them, and the tools read and change files in them as in `directory`, asking the reader as they would there. Relative paths stay relative to `directory`, and everything else stays with `directory` alone: the project's trust, instruction files, skills and agents, memory, the files kept for restoring and undoing and the tree the prompt shows. Nothing is saved with the conversation, so a conversation opened again gets the folders it is opened with.
+    #[serde(default)]
+    pub additional_directories: Vec<PathBuf>,
+    /// Instructions the client gives the agent, added to its own system prompt as a section of their own after crab's instructions and the project's `APPEND_SYSTEM.md`, in the main agent's prompt and the subagents'; they never replace crab's instructions. They are the same for every request of the conversation, so the prompt cache holds, and are not saved: a conversation opened again without them has crab's prompt alone. Opening fails when they are empty or only space.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 /// One request from the client, answered by [`crate::Event`]s.
@@ -132,6 +146,20 @@ pub enum Command {
         ticket: u64,
         /// The answer.
         answer: LanguageAnswer,
+    },
+    /// Answers the file request under `ticket`; a ticket the harness no longer waits on is ignored.
+    File {
+        /// The request being answered.
+        ticket: u64,
+        /// The answer.
+        answer: FileAnswer,
+    },
+    /// Answers the terminal request under `ticket`; a ticket the harness no longer waits on is ignored.
+    Terminal {
+        /// The request being answered.
+        ticket: u64,
+        /// The answer.
+        answer: TerminalAnswer,
     },
     /// Answers the trust request under `ticket`: [`Verdict::Always`] trusts the project for good, recording it for every worktree of the repository, [`Verdict::Allow`] trusts it for this conversation only, and [`Verdict::Reject`] records that it is not trusted. What a trusted project brings is used from the next turn on; a ticket the harness no longer waits on is ignored.
     Trust {

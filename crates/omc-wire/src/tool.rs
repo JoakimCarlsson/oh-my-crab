@@ -74,6 +74,9 @@ pub struct Tool {
     /// The git worktree of its own the subagent this call starts works in, and what became of its changes, when it works apart from the main agent; boxed, since most tool events carry none.
     #[serde(default)]
     pub worktree: Option<Box<Worktree>>,
+    /// The terminal of the client the command this call runs is in, from the moment it is made, for a client that said it runs commands to show in place of text output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 /// The git worktree of its own an isolated subagent works in, so that its edits stay apart from the main agent's until it ends.

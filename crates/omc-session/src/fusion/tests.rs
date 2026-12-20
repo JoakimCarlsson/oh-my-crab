@@ -715,7 +715,10 @@ async fn fusion_off_asks_no_planner() {
         fast: Script::new(&[CODE_HEAVY]),
     };
     let (turn, _shared, mut events) = conversation("off", Level::Off, &models);
-    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("add a flag".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "answered");
@@ -734,7 +737,10 @@ async fn a_cascade_accepts_a_good_score() {
         fast: Script::new(&[CODE_HEAVY]),
     };
     let (turn, _shared, mut events) = conversation("cascade-accept", Level::High, &models);
-    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("add a flag".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "added the flag");
@@ -764,7 +770,10 @@ async fn a_cascade_escalates_a_poor_score() {
         fast: Script::new(&[CODE_HEAVY]),
     };
     let (turn, _shared, mut events) = conversation("cascade-escalate", Level::High, &models);
-    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("add a flag".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "repaired");
@@ -797,7 +806,10 @@ async fn a_critique_revises_only_on_blocking_issues() {
         fast: Script::new(&[HARD_THINKING]),
     };
     let (turn, _shared, mut events) = conversation("critique-keep", Level::High, &models);
-    let Ended::Done(history) = turn.run(Job::Prompt("design it".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("design it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "drafted");
@@ -821,7 +833,10 @@ async fn a_critique_revises_only_on_blocking_issues() {
         fast: Script::new(&[HARD_THINKING]),
     };
     let (turn, _shared, mut events) = conversation("critique-revise", Level::High, &models);
-    let Ended::Done(history) = turn.run(Job::Prompt("design it".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("design it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "revised");
@@ -843,7 +858,7 @@ async fn an_unreadable_plan_answers_with_the_root_model() {
         fast: Script::new(&["no idea"]),
     };
     let (turn, _shared, mut events) = conversation("garbage", Level::Max, &models);
-    let Ended::Done(history) = turn.run(Job::Prompt("hi".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn.run(Job::Prompt("hi".into(), Default::default())).await else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "answered");
@@ -879,7 +894,7 @@ async fn a_refused_solver_falls_back_to_another_provider() {
     let (turn, _shared, mut events) =
         reviewed_by("refused-solver", Level::Max, &models, "openai/judge");
     let Ended::Done(history) = turn
-        .run(Job::Prompt("fix the parser".into(), Vec::new()))
+        .run(Job::Prompt("fix the parser".into(), Default::default()))
         .await
     else {
         panic!("the turn failed");
@@ -917,7 +932,10 @@ async fn a_refused_repairer_falls_back_to_another_provider() {
     };
     let (turn, _shared, mut events) =
         reviewed_by("refused-repairer", Level::High, &models, "openai/judge");
-    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("add a flag".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "repaired elsewhere");
@@ -949,8 +967,9 @@ async fn a_refusal_without_another_provider_ends_the_turn() {
         fast: Script::new(&["no idea"]),
     };
     let (turn, _shared, mut events) = conversation("refused-alone", Level::Max, &models);
-    let Ended::Unanswered(reason, history) =
-        turn.run(Job::Prompt("fix it".into(), Vec::new())).await
+    let Ended::Unanswered(reason, history) = turn
+        .run(Job::Prompt("fix it".into(), Default::default()))
+        .await
     else {
         panic!("the refusal did not end the turn unanswered");
     };
@@ -980,7 +999,10 @@ async fn a_refusal_falls_back_through_the_pool() {
             ("fast", &fast),
         ],
     );
-    let Ended::Done(history) = turn.run(Job::Prompt("find it".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("find it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "answered");
@@ -1007,7 +1029,10 @@ async fn a_refusal_is_rescued_with_fusion_off() {
         &[],
         &[("claude-opus-5-5", &opus), ("claude-sonnet-5-5", &sonnet)],
     );
-    let Ended::Done(history) = turn.run(Job::Prompt("find it".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("find it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "answered");
@@ -1047,7 +1072,10 @@ async fn a_long_leg_is_handed_to_the_conversations_model() {
         ],
     );
     shared.fusion_memory.set_handover(std::time::Duration::ZERO);
-    let Ended::Done(history) = turn.run(Job::Prompt("build it".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("build it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "finished");
@@ -1109,7 +1137,10 @@ async fn the_judge_is_shown_the_commands_the_turn_ran() {
         fast: Script::new(&[CODE_HEAVY]),
     };
     let (turn, _shared, _events) = conversation("judge-commands", Level::High, &models);
-    let Ended::Done(_) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+    let Ended::Done(_) = turn
+        .run(Job::Prompt("add a flag".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(models.judge.systems(), [JUDGE]);
@@ -1136,7 +1167,10 @@ async fn critics_are_shown_the_commands_the_turn_ran() {
         fast: Script::new(&[HARD_THINKING]),
     };
     let (turn, _shared, _events) = conversation("critic-commands", Level::High, &models);
-    let Ended::Done(_) = turn.run(Job::Prompt("design it".into(), Vec::new())).await else {
+    let Ended::Done(_) = turn
+        .run(Job::Prompt("design it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(models.judge.systems(), [CRITIC]);
@@ -1196,7 +1230,10 @@ async fn the_planner_is_shown_recent_requests_and_the_previous_plan() {
         Message::User("y".repeat(2_000)),
     ];
     let again = turn.clone();
-    let Ended::Done(_) = turn.run(Job::Prompt("design it".into(), Vec::new())).await else {
+    let Ended::Done(_) = turn
+        .run(Job::Prompt("design it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     let shown = models.fast.prompts();
@@ -1224,7 +1261,7 @@ async fn the_planner_is_shown_recent_requests_and_the_previous_plan() {
         (Some("high.reasoning-critique"), Some("high"), false)
     );
     let Ended::Done(_) = again
-        .run(Job::Prompt("and the lexer".into(), Vec::new()))
+        .run(Job::Prompt("and the lexer".into(), Default::default()))
         .await
     else {
         panic!("the turn failed");
@@ -1260,7 +1297,10 @@ async fn the_event_tells_the_rule_level_and_efforts() {
             ("fast", &fast),
         ],
     );
-    let Ended::Done(history) = turn.run(Job::Prompt("add a flag".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("add a flag".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "drafted");
@@ -1312,7 +1352,10 @@ async fn an_erroring_model_degrades_the_plan() {
     let (turn, shared, mut events) = conversation("health", Level::Standard, &models);
     shared.fusion_memory.record("cheap", true);
     shared.fusion_memory.record("cheap", false);
-    let Ended::Done(history) = turn.run(Job::Prompt("tidy it".into(), Vec::new())).await else {
+    let Ended::Done(history) = turn
+        .run(Job::Prompt("tidy it".into(), Default::default()))
+        .await
+    else {
         panic!("the turn failed");
     };
     assert_eq!(last_reply(&history), "answered");
@@ -1440,7 +1483,10 @@ async fn after_hard_work(name: &str, other: &str, rating: &str) -> (Option<Strin
     ];
     let again = turn.clone();
     let Ended::Done(_) = turn
-        .run(Job::Prompt("now prove it correct".into(), Vec::new()))
+        .run(Job::Prompt(
+            "now prove it correct".into(),
+            Default::default(),
+        ))
         .await
     else {
         panic!("the turn failed");
@@ -1448,7 +1494,10 @@ async fn after_hard_work(name: &str, other: &str, rating: &str) -> (Option<Strin
     let (rule, _, _, _) = labels(&mut events);
     assert_eq!(rule.as_deref(), Some("standard.hard-reasoning"));
     let Ended::Done(_) = again
-        .run(Job::Prompt("something else entirely".into(), Vec::new()))
+        .run(Job::Prompt(
+            "something else entirely".into(),
+            Default::default(),
+        ))
         .await
     else {
         panic!("the turn failed");

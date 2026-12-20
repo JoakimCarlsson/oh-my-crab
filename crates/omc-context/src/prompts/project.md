@@ -1,6 +1,7 @@
 <project-context>
 <workstation>
 - Working directory: {{directory}}
+{{#if extra}}- Additional folders, which tools may also read and change like the working directory (relative paths stay relative to it): {{extra}}{{/if}}
 - OS: {{os}}
 {{#if model}}- Model: {{model}}{{/if}}
 </workstation>

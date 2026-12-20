@@ -9,7 +9,9 @@ trusted, and, when asked for, Claude Code's `~/.claude.json`.
 ## Servers the client passes
 
 Each server has a `name` and a `reach`, which is either a `Command` crab
-starts and speaks to on its standard input and output, or an `Http` address:
+starts and speaks to on its standard input and output, an `Http` address, or an
+`Sse` address, which speaks the older event stream transport (see
+[How servers are reached](#how-servers-are-reached)):
 
 ```json
 {"Open":{"directory":"/work/app","provider":"claude","model":null,"yolo":false,

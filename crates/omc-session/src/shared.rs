@@ -11,6 +11,7 @@ use omc_wire::{Event, Exhibit, PlanStep, Question, Reply};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::bridge::Questions;
+use crate::clients::{ClientFiles, ClientTerminals};
 use crate::languages::ClientLanguages;
 use crate::lifecycle::Lifecycle;
 use crate::plans::Plans;
@@ -81,6 +82,10 @@ pub(crate) struct Shared {
     pub(crate) languages: Languages,
     /// The language services of the client, which are used when it says it offers them.
     pub(crate) client_languages: Arc<ClientLanguages>,
+    /// The text files of the client, which tools use when it says it serves them.
+    pub(crate) client_files: Arc<ClientFiles>,
+    /// The terminals of the client, which `bash` uses when it says it runs commands.
+    pub(crate) client_terminals: Arc<ClientTerminals>,
     /// The language services the program running the conversation gave it, which win over the client's and the harness's own.
     pub(crate) given_languages: Option<Arc<dyn LanguageService>>,
     /// The prompts the client sent while a turn was running.
@@ -165,6 +170,8 @@ impl Shared {
         Arc::new(Self {
             languages: Languages::default(),
             client_languages: Arc::new(ClientLanguages::new(out.clone())),
+            client_files: Arc::new(ClientFiles::new(out.clone())),
+            client_terminals: Arc::new(ClientTerminals::new(out.clone())),
             given_languages: given,
             queue: Queue::default(),
             streamed: Arc::default(),
@@ -477,6 +484,12 @@ impl Shared {
         let resume = self.state(|state| state.resume);
         self.set_mode(resume);
         self.announce();
+    }
+
+    /// Whether the model in use takes audio as input, so that audio the reader attaches to a prompt is played to it; any other is told where the file is.
+    pub(crate) fn plays_audio(&self) -> bool {
+        self.model()
+            .is_some_and(|(provider, model)| omc_providers::takes_audio(provider, &model))
     }
 
     /// The provider and model in use, once the conversation is open.
@@ -957,6 +970,25 @@ mod tests {
             "# Two\n"
         );
         assert!(!plans.join("plan-3.md").exists());
+        shared.attach(None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A new conversation's history file exists before its trace is attached, so its first spans are written, and a trace of a deleted conversation writes nothing more.
+    #[test]
+    fn a_new_conversations_first_spans_are_kept() {
+        let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/shared-spans");
+        let _ = std::fs::remove_dir_all(&folder);
+        let (shared, _events) = opened();
+        let (journal, _) = omc_agent::Journal::open(&folder.join("c.jsonl"), None).unwrap();
+        assert!(folder.join("c.jsonl").exists());
+        shared.attach(Some(journal));
+        shared
+            .trace
+            .record("chat first", 0, serde_json::Map::new(), None);
+        let spans = omc_trace::spans_path(&folder.join("c.jsonl"));
+        assert!(spans.exists());
         shared.attach(None);
         let _ = std::fs::remove_dir_all(&folder);
     }

@@ -89,7 +89,22 @@ impl Client {
     ) -> Result<Self, Failure> {
         let next = AtomicU64::new(1);
         let id = || next.fetch_add(1, Ordering::Relaxed);
-        let (link, capabilities) = match (&server.reach, server.transport) {
+        let (reach, transport) = match (&server.reach, server.transport) {
+            (Reach::Sse { url, headers }, _) => (
+                Reach::Http {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                },
+                Transport::Sse,
+            ),
+            (reach, transport) => (reach.clone(), transport),
+        };
+        let (link, capabilities) = match (&reach, transport) {
+            (Reach::Sse { .. }, _) => {
+                return Err(Failure::Other(
+                    "an Sse reach is opened as an Http address that speaks Sse".to_owned(),
+                ));
+            }
             (reach @ Reach::Command { .. }, _) => {
                 let program =
                     Program::start(reach, server.folder.as_deref()).map_err(Failure::Other)?;

@@ -286,6 +286,28 @@ impl Snapshots {
             .map(|_| changed)
             .map_err(|reason| format!("the files were changed again since: {reason}"))
     }
+
+    /// Takes away every reference that keeps files for this conversation, and returns how many there were.
+    ///
+    /// # Errors
+    ///
+    /// Fails with what git said, as when the folder is in no git repository.
+    pub(crate) fn forget(&self) -> Result<usize, String> {
+        let top = toplevel(&self.directory)?;
+        let listed = git(
+            &top,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/worktree/oh-my-crab/{}/", self.scope),
+            ],
+        )?;
+        let names: Vec<&str> = listed.lines().filter(|name| !name.is_empty()).collect();
+        for name in &names {
+            git(&top, &["update-ref", "-d", name])?;
+        }
+        Ok(names.len())
+    }
 }
 
 /// `name` as part of a reference's name: letters, digits and `-` as they are, every other byte as `_` and its two hexadecimal digits, so that no two names come out alike and none is refused by git.

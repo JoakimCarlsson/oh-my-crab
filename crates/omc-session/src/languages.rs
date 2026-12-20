@@ -1,9 +1,8 @@
 //! The language services a conversation's tools use: the client's, when it offers them, otherwise the harness's own servers, or one a program embedding the harness gives it.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,7 +15,8 @@ use omc_wire::{
     SymbolInfo,
 };
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
+
+use crate::tickets::Tickets;
 
 /// How much longer than the client was asked to wait it is given to answer, for the time the messages take.
 const GRACE: Duration = Duration::from_millis(250);
@@ -28,10 +28,8 @@ pub(crate) const NAVIGATION_WAIT: Duration = Duration::from_secs(60);
 pub(crate) struct ClientLanguages {
     /// Where the questions go.
     out: UnboundedSender<Event>,
-    /// The questions still waiting for an answer, by ticket.
-    pending: Mutex<HashMap<u64, oneshot::Sender<LanguageAnswer>>>,
-    /// The ticket the next question is put under.
-    next: AtomicU64,
+    /// The questions still waiting for an answer.
+    tickets: Tickets<LanguageAnswer>,
     /// Whether the client said, when it opened the conversation, that it answers questions about code; it is never asked them otherwise.
     navigates: AtomicBool,
 }
@@ -41,8 +39,7 @@ impl ClientLanguages {
     pub(crate) fn new(out: UnboundedSender<Event>) -> Self {
         Self {
             out,
-            pending: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(1),
+            tickets: Tickets::new(),
             navigates: AtomicBool::new(false),
         }
     }
@@ -74,41 +71,21 @@ impl ClientLanguages {
 
     /// Takes the client's `answer` to the question under `ticket`; an answer nobody waits for any more is dropped.
     pub(crate) fn answer(&self, ticket: u64, answer: LanguageAnswer) {
-        let waiting = self
-            .pending
-            .lock()
-            .unwrap_or_else(|held| held.into_inner())
-            .remove(&ticket);
-        if let Some(waiting) = waiting {
-            let _ = waiting.send(answer);
-        }
+        self.tickets.answer(ticket, answer);
     }
 
     /// Asks the client `ask` and waits up to `patience` for its answer; nothing when it does not answer in time or is gone.
     async fn ask(&self, ask: LanguageAsk, patience: Duration) -> Option<LanguageAnswer> {
-        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
-        let (answer, answered) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|held| held.into_inner())
-            .insert(ticket, answer);
-        let sent = self
-            .out
-            .send(Event::Language(LanguageRequest { ticket, ask }))
-            .is_ok();
-        let answer = if sent {
-            tokio::time::timeout(patience, answered)
-                .await
-                .ok()
-                .and_then(Result::ok)
-        } else {
-            None
-        };
-        self.pending
-            .lock()
-            .unwrap_or_else(|held| held.into_inner())
-            .remove(&ticket);
-        answer
+        self.tickets
+            .ask(
+                |ticket| {
+                    self.out
+                        .send(Event::Language(LanguageRequest { ticket, ask }))
+                        .is_ok()
+                },
+                patience,
+            )
+            .await
     }
 }
 
@@ -627,6 +604,6 @@ mod tests {
         assert!(found.is_empty());
         assert_eq!(languages.format(Path::new("/w/a.rs")).await, None);
         languages.answer(1, LanguageAnswer::Formatted { text: None });
-        assert!(languages.pending.lock().unwrap().is_empty());
+        assert!(languages.tickets.is_empty());
     }
 }

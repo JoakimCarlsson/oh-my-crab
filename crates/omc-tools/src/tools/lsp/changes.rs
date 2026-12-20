@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use super::render;
 use crate::language::{Languages, Written, settle};
-use crate::tools::atomic::write_atomic;
 use crate::tools::snapshot::tag;
 use crate::{FileChange, Renamed, Sandbox, ToolError, ToolOutput};
 
@@ -98,7 +97,7 @@ pub(super) async fn commit(
     pending: Vec<Pending>,
     moved: Option<Moved>,
 ) -> Result<ToolOutput, ToolError> {
-    write_all(&pending, moved.as_ref())?;
+    write_all(sandbox, &pending, moved.as_ref()).await?;
     let mut written: Vec<Written> = pending
         .iter()
         .map(|file| Written {
@@ -108,7 +107,7 @@ pub(super) async fn commit(
             formatted: false,
         })
         .collect();
-    let diagnostics = settle(languages, &mut written).await;
+    let diagnostics = settle(sandbox, languages, &mut written).await;
     let mut text = headline;
     if let Some(moved) = &moved {
         text.push_str(&format!("\n{}: moved away", sandbox.display(&moved.from)));
@@ -148,47 +147,52 @@ pub(super) async fn commit(
     Ok(ToolOutput::new(text).with_changes(changes))
 }
 
-/// Writes the new text of every file in `pending`, creating the folders of a file that does not exist yet, then removes the file `moved` takes away; when one step fails, puts back what was already done.
+/// Writes the new text of every file in `pending` through `sandbox`, creating the folders of a file that does not exist yet unless a client writes the files, then removes the file `moved` takes away from the disk; when one step fails, puts back what was already done.
 ///
 /// # Errors
 ///
 /// Returns the error of the step that failed.
-fn write_all(pending: &[Pending], moved: Option<&Moved>) -> Result<(), ToolError> {
+async fn write_all(
+    sandbox: &Sandbox,
+    pending: &[Pending],
+    moved: Option<&Moved>,
+) -> Result<(), ToolError> {
     for (done, file) in pending.iter().enumerate() {
-        if let Err(error) = write_one(&file.path, &file.new) {
-            undo(&pending[..done]);
+        if let Err(error) = write_one(sandbox, &file.path, &file.new).await {
+            undo(sandbox, &pending[..done]).await;
             return Err(error);
         }
     }
     if let Some(moved) = moved
         && let Err(error) = std::fs::remove_file(&moved.from)
     {
-        undo(pending);
+        undo(sandbox, pending).await;
         return Err(error.into());
     }
     Ok(())
 }
 
-/// Writes `text` to the file at `path`, creating the folders it is in when they do not exist.
+/// Writes `text` to the file at `path` through `sandbox`, creating the folders it is in on the disk when they do not exist, unless a client writes the files.
 ///
 /// # Errors
 ///
 /// Returns why the folder or the file cannot be written.
-fn write_one(path: &Path, text: &str) -> Result<(), ToolError> {
-    if let Some(folder) = path.parent()
+async fn write_one(sandbox: &Sandbox, path: &Path, text: &str) -> Result<(), ToolError> {
+    if !sandbox.serves_files()
+        && let Some(folder) = path.parent()
         && !folder.exists()
     {
         std::fs::create_dir_all(folder)?;
     }
-    write_atomic(path, text.as_bytes())
+    sandbox.store(path, text).await
 }
 
 /// Puts the files of `done` back as they were: their old text written again, and those that did not exist removed.
-fn undo(done: &[Pending]) {
+async fn undo(sandbox: &Sandbox, done: &[Pending]) {
     for file in done {
         match &file.old {
             Some(old) => {
-                let _ = write_atomic(&file.path, old.as_bytes());
+                let _ = sandbox.store(&file.path, old).await;
             }
             None => {
                 let _ = std::fs::remove_file(&file.path);

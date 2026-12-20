@@ -28,7 +28,7 @@ their own, a few words on the goal or on why the command cannot be done, then
 `Finished`; while a turn runs they take effect at once, and one that cannot be
 done is answered with `Failed`. Setting and resuming are refused while a turn
 runs; pausing, clearing, showing and budgeting are not. Files attached to
-`/goal <objective>`, images among them, go with the prompt of the first turn;
+`/goal <objective>`, images and audio among them, go with the prompt of the first turn;
 the other forms take no files. Any other prompt, such as `/goal pause the
 build`, sets that text as the objective.
 

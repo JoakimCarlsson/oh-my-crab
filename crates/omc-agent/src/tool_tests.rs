@@ -564,3 +564,83 @@ async fn a_failed_turn_clears_the_checkpoint() {
     assert!(!checkpoint.active());
     assert_eq!(history, [Message::User("go".into())]);
 }
+
+/// A client that runs every command in one terminal, `t7`, which ends well.
+#[derive(Debug)]
+struct OneTerminal;
+
+#[async_trait::async_trait]
+impl omc_tools::TerminalService for OneTerminal {
+    /// Makes the terminal, ends its command at once and keeps nothing to say of the rest.
+    async fn ask(
+        &self,
+        ask: omc_wire::TerminalAsk,
+        _patience: std::time::Duration,
+    ) -> Option<omc_wire::TerminalAnswer> {
+        use omc_wire::{TerminalAnswer, TerminalAsk, TerminalExit};
+        Some(match ask {
+            TerminalAsk::Create { .. } => TerminalAnswer::Created { id: "t7".into() },
+            TerminalAsk::WaitForExit { .. } => TerminalAnswer::Exited {
+                exit: TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                },
+            },
+            TerminalAsk::Output { .. } => TerminalAnswer::Output {
+                output: "fine\n".into(),
+                truncated: false,
+                exit: None,
+            },
+            TerminalAsk::Kill { .. } | TerminalAsk::Release { .. } => TerminalAnswer::Done {},
+        })
+    }
+}
+
+/// A `bash` call that runs in the client's terminal reports the terminal under its own call's id, so that a call a subagent makes gets the id the client knows it by, like any other event of the call.
+#[tokio::test]
+async fn a_terminal_is_reported_under_its_call() {
+    let dir = crate::testkit::scratch("terminal-event");
+    let sandbox = omc_tools::Sandbox::new(&dir)
+        .unwrap()
+        .with_terminals(Arc::new(OneTerminal));
+    let mut registry = Registry::new();
+    registry.register(omc_tools::Bash::new(sandbox));
+    let model = Router::new(|seen| {
+        if seen.messages == 1 {
+            call("b1", "bash", json!({"command": "make test"}))
+        } else {
+            say("done")
+        }
+    });
+    let seen = std::sync::Mutex::new(Vec::new());
+    let mut history = Vec::new();
+    let approvals = Arc::new(crate::Approvals::new(
+        Arc::new(crate::testkit::DenyAll),
+        true,
+    ));
+    run_turn(
+        &Context {
+            model: &*model,
+            registry: &registry,
+            approvals: &approvals,
+            system: "",
+            effort: None,
+            refresh: None,
+            notebook: None,
+            window: None,
+            checkpoint: None,
+            hooks: None,
+            routing: None,
+        },
+        &mut history,
+        "go".into(),
+        &|event: AgentEvent| seen.lock().unwrap().push(event),
+    )
+    .await
+    .unwrap();
+    assert!(result(&history, 2).starts_with("exit code: 0"));
+    assert!(seen.lock().unwrap().contains(&AgentEvent::Terminal {
+        id: "b1".into(),
+        terminal: "t7".into(),
+    }));
+}

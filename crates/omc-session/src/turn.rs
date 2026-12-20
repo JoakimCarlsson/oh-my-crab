@@ -123,7 +123,7 @@ impl ChatModel for Switch {
 /// What a turn is asked to do.
 pub(crate) enum Job {
     /// Answer this prompt, looking at the images the reader attached to it.
-    Prompt(String, Vec<omc_providers::Image>),
+    Prompt(String, omc_providers::Attachments),
     /// Summarize the older part of the conversation, giving particular attention to this when it is given.
     Compact(Option<String>),
     /// Go on with the turn the harness stopped in the middle of, which the history already holds as far as it got.
@@ -655,7 +655,7 @@ impl Turn {
                     &context,
                     &mut self.history,
                     text,
-                    Vec::new(),
+                    Default::default(),
                     events.as_ref(),
                     self.scribe.as_ref(),
                     Some(self.shared.as_ref()),
@@ -964,8 +964,10 @@ mod tests {
         let model = Arc::new(Planner {
             seen: Mutex::new(Vec::new()),
         });
-        let running =
-            tokio::spawn(turn.run_with(model.clone(), Job::Prompt("plan it".into(), Vec::new())));
+        let running = tokio::spawn(turn.run_with(
+            model.clone(),
+            Job::Prompt("plan it".into(), Default::default()),
+        ));
         let ticket = loop {
             match events.recv().await {
                 Some(Event::Ask(asked)) => {
@@ -1072,7 +1074,10 @@ mod tests {
             results: Mutex::new(Vec::new()),
         });
         let Ended::Done(_) = turn
-            .run_with(model.clone(), Job::Prompt("look".into(), Vec::new()))
+            .run_with(
+                model.clone(),
+                Job::Prompt("look".into(), Default::default()),
+            )
             .await
         else {
             panic!("turn failed");
@@ -1157,7 +1162,10 @@ mod tests {
             shared.set_mode(mode);
             let turn = turn_in(&dir, &shared, history);
             let Ended::Done(after) = turn
-                .run_with(model.clone(), Job::Prompt(prompt.into(), Vec::new()))
+                .run_with(
+                    model.clone(),
+                    Job::Prompt(prompt.into(), Default::default()),
+                )
                 .await
             else {
                 panic!("turn failed");
@@ -1225,7 +1233,10 @@ mod tests {
         let mut history = vec![Message::User(told), reply.clone()];
         let turn = turn_in(&dir, &shared, history.clone());
         let Ended::Done(_) = turn
-            .run_with(model.clone(), Job::Prompt("second".into(), Vec::new()))
+            .run_with(
+                model.clone(),
+                Job::Prompt("second".into(), Default::default()),
+            )
             .await
         else {
             panic!("turn failed");
@@ -1241,7 +1252,10 @@ mod tests {
         ]);
         let turn = turn_in(&dir, &shared, history);
         let Ended::Done(_) = turn
-            .run_with(model.clone(), Job::Prompt("third".into(), Vec::new()))
+            .run_with(
+                model.clone(),
+                Job::Prompt("third".into(), Default::default()),
+            )
             .await
         else {
             panic!("turn failed");
@@ -1315,7 +1329,7 @@ mod tests {
         let mut turn = turn_in(&dir, &shared, Vec::new());
         turn.base = base.clone();
         let Ended::Done(mut history) = turn
-            .run_with(model.clone(), Job::Prompt("go".into(), Vec::new()))
+            .run_with(model.clone(), Job::Prompt("go".into(), Default::default()))
             .await
         else {
             panic!("turn failed");
@@ -1331,7 +1345,10 @@ mod tests {
         let mut turn = turn_in(&dir, &shared, history);
         turn.base = base;
         let Ended::Done(_) = turn
-            .run_with(model_after.clone(), Job::Prompt("again".into(), Vec::new()))
+            .run_with(
+                model_after.clone(),
+                Job::Prompt("again".into(), Default::default()),
+            )
             .await
         else {
             panic!("turn failed");
@@ -1456,7 +1473,7 @@ mod tests {
             let Ended::Done(_) = turn
                 .run_with(
                     model.clone(),
-                    Job::Prompt("delete f.txt".into(), Vec::new()),
+                    Job::Prompt("delete f.txt".into(), Default::default()),
                 )
                 .await
             else {
@@ -1525,7 +1542,10 @@ mod tests {
             },
         )));
         let Ended::Unanswered(reason, _) = turn
-            .run_with(Arc::new(Limited), Job::Prompt("hello".into(), Vec::new()))
+            .run_with(
+                Arc::new(Limited),
+                Job::Prompt("hello".into(), Default::default()),
+            )
             .await
         else {
             panic!("the turn did not fail");
@@ -1585,7 +1605,7 @@ mod tests {
         let Ended::Failed(reason) = turn
             .run_with(
                 model.clone(),
-                Job::Prompt("my secret is 42".into(), Vec::new()),
+                Job::Prompt("my secret is 42".into(), Default::default()),
             )
             .await
         else {
@@ -1596,7 +1616,10 @@ mod tests {
         let mut turn = turn_in(&dir, &shared, Vec::new());
         turn.hooks = Some(engine("echo 'the build is red'"));
         let Ended::Done(_) = turn
-            .run_with(model.clone(), Job::Prompt("hello".into(), Vec::new()))
+            .run_with(
+                model.clone(),
+                Job::Prompt("hello".into(), Default::default()),
+            )
             .await
         else {
             panic!("turn failed");
@@ -1655,10 +1678,10 @@ mod tests {
             reply,
         ];
         let jobs = [
-            Job::Prompt("one".into(), Vec::new()),
-            Job::Prompt("two".into(), Vec::new()),
+            Job::Prompt("one".into(), Default::default()),
+            Job::Prompt("two".into(), Default::default()),
             Job::Compact(None),
-            Job::Prompt("three".into(), Vec::new()),
+            Job::Prompt("three".into(), Default::default()),
         ];
         for job in jobs {
             let turn = turn_in(&dir, &shared, history);
@@ -1784,8 +1807,10 @@ mod tests {
         let model = Arc::new(FreshPlanner {
             seen: Mutex::new(Vec::new()),
         });
-        let running =
-            tokio::spawn(turn.run_with(model.clone(), Job::Prompt("plan it".into(), Vec::new())));
+        let running = tokio::spawn(turn.run_with(
+            model.clone(),
+            Job::Prompt("plan it".into(), Default::default()),
+        ));
         let ticket = loop {
             match events.recv().await {
                 Some(Event::Ask(asked)) => break asked.ticket,
@@ -1881,7 +1906,7 @@ mod tests {
                 id: "p".into(),
                 effort: Some(Effort::High),
             }),
-            Job::Prompt("plan it".into(), Vec::new()),
+            Job::Prompt("plan it".into(), Default::default()),
         ));
         let ticket = loop {
             match events.recv().await {
@@ -1982,7 +2007,10 @@ mod tests {
                 main: Mutex::new(0),
             });
             let Ended::Done(_) = turn
-                .run_with(model.clone(), Job::Prompt("carry on".into(), Vec::new()))
+                .run_with(
+                    model.clone(),
+                    Job::Prompt("carry on".into(), Default::default()),
+                )
                 .await
             else {
                 panic!("turn failed");
@@ -2051,7 +2079,7 @@ mod tests {
             },
         });
         let Ended::Done(_) = turn
-            .run_with(model, Job::Prompt("go".into(), Vec::new()))
+            .run_with(model, Job::Prompt("go".into(), Default::default()))
             .await
         else {
             panic!("turn failed");
@@ -2246,7 +2274,7 @@ mod tests {
             }
             self.shared.queue.push(
                 "and the second".into(),
-                Vec::new(),
+                Default::default(),
                 Some("t2".into()),
                 "and the second".into(),
                 vec!["b.txt".into()],
@@ -2307,7 +2335,10 @@ mod tests {
             last: Mutex::new(Vec::new()),
         });
         let Ended::Done(history) = turn
-            .run_with(model.clone(), Job::Prompt("read f".into(), Vec::new()))
+            .run_with(
+                model.clone(),
+                Job::Prompt("read f".into(), Default::default()),
+            )
             .await
         else {
             panic!("turn failed");
@@ -2390,7 +2421,7 @@ mod tests {
             step: Mutex::new(0),
         });
         let Ended::Done(history) = turn
-            .run_with(model, Job::Prompt("edit".into(), Vec::new()))
+            .run_with(model, Job::Prompt("edit".into(), Default::default()))
             .await
         else {
             panic!("turn failed");
@@ -2492,7 +2523,10 @@ mod tests {
         for prompt in ["how do I run the integration tests", "next"] {
             let turn = turn_in(&dir, &shared, history);
             let Ended::Done(after) = turn
-                .run_with(model.clone(), Job::Prompt(prompt.into(), Vec::new()))
+                .run_with(
+                    model.clone(),
+                    Job::Prompt(prompt.into(), Default::default()),
+                )
                 .await
             else {
                 panic!("turn failed");
@@ -2547,7 +2581,7 @@ mod tests {
             let model = model.clone();
             async move {
                 match turn
-                    .run_with(model, Job::Prompt(prompt.into(), Vec::new()))
+                    .run_with(model, Job::Prompt(prompt.into(), Default::default()))
                     .await
                 {
                     Ended::Done(after) => after,

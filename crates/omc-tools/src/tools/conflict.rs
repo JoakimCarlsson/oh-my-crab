@@ -256,9 +256,17 @@ pub(crate) fn scan_file(path: &Path) -> (Vec<Conflict>, String) {
         return (Vec::new(), String::new());
     }
     match String::from_utf8(bytes) {
-        Ok(text) if text.contains(OURS) => (scan(&text), text),
-        _ => (Vec::new(), String::new()),
+        Ok(text) => scan_text(text),
+        Err(_) => (Vec::new(), String::new()),
     }
+}
+
+/// The conflict blocks of `text`, with the text, or nothing when it holds none or is larger than [`MAX_SCAN_BYTES`].
+pub(crate) fn scan_text(text: String) -> (Vec<Conflict>, String) {
+    if text.len() as u64 > MAX_SCAN_BYTES || !text.contains(OURS) {
+        return (Vec::new(), String::new());
+    }
+    (scan(&text), text)
 }
 
 /// Whether the numbered lines `shown`, as `read` prints them, include a

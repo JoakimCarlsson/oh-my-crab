@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use omc_auth::Auth;
+use omc_auth::{Auth, LoginPrompt};
 use omc_providers::Provider;
 use omc_wire::{KeySource, Limits, ProviderInfo, SignIn};
 
@@ -113,6 +113,32 @@ pub fn save_key(id: &str, key: Option<&str>, home: Option<PathBuf>) -> Result<()
 pub fn sign_out(id: &str, home: Option<PathBuf>) -> Result<(), String> {
     Provider::from_id(id).ok_or_else(|| format!("no provider is called {id}"))?;
     omc_auth::save_key(id, None, home).map_err(|error| error.to_string())
+}
+
+/// Signs in to the provider `id` with the logins kept in `home`, or in the harness's own folder when there is none, and returns once the login is kept: `notify` is told what the reader has to do, open an address or open a page and enter a code, and the sign-in waits for them to. A provider that signs in with a key reads it from the environment; one saved with [`save_key`] is not looked for here. This is what [`Command::Login`](omc_wire::Command::Login) runs.
+///
+/// # Errors
+///
+/// Fails with the reason when the provider is unknown, takes no sign-in, the flow fails or is refused, or the login cannot be kept.
+pub async fn login(
+    id: &str,
+    home: Option<PathBuf>,
+    notify: impl Fn(LoginPrompt),
+) -> Result<(), String> {
+    let provider = Provider::from_id(id).ok_or_else(|| format!("no provider is called {id}"))?;
+    omc_auth::with_home(home, omc_providers::login(provider, notify))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// The ids of the providers a conversation could use with the logins kept in `home`, or in the harness's own folder when there is none: those signed in to an account and those with an API key, saved or in the environment, in the order of [`providers`].
+pub fn signed_in_providers(home: Option<PathBuf>) -> Vec<String> {
+    Provider::all()
+        .into_iter()
+        .map(|provider| provider.def().id)
+        .filter(|id| signed_in(id, home.clone()) || key_source(id, home.clone()).is_some())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The ids of the providers whose subscription allowance [`limits`] can read, in the order of [`providers`].

@@ -778,3 +778,27 @@ async fn an_approved_plan_survives_a_compaction() {
         "{summary}"
     );
 }
+
+/// Audio counts toward the context by its size, a token for each thousand bytes, and shows in the summarizer's transcript as attached clips.
+#[test]
+fn audio_counts_toward_the_context_and_is_named_in_the_transcript() {
+    let clip = |bytes: usize| omc_providers::Audio {
+        media_type: "audio/wav".into(),
+        data: "A".repeat(bytes / 3 * 4),
+        path: "/a/one.wav".into(),
+    };
+    assert_eq!(
+        crate::compaction::estimate(&Message::Audio(vec![clip(30_000)])),
+        30
+    );
+    assert_eq!(
+        crate::compaction::estimate(&Message::Audio(vec![clip(3)])),
+        1
+    );
+    let history = vec![
+        Message::User("hi".into()),
+        Message::Audio(vec![clip(3), clip(3)]),
+    ];
+    let text = crate::compaction::transcript(&history, &[0, 1]);
+    assert!(text.contains("[User attached 2 audio clip(s)]"), "{text}");
+}
