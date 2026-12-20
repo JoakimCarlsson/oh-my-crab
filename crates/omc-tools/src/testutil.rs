@@ -220,7 +220,8 @@ impl crate::FileService for FakeFiles {
     }
 }
 
-/// A client that runs one terminal and records what it is asked.
+/// A client that runs one terminal and records what it is asked; the tests that run commands through it are Unix's.
+#[cfg(unix)]
 #[derive(Debug, Default)]
 pub struct FakeTerminals {
     /// How its command ends; nothing when it runs until it is killed.
@@ -235,6 +236,7 @@ pub struct FakeTerminals {
     pub asks: std::sync::Mutex<Vec<omc_wire::TerminalAsk>>,
 }
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl crate::TerminalService for FakeTerminals {
     /// Records `ask` and answers it as scripted; a wait for a command that does not end never returns.

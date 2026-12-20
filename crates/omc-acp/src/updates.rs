@@ -441,13 +441,14 @@ mod tests {
             ..serde_json::from_value(json!({ "id": "e1", "title": "edit", "kind": "Edit" }))
                 .unwrap()
         });
+        let path = PathBuf::from("/w").join("src/a.rs");
         assert_eq!(
             translator.updates(&event),
             vec![json!({
                 "sessionUpdate": "tool_call", "toolCallId": "e1", "title": "edit", "kind": "edit",
                 "status": "completed",
-                "content": [{"type":"diff","path":"/w/src/a.rs","oldText":null,"newText":"x"}],
-                "locations": [{"path": "/w/src/a.rs"}]
+                "content": [{"type":"diff","path":path,"oldText":null,"newText":"x"}],
+                "locations": [{"path": path}]
             })]
         );
     }

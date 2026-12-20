@@ -4413,8 +4413,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let directory = directory.canonicalize().unwrap();
-        let mut opening =
-            serde_json::json!({"directory": directory, "provider": "claude", "yolo": true});
+        let mut opening = serde_json::json!({"directory": directory, "provider": "ollama", "model": "none", "yolo": true});
         opening
             .as_object_mut()
             .unwrap()
