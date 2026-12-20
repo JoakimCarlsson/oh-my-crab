@@ -175,6 +175,8 @@ fn opening(exec: &Exec, folder: PathBuf) -> Opening {
         exhibits: false,
         files: false,
         terminals: false,
+        additional_directories: Vec::new(),
+        system_prompt: None,
     }
 }
 

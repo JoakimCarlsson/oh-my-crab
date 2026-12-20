@@ -340,6 +340,79 @@ fn pairs(value: Option<&Value>) -> Result<Vec<(String, String)>, RpcError> {
         .ok_or_else(|| RpcError::invalid_params("env and headers are arrays of name and value"))
 }
 
+/// The additional workspace roots of a session setup request: the absolute paths in its `additionalDirectories`, none when it has none.
+///
+/// # Errors
+///
+/// Fails with invalid parameters when the value is not an array of strings, a path is not absolute, or names a folder that does not exist, which crab cannot give the agent.
+pub(super) fn additional_directories(value: Option<&Value>) -> Result<Vec<PathBuf>, RpcError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let paths = value
+        .as_array()
+        .and_then(|items| items.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| RpcError::invalid_params("additionalDirectories is an array of paths"))?;
+    paths
+        .into_iter()
+        .map(|path| {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(RpcError::invalid_params(format!(
+                    "{} is not an absolute path",
+                    path.display()
+                )));
+            }
+            if !path.is_dir() {
+                return Err(RpcError::invalid_params(format!(
+                    "{} is not a folder that exists",
+                    path.display()
+                )));
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
+/// The system prompt of a session setup request as the text to append to crab's own: the text blocks of its `content` joined by a blank line.
+///
+/// # Errors
+///
+/// Fails with invalid parameters when the value is not an object with a `mode` and a non-empty `content`, the mode is not `append`, which is the only one crab supports (`override` would replace crab's own instructions, which the agent's tools and rules depend on), a block is not text, or the text is blank.
+pub(super) fn system_prompt(value: Option<&Value>) -> Result<Option<String>, RpcError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    match value.get("mode").and_then(Value::as_str) {
+        Some("append") => {}
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "crab supports the system prompt mode append, not {other}"
+            )));
+        }
+        None => return Err(RpcError::invalid_params("a system prompt needs a mode")),
+    }
+    let blocks = value
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| !blocks.is_empty())
+        .ok_or_else(|| RpcError::invalid_params("a system prompt needs content blocks"))?;
+    let mut parts = Vec::new();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("text") {
+            return Err(RpcError::invalid_params(
+                "a system prompt takes text blocks only",
+            ));
+        }
+        parts.push(field(block, "text")?);
+    }
+    let text = parts.join("\n\n");
+    if text.trim().is_empty() {
+        return Err(RpcError::invalid_params("the system prompt is blank"));
+    }
+    Ok(Some(text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +584,59 @@ mod tests {
         assert!(tool_servers(&[json!({"type":"nope","name":"o","url":"https://e.com"})]).is_err());
         assert!(tool_servers(&[json!({"name":"fs"})]).is_err());
         assert!(tool_servers(&[json!({"name":"fs","command":"x","env":[1]})]).is_err());
+    }
+
+    /// Additional directories are absolute paths of folders that exist; anything else is refused as bad parameters, and none is none.
+    #[test]
+    fn additional_directories_are_checked() {
+        let folder = scratch("directories");
+        std::fs::create_dir_all(&folder).unwrap();
+        let given = json!([folder]);
+        assert_eq!(
+            additional_directories(Some(&given)).unwrap(),
+            vec![folder.clone()]
+        );
+        assert!(additional_directories(None).unwrap().is_empty());
+        assert!(
+            additional_directories(Some(&Value::Null))
+                .unwrap()
+                .is_empty()
+        );
+        for bad in [
+            json!("/tmp"),
+            json!([3]),
+            json!(["relative/path"]),
+            json!([folder.join("missing")]),
+        ] {
+            let error = additional_directories(Some(&bad)).unwrap_err();
+            assert_eq!(error.code, super::super::rpc::INVALID_PARAMS, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A system prompt is its text blocks joined, in append mode only, and is refused when it has another mode, no mode, no blocks, a block that is not text or only blank text.
+    #[test]
+    fn system_prompts_are_appended_text() {
+        let text = |text: &str| json!({"type":"text","text":text});
+        let given = json!({"mode":"append","content":[text("Be brief."), text("Say hi.")]});
+        assert_eq!(
+            system_prompt(Some(&given)).unwrap().as_deref(),
+            Some("Be brief.\n\nSay hi.")
+        );
+        assert_eq!(system_prompt(None).unwrap(), None);
+        assert_eq!(system_prompt(Some(&Value::Null)).unwrap(), None);
+        for bad in [
+            json!({"mode":"override","content":[text("x")]}),
+            json!({"mode":"_mine","content":[text("x")]}),
+            json!({"content":[text("x")]}),
+            json!({"mode":"append","content":[]}),
+            json!({"mode":"append"}),
+            json!({"mode":"append","content":[{"type":"image","data":"","mimeType":"image/png"}]}),
+            json!({"mode":"append","content":[text("  ")]}),
+            json!("Be brief."),
+        ] {
+            let error = system_prompt(Some(&bad)).unwrap_err();
+            assert_eq!(error.code, super::super::rpc::INVALID_PARAMS, "{bad}");
+        }
     }
 }

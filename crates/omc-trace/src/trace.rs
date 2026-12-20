@@ -101,6 +101,10 @@ struct Open {
 struct Inner {
     /// The file spans go to, while the conversation is saved.
     path: Option<PathBuf>,
+    /// The saved history the spans belong to. A history that does not exist yet is waited for, since a conversation creates its file when it first saves; once it has been seen and is gone, it was deleted, and its spans are no longer written, so that a conversation deleted while something of it still runs does not get its trace file back.
+    history: Option<PathBuf>,
+    /// Whether the history file has been seen to exist since it was attached.
+    existed: bool,
     /// The turn under way, when there is one.
     turn: Option<Open>,
     /// The id of the turn begun last, which a retry asks to run again.
@@ -124,7 +128,10 @@ impl Trace {
     /// Writes the spans that end from now on to the file beside the saved history `history`, or
     /// to nowhere when there is none.
     pub fn attach(&self, history: Option<&Path>) {
-        self.lock().path = history.map(spans_path);
+        let mut inner = self.lock();
+        inner.path = history.map(spans_path);
+        inner.history = history.map(Path::to_path_buf);
+        inner.existed = false;
     }
 
     /// Whether spans are written anywhere.
@@ -198,7 +205,7 @@ impl Trace {
             status_message: failed,
             attributes: open.attributes,
         };
-        write(inner.path.as_deref(), &span);
+        write(&mut inner, &span);
     }
 
     /// Writes a span named `name` that started at `start` and ends now, in the turn under way, or
@@ -238,7 +245,7 @@ impl Trace {
             status_message: error.map(|(_, message)| message.to_owned()),
             attributes,
         };
-        write(inner.path.as_deref(), &span);
+        write(&mut inner, &span);
     }
 
     /// Writes that the reader did `what` to the turn `turn` after it ended, such as `restored`,
@@ -279,7 +286,7 @@ impl Trace {
             status_message: None,
             attributes,
         };
-        write(self.lock().path.as_deref(), &span);
+        write(&mut self.lock(), &span);
     }
 
     /// Writes that the reader did `what` to the turn begun last, as [`Self::outcome`] does; nothing
@@ -301,10 +308,15 @@ impl Trace {
 
 /// Adds `span` as a line of the file at `path`, when there is one; a span that cannot be written
 /// is dropped, since a trace never stops the conversation it records.
-fn write(path: Option<&Path>, span: &Span) {
-    let Some(path) = path else {
+fn write(inner: &mut Inner, span: &Span) {
+    let (Some(path), Some(history)) = (inner.path.as_deref(), inner.history.as_deref()) else {
         return;
     };
+    if history.exists() {
+        inner.existed = true;
+    } else if inner.existed {
+        return;
+    }
     let Ok(line) = serde_json::to_string(span) else {
         return;
     };
@@ -354,6 +366,7 @@ mod tests {
     fn keeps_what_corrected_a_turn() {
         let root = folder("corrected");
         let trace = Trace::new();
+        std::fs::write(root.join("c.jsonl"), "").unwrap();
         trace.attach(Some(&root.join("c.jsonl")));
         trace.begin_turn("t-1", "change the test", Map::new());
         trace.end_turn(Ending::Done);
@@ -406,5 +419,38 @@ mod tests {
         assert_eq!(turn.status_message.as_deref(), Some("overloaded"));
         assert_eq!(outcome.text("crab.outcome"), Some("undone"));
         assert!(outcome.parent_span_id.is_none());
+    }
+
+    /// A span that ends after the history it belongs to was deleted is not written, so the trace file of a deleted conversation does not come back.
+    #[test]
+    fn a_deleted_history_gets_no_spans_back() {
+        let root = folder("deleted");
+        let history = root.join("d.jsonl");
+        std::fs::write(&history, "").unwrap();
+        let trace = Trace::new();
+        trace.attach(Some(&history));
+        trace.record("chat x", now_nanos(), Map::new(), None);
+        assert!(spans_path(&history).exists());
+        std::fs::remove_file(&history).unwrap();
+        std::fs::remove_file(spans_path(&history)).unwrap();
+        trace.record("chat y", now_nanos(), Map::new(), None);
+        trace.begin_turn("t-1", "hi", Map::new());
+        trace.end_turn(Ending::Done);
+        trace.outcome("t-1", "undone");
+        assert!(!spans_path(&history).exists());
+    }
+
+    /// A trace attached to a history that does not exist yet writes its spans, and stops only once the history has existed and is gone.
+    #[test]
+    fn spans_of_a_history_not_created_yet_are_written() {
+        let root = folder("not-yet");
+        let history = root.join("n.jsonl");
+        let trace = Trace::new();
+        trace.attach(Some(&history));
+        trace.record("chat early", now_nanos(), Map::new(), None);
+        assert_eq!(read(&spans_path(&history)).len(), 1);
+        std::fs::write(&history, "").unwrap();
+        trace.record("chat later", now_nanos(), Map::new(), None);
+        assert_eq!(read(&spans_path(&history)).len(), 2);
     }
 }

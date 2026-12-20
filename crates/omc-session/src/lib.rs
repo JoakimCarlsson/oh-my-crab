@@ -49,13 +49,15 @@ pub use languages::{lsp_daemon, share_language_servers};
 pub use limits::render as render_limits;
 pub use listing::tools;
 pub use memory::memory;
+pub use omc_auth::LoginPrompt;
 pub use omc_providers::{find_models, remove_server, save_server, servers};
 pub use permissions::{
     FILE_VARIABLE as PERMISSIONS_FILE_VARIABLE, add_permission, permissions, remove_permission,
 };
 pub use providers::{
-    account, key_source, limits, limits_providers, providers, save_key, sign_out, signed_in,
+    account, key_source, limits, limits_providers, login, providers, save_key, sign_out, signed_in,
+    signed_in_providers,
 };
 pub use serve::serve;
 pub use session::{Options, run, run_with};
-pub use session::{conversations, delete, fork, history, import, rename};
+pub use session::{conversations, delete, fork, fork_into, history, import, options, rename};

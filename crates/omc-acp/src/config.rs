@@ -218,6 +218,57 @@ pub(super) fn resolve<'a>(
     }
 }
 
+/// One initial value a client passes for a config option when it sets a session up.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Initial {
+    /// The id of the option.
+    pub(super) id: String,
+    /// The value, a pick or a switch.
+    pub(super) value: Requested,
+}
+
+/// The initial config option values in the `configOptions` of a session setup request, in order.
+///
+/// # Errors
+///
+/// Fails with invalid parameters, as the protocol says, when an entry is not an object with a `configId`, has a value that does not match its `type` (a boolean for `boolean`, a string for any other), or names the same option as an earlier one. An entry that names an option crab does not have, or a value it does not allow, is not an error here: it is ignored when it is applied.
+pub(super) fn initial_options(entries: &[Value]) -> Result<Vec<Initial>, RpcError> {
+    let mut initial: Vec<Initial> = Vec::new();
+    for entry in entries {
+        let id = entry
+            .get("configId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_params("a config option needs a configId"))?;
+        let value = match (
+            entry.get("type").and_then(Value::as_str),
+            entry.get("value"),
+        ) {
+            (Some("boolean"), Some(Value::Bool(on))) => Requested::Flag(*on),
+            (Some("boolean"), _) => {
+                return Err(RpcError::invalid_params(format!(
+                    "the value of {id} must be a boolean"
+                )));
+            }
+            (_, Some(Value::String(pick))) => Requested::Text(pick.clone()),
+            _ => {
+                return Err(RpcError::invalid_params(format!(
+                    "the value of {id} must be a string"
+                )));
+            }
+        };
+        if initial.iter().any(|seen| seen.id == id) {
+            return Err(RpcError::invalid_params(format!(
+                "{id} is given more than once"
+            )));
+        }
+        initial.push(Initial {
+            id: id.to_owned(),
+            value,
+        });
+    }
+    Ok(initial)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +447,50 @@ mod tests {
         );
         let model = Target::Id("model".to_owned());
         assert!(resolve(&all, &model, &Requested::Flag(true), true).is_err());
+    }
+
+    /// Initial values are read in order as picks or booleans, and an entry that does not match its type, has no id or repeats an id is refused as bad parameters; unknown options and values are left for applying to ignore.
+    #[test]
+    fn initial_values_are_read_and_checked() {
+        let read = initial_options(&[
+            json!({"configId":"model","value":"m2"}),
+            json!({"configId":"memory","type":"boolean","value":false}),
+            json!({"configId":"nope","value":"x"}),
+        ])
+        .unwrap();
+        assert_eq!(
+            read,
+            vec![
+                Initial {
+                    id: "model".to_owned(),
+                    value: Requested::Text("m2".to_owned())
+                },
+                Initial {
+                    id: "memory".to_owned(),
+                    value: Requested::Flag(false)
+                },
+                Initial {
+                    id: "nope".to_owned(),
+                    value: Requested::Text("x".to_owned())
+                },
+            ]
+        );
+        assert!(initial_options(&[]).unwrap().is_empty());
+        for bad in [
+            json!({"value":"x"}),
+            json!({"configId":3,"value":"x"}),
+            json!({"configId":"a"}),
+            json!({"configId":"a","value":true}),
+            json!({"configId":"a","type":"boolean","value":"on"}),
+            json!("model"),
+        ] {
+            let error = initial_options(std::slice::from_ref(&bad)).unwrap_err();
+            assert_eq!(error.code, super::super::rpc::INVALID_PARAMS, "{bad}");
+        }
+        let twice = [
+            json!({"configId":"a","value":"x"}),
+            json!({"configId":"a","value":"y"}),
+        ];
+        assert!(initial_options(&twice).is_err());
     }
 }

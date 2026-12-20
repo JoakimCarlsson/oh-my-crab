@@ -8,6 +8,8 @@ crab lsp-daemon                 run the language server daemon the user's conver
 crab tools                      print the tools the agent can have, as a JSON list
 crab providers                  print the providers, as a JSON list of id, name and sign-in
 crab account <p> [folder]       print who provider <p> is signed in as, or nothing
+crab login <p> [--folder <home>]   sign in to provider <p> from the shell: print and open the page (or the page and code), or read an API key from standard input
+crab logout <p> [--folder <home>]  forget the login or saved key of provider <p>
 crab limits [p] [--json]        print how much of its subscription allowance each signed-in provider has used
 crab history <id> [folder]      print a saved conversation: title, settings, turns and branches
 crab conversations [folder] [--directory <d>]  list the saved conversations, newest first, as JSON: id, title, working folder, last change, turns, whether open
@@ -78,6 +80,17 @@ one prints it as an error.
   from `auth.json` in `folder` or in crab's config folder
 (`~/.config/oh-my-crab/` on Linux), and prints
   nothing when there is none.
+- **`login`** signs in to a provider and waits until the login is kept. A
+  provider that signs in in a browser prints the page to open and tries to open
+  it with the system's opener (`xdg-open`, or `open` on macOS), saying whether
+  it did; one that signs in with a code prints the page and the code to enter
+  there. A provider that takes an API key reads it from standard input, one
+  line, not echoed when standard input is a terminal, and keeps it. It then
+  prints who is signed in and exits 0; a failure, or a provider that needs no
+  sign-in, prints the reason and exits non-zero. `--folder` keeps the login in
+  another folder, as `account` reads it. `crab providers` says how each
+  provider signs in.
+- **`logout`** forgets what is kept for a provider, a login or a saved key.
 - **`history`** prints the conversation saved under `id`, in the history
   `folder` or the default one, as the events a live conversation would have
   sent, with the branch those turns are of and every branch of the

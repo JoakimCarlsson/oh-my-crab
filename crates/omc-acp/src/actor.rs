@@ -71,6 +71,13 @@ pub(super) enum Control {
     },
     /// Ends the session.
     Close,
+    /// Names the conversation `title`, which is already in its stored form, and answers `done` with the name it has once crab reports it.
+    Rename {
+        /// The new name.
+        title: String,
+        /// Where the stored name, or the failure, is reported.
+        done: oneshot::Sender<Result<String, RpcError>>,
+    },
 }
 
 /// A turn that was started and has not ended.
@@ -140,6 +147,12 @@ pub(super) struct Actor {
     changing: Option<oneshot::Sender<Changed>>,
     /// The folder the images of prompts are kept in, which is removed when the session ends.
     pictures: Option<PathBuf>,
+    /// The conversation's name, when it has one.
+    title: Option<String>,
+    /// Where the outcome of a rename that was asked for goes once crab reports the name.
+    renaming: Option<oneshot::Sender<Result<String, RpcError>>>,
+    /// What the harness reported while the session was being set up, taken before anything else.
+    backlog: Vec<Event>,
     /// The client's files and terminals, which crab's requests for them are put to.
     served: Arc<Served<Connection>>,
     /// The requests of crab for the client's files and terminals that are being served.
@@ -154,6 +167,10 @@ pub(super) struct Setup {
     pub(super) settings: Vec<Setting>,
     /// Where the images of the session's prompts are kept; nothing when the user has no cache folder.
     pub(super) pictures: Option<PathBuf>,
+    /// The conversation's name, when it has one.
+    pub(super) title: Option<String>,
+    /// What the harness reported while the session was being set up, which is taken first.
+    pub(super) backlog: Vec<Event>,
 }
 
 impl Actor {
@@ -178,6 +195,9 @@ impl Actor {
             settings: setup.settings,
             changing: None,
             pictures: setup.pictures,
+            title: setup.title,
+            renaming: None,
+            backlog: setup.backlog,
             served,
             requests: JoinSet::new(),
         }
@@ -190,6 +210,9 @@ impl Actor {
         mut requests: UnboundedReceiver<Control>,
         session: JoinHandle<()>,
     ) {
+        for event in std::mem::take(&mut self.backlog) {
+            self.event(event);
+        }
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -239,6 +262,12 @@ impl Actor {
     pub(super) fn event(&mut self, event: Event) {
         for update in self.translator.updates(&event) {
             self.update(update);
+        }
+        if let Event::Titled(title) = &event {
+            self.title = Some(title.clone());
+            if let Some(done) = self.renaming.take() {
+                let _ = done.send(Ok(title.clone()));
+            }
         }
         if let Event::Settings(settings) = &event {
             self.settings_changed(settings.clone());
@@ -392,6 +421,7 @@ impl Actor {
                 done,
             } => self.configure(&target, value, done),
             Control::Announce(slashes) => self.update(commands_update(&slashes)),
+            Control::Rename { title, done } => self.rename(title, done),
             Control::Asked { ticket, answer } => {
                 if let Some(permission) = self.asks.remove(&ticket) {
                     self.command(choose(&permission, &answer));
@@ -426,6 +456,16 @@ impl Actor {
             turn: Some(fresh_id("turn")),
             context: None,
         });
+    }
+
+    /// Names the conversation `title`: answered at once when it has that name already, which crab would not report again, and otherwise asked of crab, which answers `done` with the name when it reports it.
+    fn rename(&mut self, title: String, done: oneshot::Sender<Result<String, RpcError>>) {
+        if self.title.as_deref() == Some(title.as_str()) {
+            let _ = done.send(Ok(title));
+            return;
+        }
+        self.renaming = Some(done);
+        self.command(Command::Rename { title });
     }
 
     /// Gives the setting `target` names the value `value`: refused when it is not one of the setting's picks, answered at once when the setting has it already, and otherwise asked of crab, which answers `done` when it reports the settings changed.
@@ -559,6 +599,8 @@ mod tests {
                 cwd: PathBuf::from("/w"),
                 settings,
                 pictures: None,
+                title: None,
+                backlog: Vec::new(),
             },
         );
         (actor, received)
@@ -629,5 +671,32 @@ mod tests {
         assert!(actor.forms.is_empty());
         let ended = actor.requests.join_next().await.unwrap();
         assert!(ended.unwrap_err().is_cancelled());
+    }
+
+    /// A rename is asked of crab and answered with the name it reports; a name the conversation has already is answered at once, since crab reports nothing then.
+    #[test]
+    fn a_rename_is_answered_when_crab_reports_the_name() {
+        let (mut actor, mut received) = session();
+        let rename = |actor: &mut Actor, title: &str| {
+            let (done, outcome) = oneshot::channel();
+            actor.control(Control::Rename {
+                title: title.to_owned(),
+                done,
+            });
+            outcome
+        };
+        let mut pending = rename(&mut actor, "Fix it");
+        assert!(pending.try_recv().is_err());
+        assert_eq!(
+            received.try_recv().unwrap(),
+            Command::Rename {
+                title: "Fix it".to_owned()
+            }
+        );
+        actor.event(Event::Titled("Fix it".to_owned()));
+        assert_eq!(pending.try_recv().unwrap().unwrap(), "Fix it");
+        let mut again = rename(&mut actor, "Fix it");
+        assert_eq!(again.try_recv().unwrap().unwrap(), "Fix it");
+        assert!(received.try_recv().is_err());
     }
 }

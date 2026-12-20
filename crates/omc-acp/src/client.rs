@@ -26,6 +26,10 @@ pub(super) struct Capabilities {
     pub(super) boolean: bool,
     /// Whether it takes forms from the agent, which it says by having `elicitation.form`.
     pub(super) form: bool,
+    /// Whether it can run the agent in a terminal to sign in, which it says by `auth.terminal`.
+    pub(super) auth_terminal: bool,
+    /// Whether it takes elicitations that send the reader to a URL, which it says by having `elicitation.url`.
+    pub(super) url: bool,
 }
 
 impl Capabilities {
@@ -46,6 +50,8 @@ impl Capabilities {
             boolean: at(&["session", "configOptions", "boolean"])
                 .is_some_and(|value| !value.is_null()),
             form: at(&["elicitation", "form"]).is_some_and(|value| !value.is_null()),
+            auth_terminal: flag(&["auth", "terminal"]),
+            url: at(&["elicitation", "url"]).is_some_and(|value| !value.is_null()),
         }
     }
 
@@ -309,6 +315,8 @@ mod tests {
         terminal: true,
         boolean: false,
         form: false,
+        auth_terminal: false,
+        url: false,
     };
 
     /// What a scripted client says to every file and terminal request.
@@ -343,7 +351,9 @@ mod tests {
                 write: false,
                 terminal: true,
                 boolean: true,
-                form: false
+                form: false,
+                auth_terminal: false,
+                url: false
             }
         );
         assert!(said.files());
@@ -357,6 +367,14 @@ mod tests {
         let none = json!({"clientCapabilities":{"elicitation":{"form":null,"url":{}}}});
         assert!(!Capabilities::of(&none).form);
         assert!(!Capabilities::of(&json!({"clientCapabilities":{"elicitation":{}}})).form);
+        let auth =
+            json!({"clientCapabilities":{"auth":{"terminal":true},"elicitation":{"url":{}}}});
+        assert!(Capabilities::of(&auth).auth_terminal);
+        assert!(Capabilities::of(&auth).url);
+        assert!(
+            !Capabilities::of(&json!({"clientCapabilities":{"auth":{"terminal":false}}}))
+                .auth_terminal
+        );
     }
 
     /// A read is asked of the client with the path and the lines wanted, and its text comes back as the text; an error comes back as a failure, which makes crab read the disk.
@@ -417,6 +435,8 @@ mod tests {
             terminal: false,
             boolean: false,
             form: false,
+            auth_terminal: false,
+            url: false,
         };
         let (served_writes, fake) = served(writes_only, scripted);
         let read = FileAsk::Read {
@@ -436,6 +456,8 @@ mod tests {
             terminal: false,
             boolean: false,
             form: false,
+            auth_terminal: false,
+            url: false,
         };
         let (served_reads, fake) = served(reads_only, scripted);
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/tests/omc-acp-fs");

@@ -13,10 +13,13 @@ crab acp [--provider <id>] [--model <id>] [--yolo]
 ```
 
 - **`--provider <id>`** opens every session with that provider, one of the ids
-  `crab providers` lists. Without it crab's default provider is used, as for
-  `crab exec`. The provider signs in as for `serve`: a key in the environment,
-  or a login made with crab's own means (see
-  [getting started](getting-started.md#sign-in-to-a-provider)).
+  `crab providers` lists, and offers only its sign-in methods. Without it a
+  session uses the first provider the user is signed in to, and when there is
+  none it fails with -32000, which a client answers by authenticating. The
+  provider signs in as for `serve`: a key in the environment, or a login made
+  with crab's own means (see
+  [getting started](getting-started.md#sign-in-to-a-provider) and
+  [Signing in](#signing-in)).
 - **`--model <id>`** starts sessions with that model; without it the provider's
   default. The client can change it afterwards, see
   [Settings, modes and models](#settings-modes-and-models).
@@ -27,8 +30,10 @@ crab acp [--provider <id>] [--model <id>] [--yolo]
 
 | Method | What crab does |
 | ------ | -------------- |
-| `initialize` | Answers with protocol version 1, its capabilities, `agentInfo` (`crab` and its version) and no `authMethods`. |
-| `authenticate` | Fails: crab offers no authentication methods. Sign in with crab's own means before starting it. |
+| `initialize` | Answers with protocol version 1, its capabilities, `agentInfo` (`crab` and its version) and the `authMethods` its client can use. |
+| `authenticate` | Signs in through the client's reader, for the method crab runs itself; see [Signing in](#signing-in). |
+| `session/options` | Answers the config options a session would start with, without starting one. |
+| `session/set_title` | Names a session, open or saved, and answers with the title stored. |
 | `session/new` | Opens a conversation in `cwd` and answers with a new `sessionId`, `configOptions`, `modes` and `models`. |
 | `session/load` | Opens the saved conversation named `sessionId`, replays it, then answers with `configOptions`, `modes` and `models`. |
 | `session/resume` | Opens the saved conversation named `sessionId` without replaying it, and answers as `session/load` does. |
@@ -53,8 +58,12 @@ notification or response with -32600, and parameters a method cannot use with
 - `loadSession`: true.
 - `promptCapabilities`: `embeddedContext` true, `image` true, `audio` true.
 - `mcpCapabilities`: `http` true, `sse` true.
-- `sessionCapabilities`: `list`, `resume`, `close` and `delete`; see
-  [Saved sessions](#saved-sessions).
+- `sessionCapabilities`: `list`, `resume`, `close`, `delete`, `options`,
+  `title`, `additionalDirectories` and `systemPrompt` (which takes `append`
+  only); see [Saved sessions](#saved-sessions) and the paragraphs after
+  [Sessions](#sessions).
+- `authMethods`, for the client that is connected; see
+  [Signing in](#signing-in).
 
 ### Sessions
 
@@ -86,6 +95,55 @@ After a session is created or loaded, crab sends an `available_commands_update`
 listing the commands and skills the agent offers behind a slash. A prompt that
 starts with `/` is sent to crab as written, so `/compact` works as it does
 elsewhere.
+
+A session can be set up with more than a folder, each as the protocol shapes it
+and each with its capability in `sessionCapabilities`; they and the methods
+after them, and the authentication methods, are in the schema of protocol
+version 1 on agentclientprotocol.com as read on 19 December 2026, none marked
+unstable:
+
+- `additionalDirectories` (`additionalDirectories`): more workspace folders the
+  agent may read and work in beside `cwd`, each an absolute path of a folder
+  that exists, else -32602. Crab does not save them: send them again on
+  `session/load` and `session/resume`, and they are not in `session/list`.
+- `systemPrompt` (`systemPrompt`): `{ "content": [text blocks], "mode":
+  "append" }`, which crab adds to its own instructions for this opening and
+  does not save, so it too is sent again on load and resume. Another `mode`
+  such as `override`, a block that is not text, no blocks or blank text is
+  refused with -32602 before anything opens.
+- `configOptions` (`options`): initial values for config options, `{ configId,
+  value }` entries, with `type` `boolean` for a boolean value. An entry that is
+  not an object with a `configId`, whose value is not a string (or a boolean
+  for `type` `boolean`), or that repeats an id, is refused with -32602 before
+  anything opens; an entry that names no option crab has, or a value the option
+  does not allow, is ignored, as the protocol says, so what the response shows
+  is what the session has. On `session/new` the entries are what the
+  conversation is opened with (the model through the opening's model, the rest
+  as its defaults), each checked against what the conversation would offer
+  with the entries before it; on `session/load` and `session/resume`, where
+  what was chosen in the saved conversation wins over defaults, they are set
+  after it opens, one at a time, before the response.
+
+`session/options` (`options`) answers `configOptions`, and `modes` for clients
+that predate them, that a session would start with, without opening a
+conversation, so nothing runs and nothing is saved. It takes `cwd`, which must
+be absolute, optionally `additionalDirectories`, and optionally a `sessionId`.
+Without one it is what a conversation opened with the provider and model of
+`crab acp`'s flags would offer, from the model catalog crab keeps: a model that
+only the signed-in account has is not among the values, and what a project's
+files say counts only when the project is trusted. With one it is what the saved
+session was last offered, with the choices made in it, which loading it would
+show; a session nothing is saved under is -32002. With no `--provider` and no
+provider signed in it is -32000.
+
+`session/set_title` (`title`) names a session, and answers with the title it
+stored, which is the title with its ends trimmed and runs of white space made
+one space; a title that is empty then is -32602. A session open on the
+connection is renamed through crab, the answer waits for crab to report the
+name, and the `session_info_update` that follows is the one a name the agent
+gives would send; a session that is only saved is renamed in its file; a
+session nothing is saved under is -32002, and one another process has open is
+refused with an error saying so, which crab will not overwrite.
 
 ### Turns
 
@@ -350,17 +408,59 @@ terminal's report included.
 
 A client that does not say it has terminals gets crab's own shell, as before.
 
+### Signing in
+
+Crab signs in to a provider with a login it keeps in its own folder (see
+[getting started](getting-started.md#sign-in-to-a-provider)). A session that
+finds no login fails with -32000 (`auth_required`), and so does one opened
+without `--provider` when the user is signed in to no provider; with no
+`--provider`, a session uses the first provider the user is signed in to, in
+the order of `crab providers`.
+
+`initialize` lists the ways to sign in in `authMethods`, for the provider
+`--provider` names, or for every provider that has anything to sign in to, the
+one the user is signed in to first, in the two shapes the protocol has:
+
+- a **terminal** method, `login-<provider>`, for a client that says
+  `clientCapabilities.auth.terminal`: its `args` are `login` and the provider,
+  which the client appends to the command it started crab with, so that
+  `crab acp --provider claude login claude` runs `crab login claude` in a
+  terminal, where crab's own sign-in opens the page, shows the code or asks for
+  the API key without echoing it, and exits with 0 when the login is kept. The
+  client must not pass this method to `authenticate`, and one that does is
+  refused with -32602. It is offered for every provider that signs in, an API
+  key one included;
+- an **agent** method, `signin-<provider>`, for a client that says
+  `clientCapabilities.elicitation.url`, and for a provider that signs in with a
+  browser or a code. `authenticate` with its id signs in inside crab: every page
+  the sign-in wants opened, or page and code to enter, is put to the client as an
+  `elicitation/create` of mode `url` tied to the `authenticate` request, with a
+  message naming the provider (and the code, which is what the reader enters on
+  the page), and the sign-in waits for the reader to finish. A client that
+  declines, cancels or fails to answer one stops it, and a sign-in that fails
+  answers -32000 with the reason; a sign-in that succeeds answers `{}`.
+
+A client that can do neither is offered nothing. After either flow a new
+`session/new` finds the login without crab being restarted, since the login is
+read when a session opens. Crab sends no key or token to the client, writes
+none to its standard output or logs, and the pages it names carry no secret of
+crab's.
+
+The protocol also has `auth/status` and `logout`; crab offers neither (see
+below).
 ## What is not supported
 
-- `session/options` and initial `configOptions` on `session/new`,
-  `session/load` and `session/resume`, which the protocol ties to one
-  capability. Answering `session/options` for a session that does not exist yet
-  would mean starting a conversation, with its hooks, language servers and tool
-  servers, which the method says an agent should not do, and crab has no
-  cheaper way to learn what a new conversation offers.
-- `session/set_title`, `additionalDirectories` and `systemPrompt`.
-- Sessions with no recorded folder in `session/list`; see
+- Sessions with no recorded folder in `session/list`, and the
+  `additionalDirectories` of listed sessions, which crab does not save; see
   [Saved sessions](#saved-sessions).
+- `session/options` for a saved session whose conversation was saved before
+  crab kept what it was offered answers as for a new session.
+- The `override` system prompt mode: crab's own instructions are what its
+  tools and rules rest on, so only `append` is offered.
+- Signing in through the client for a provider that signs in with an API key:
+  that is asked for in a terminal, by the terminal method, or taken from the
+  environment.
+- `auth/status` and `logout`.
 - Mockups: the HTML pictures the agent may give the alternatives of a
   question cannot be shown in a form or in a permission request, and are left
   out.
@@ -391,8 +491,8 @@ A session by hand, as the client's lines (`>`) and crab's (`<`), where the
 markers are not part of the protocol and long lines are cut:
 
 ```text
-> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
-< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{}},"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true}},"agentInfo":{"name":"crab","title":"crab","version":"0.1.11"},"authMethods":[]}}
+> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"auth":{"terminal":true}}}}
+< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{},"delete":{},"options":{},"title":{},"additionalDirectories":{},"systemPrompt":{}},"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true},"mcpCapabilities":{"http":true,"sse":true}},"agentInfo":{"name":"crab","title":"crab","version":"0.1.11"},"authMethods":[{"id":"login-claude","name":"Sign in to Claude in a terminal","type":"terminal","args":["login","claude"],…}]}}
 > {"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/home/me/project","mcpServers":[]}}
 < {"jsonrpc":"2.0","id":2,"result":{"sessionId":"crab-18a2f3c4d5e6f708-0","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"claude-haiku-5-5","options":[…]},…],"modes":{…},"models":{…}}}
 > {"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"crab-18a2f3c4d5e6f708-0","configId":"effort","value":"high"}}

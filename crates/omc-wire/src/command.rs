@@ -63,6 +63,12 @@ pub struct Opening {
     /// Whether the client answers [`crate::Event::Terminal`] requests: it runs the shell commands the agent starts in the foreground in terminals of its own. Commands left running in the background still run in the harness. A client that leaves it out is never sent one.
     #[serde(default)]
     pub terminals: bool,
+    /// Folders besides `directory` the agent may also use, each an absolute path to a folder that exists; opening fails otherwise. The agent is told about them, and the tools read and change files in them as in `directory`, asking the reader as they would there. Relative paths stay relative to `directory`, and everything else stays with `directory` alone: the project's trust, instruction files, skills and agents, memory, the files kept for restoring and undoing and the tree the prompt shows. Nothing is saved with the conversation, so a conversation opened again gets the folders it is opened with.
+    #[serde(default)]
+    pub additional_directories: Vec<PathBuf>,
+    /// Instructions the client gives the agent, added to its own system prompt as a section of their own after crab's instructions and the project's `APPEND_SYSTEM.md`, in the main agent's prompt and the subagents'; they never replace crab's instructions. They are the same for every request of the conversation, so the prompt cache holds, and are not saved: a conversation opened again without them has crab's prompt alone. Opening fails when they are empty or only space.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
 }
 
 /// One request from the client, answered by [`crate::Event`]s.

@@ -52,7 +52,7 @@ pub use provider::{KeySource, ProviderInfo, SignIn};
 pub use queue::{QueueState, Queued};
 pub use saved::SavedConversation;
 pub use server::{Server, ServerWire};
-pub use setting::{Pick, Setting, Slash};
+pub use setting::{Offered, Pick, Setting, Slash};
 pub use slot::{PresetInfo, PresetSlot, SlotInfo, SlotProvider, SlotScope, SlotSource};
 pub use spend::{ModelSpend, Spent, SubagentSpend, dollars, micros};
 pub use terminal::{TerminalAnswer, TerminalAsk, TerminalExit, TerminalRequest};

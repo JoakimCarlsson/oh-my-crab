@@ -14,6 +14,8 @@ pub(super) const INVALID_PARAMS: i64 = -32602;
 pub(super) const INTERNAL_ERROR: i64 = -32603;
 /// The error code ACP gives a request that needs the client to sign in first.
 pub(super) const AUTH_REQUIRED: i64 = -32000;
+/// The error code ACP gives a request that names something that does not exist, such as a session.
+pub(super) const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// A JSON-RPC error, as sent in a response.
 #[derive(Clone, Debug, PartialEq)]

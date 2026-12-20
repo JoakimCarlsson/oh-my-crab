@@ -44,3 +44,12 @@ pub struct Slash {
     /// What it does.
     pub description: String,
 }
+
+/// What a conversation would offer if it were opened, as [`crate::Event::Settings`] and [`crate::Event::Commands`] would say, found without opening one.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Offered {
+    /// The settings, with the values a conversation opened now would start with.
+    pub settings: Vec<Setting>,
+    /// The commands behind a slash.
+    pub commands: Vec<Slash>,
+}

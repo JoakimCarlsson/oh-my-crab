@@ -11,8 +11,9 @@ use super::actor::{Actor, Control, Setup};
 use super::client::Served;
 use super::config::{self, Requested, Target};
 use super::connection::Connection;
-use super::content::{prompt_text, tool_servers};
+use super::content::{additional_directories, prompt_text, system_prompt, tool_servers};
 use super::rpc::{AUTH_REQUIRED, RpcError};
+use super::setup::{self, Starting, initial_of};
 use super::updates::{Translator, user_message};
 use omc_wire::{Command, Conversation, Event, Opening, Setting, Slash};
 use serde::Deserialize;
@@ -161,11 +162,30 @@ pub(super) enum How {
     Resume,
 }
 
-/// Starts a session for `session/new`, `session/load` or `session/resume`, as `how` says: opens its conversation under the session's id, replays the saved turns to the client when loading, and keeps the session on the connection.
+/// The provider a session is opened with: the one `crab acp` was started with, otherwise the first the user is signed in to, in the order crab lists providers.
 ///
 /// # Errors
 ///
-/// Fails when the parameters are not a folder, tool servers and, unless the session is new, a session id, when the folder is not absolute, when the session to load or resume is already open on this connection, or when the conversation cannot be opened.
+/// Fails with [`AUTH_REQUIRED`] when no provider was named and none is signed in, which a client answers by authenticating.
+pub(super) fn provider_of(acp: &Acp) -> Result<String, RpcError> {
+    acp.provider
+        .clone()
+        .or_else(|| omc_session::signed_in_providers(None).into_iter().next())
+        .ok_or_else(|| {
+            RpcError::new(
+                AUTH_REQUIRED,
+                "no provider is signed in; authenticate, or start crab acp with --provider",
+            )
+        })
+}
+
+/// Starts a session for `session/new`, `session/load` or `session/resume`, as `how` says: opens its conversation under the session's id with the additional folders and system prompt the request names, gives it the initial config option values, replays the saved turns to the client when loading, and keeps the session on the connection.
+///
+/// A new session gets the initial values as defaults of its opening, so that they count as its own choices; a saved one is opened with its saved choices, which win over defaults, and given the values afterwards, so that the response shows them.
+///
+/// # Errors
+///
+/// Fails with invalid parameters before anything is opened when the parameters are not a folder, tool servers and, unless the session is new, a session id, when the folder, an additional folder or the system prompt cannot be used, when an initial value is malformed, or when the session to load or resume is already open on this connection; and otherwise when the conversation cannot be opened.
 pub(super) async fn start(
     acp: &Acp,
     connection: &Arc<Connection>,
@@ -173,6 +193,9 @@ pub(super) async fn start(
     params: Value,
     how: How,
 ) -> Result<Reply, RpcError> {
+    let directories = additional_directories(params.get("additionalDirectories"))?;
+    let system_prompt = system_prompt(params.get("systemPrompt"))?;
+    let initial = initial_of(&params)?;
     let start: Start = serde_json::from_value(params)
         .map_err(|error| RpcError::invalid_params(error.to_string()))?;
     if !start.cwd.is_absolute() {
@@ -187,11 +210,26 @@ pub(super) async fn start(
         return Err(RpcError::invalid_params("that session is already open"));
     }
     let capabilities = connection.client();
+    let provider = provider_of(acp)?;
+    let mut starting = Starting {
+        model: acp.model.clone(),
+        defaults: Vec::new(),
+    };
+    if how == How::New {
+        starting = setup::starting(
+            &provider,
+            starting.model,
+            &start.cwd,
+            &initial,
+            capabilities.boolean,
+        )
+        .await?;
+    }
     let opening = Opening {
         directory: start.cwd.clone(),
         home: None,
-        provider: acp.provider.clone().unwrap_or_default(),
-        model: acp.model.clone(),
+        provider,
+        model: starting.model,
         yolo: acp.yolo,
         tools: tool_servers(&start.mcp_servers)?,
         denied: Vec::new(),
@@ -199,15 +237,29 @@ pub(super) async fn start(
         conversation: Some(id.clone()),
         history: None,
         keep: None,
-        defaults: Vec::new(),
+        defaults: starting.defaults,
         before: None,
         languages: false,
         navigation: false,
         exhibits: false,
         files: capabilities.files(),
         terminals: capabilities.terminal,
+        additional_directories: directories,
+        system_prompt,
     };
-    let opened = open(opening).await?;
+    let mut opened = open(opening).await?;
+    let mut backlog = Vec::new();
+    if how != How::New {
+        setup::apply(
+            &opened.commands,
+            &mut opened.events,
+            &mut opened.settings,
+            &mut backlog,
+            &initial,
+            capabilities.boolean,
+        )
+        .await;
+    }
     if how == How::Load {
         replay(connection, &id, &start.cwd, &opened.conversation);
     }
@@ -233,6 +285,8 @@ pub(super) async fn start(
             cwd: start.cwd,
             settings: opened.settings,
             pictures: pictures_folder(&id),
+            title: opened.conversation.title,
+            backlog,
         },
     );
     let task = tokio::spawn(actor.run(opened.events, requests, opened.session));
@@ -388,7 +442,7 @@ pub(super) async fn delete(sessions: &Sessions, params: &Value) -> Result<Value,
 /// # Errors
 ///
 /// Fails with invalid parameters when there is none, or it is not a string.
-fn session_id(params: &Value) -> Result<String, RpcError> {
+pub(super) fn session_id(params: &Value) -> Result<String, RpcError> {
     params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -437,7 +491,10 @@ pub(super) async fn close_all(sessions: &Sessions) {
 /// # Errors
 ///
 /// Fails when no session on the connection has that id.
-fn controls_of(sessions: &Sessions, id: &str) -> Result<UnboundedSender<Control>, RpcError> {
+pub(super) fn controls_of(
+    sessions: &Sessions,
+    id: &str,
+) -> Result<UnboundedSender<Control>, RpcError> {
     lock(sessions)
         .get(id)
         .map(|handle| handle.controls.clone())
@@ -447,6 +504,17 @@ fn controls_of(sessions: &Sessions, id: &str) -> Result<UnboundedSender<Control>
 /// The sessions, locked; a lock a panic poisoned is taken all the same, since the map is never left half changed.
 fn lock(sessions: &Sessions) -> MutexGuard<'_, HashMap<String, Handle>> {
     sessions.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Puts a session called `id` on `sessions`, as a started one is, for tests of what is done with one.
+#[cfg(test)]
+pub(super) fn insert_for_test(
+    sessions: &Sessions,
+    id: &str,
+    controls: UnboundedSender<Control>,
+    task: JoinHandle<()>,
+) {
+    lock(sessions).insert(id.to_owned(), Handle { controls, task });
 }
 
 #[cfg(test)]

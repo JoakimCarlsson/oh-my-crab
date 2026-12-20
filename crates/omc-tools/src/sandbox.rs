@@ -17,6 +17,8 @@ pub struct Sandbox {
     root: PathBuf,
     /// The scratch directory tools may read and write besides the working directory, with symlinks followed as far as it exists; none when the user has no cache directory.
     scratch: Option<PathBuf>,
+    /// The further folders tools may read and write besides the working directory, each canonical as far as it exists: the folders a client added to the conversation. Paths in them are treated as paths in the working directory, but relative paths are still joined to the root.
+    extra: Vec<PathBuf>,
     /// Where output too long to show is saved.
     spill: Spill,
     /// The whole-file tags the model was shown for each file, oldest first, shared by every copy of the sandbox, so that an edit that leaves the tag out of a file the model has seen as it now is, or cites a tag that was never this file's, can use the latest.
@@ -42,6 +44,7 @@ impl Sandbox {
         Ok(Self {
             root: root.as_ref().canonicalize()?,
             scratch: scratch_dir().and_then(|dir| canonicalize_existing(&dir)),
+            extra: Vec::new(),
             spill: Spill::default(),
             shown: Arc::default(),
             files: None,
@@ -139,6 +142,15 @@ impl Sandbox {
         self
     }
 
+    /// The sandbox letting tools reach the folders `roots` too, as they reach the working directory; a folder that cannot be resolved is left out.
+    pub fn with_roots(mut self, roots: &[PathBuf]) -> Self {
+        self.extra = roots
+            .iter()
+            .filter_map(|root| canonicalize_existing(root))
+            .collect();
+        self
+    }
+
     /// The scratch directory tools may reach besides the working directory, when there is one.
     pub fn scratch(&self) -> Option<&Path> {
         self.scratch.as_deref()
@@ -208,6 +220,7 @@ impl Sandbox {
                 .scratch
                 .as_ref()
                 .is_some_and(|scratch| resolved.starts_with(scratch))
+            || self.extra.iter().any(|root| resolved.starts_with(root))
         {
             Ok(resolved)
         } else {
@@ -409,6 +422,25 @@ mod tests {
         let through = pad.join("link/file.txt").display().to_string();
         assert!(matches!(
             sandbox.resolve(&through),
+            Err(ToolError::OutsidePath(_))
+        ));
+    }
+
+    /// A folder added to the sandbox is reached by its absolute paths as the working directory is, and one beside it is still refused.
+    #[test]
+    fn added_folders_are_reached() {
+        let dir = scratch("sandbox-roots-root");
+        let more = scratch("sandbox-roots-more");
+        let other = scratch("sandbox-roots-other");
+        let sandbox = Sandbox::new(&dir)
+            .unwrap()
+            .with_scratch(None)
+            .with_roots(&[more.clone(), dir.join("missing-folder")]);
+        let inside = more.join("a.txt").display().to_string();
+        assert_eq!(sandbox.resolve(&inside).unwrap(), more.join("a.txt"));
+        let beside = other.join("a.txt").display().to_string();
+        assert!(matches!(
+            sandbox.resolve(&beside),
             Err(ToolError::OutsidePath(_))
         ));
     }

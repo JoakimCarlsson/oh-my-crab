@@ -287,7 +287,10 @@ holds the turns before that point. Its first prompt starts the new line.
   that stepping back several turns one at a time leaves one branch.
 - `crab history` prints the branches too, and `crab fork` copies the branch a
   conversation is on, up to a turn, into a new conversation of its own; see
-  [commands](usage.md).
+  [commands](usage.md). A client that links `omc_session` can fork into another
+  history folder with `omc_session::fork_into(id, folder, copy, copy_folder,
+  before)`, which keeps what `fork` keeps, including the recorded working
+  folder, and none of the original's cost, plans, trace or kept files.
 
 From a real run: three turns (`t-1` to `t-3`) were saved, then the
 conversation was opened again with `"before":"t-2"`, prompted on the new
@@ -436,6 +439,8 @@ Opens the conversation; it must come before anything else. Carries an
 | `exhibits`     | bool                       | default  | Whether the client shows the reader the exhibits of [`Show`](#show): the agent is then given the `show` tool. A client that leaves it out is never sent a `Show`. |
 | `files`        | bool                       | default  | Whether the client answers [`File`](#file-1) requests: it serves text files, so crab asks it, before the disk, for the text of the files the agent reads, and has it write the files the agent writes. A client that leaves it out is never sent one. |
 | `terminals`    | bool                       | default  | Whether the client answers [`Terminal`](#terminal-1) requests: it runs the foreground commands of `bash` in terminals of its own. A client that leaves it out is never sent one. |
+| `additional_directories` | list of path       | default  | Folders besides `directory` the agent may also use, each absolute and existing, or opening fails. The agent is told of them and its tools read and change files in them as in `directory`; trust, instruction files, skills, memory, the kept files for `Restore` and `Undo` and the prompt's tree stay with `directory`. Not saved: send them again each time. |
+| `system_prompt` | string                    | optional | Instructions added to the agent's system prompt as a section of their own, after crab's instructions and the project's `APPEND_SYSTEM.md`, for the main agent and its subagents; they never replace crab's own. Fixed for the conversation, not saved: a conversation opened again without them has crab's prompt alone. Fails when blank. |
 
 The shortest valid `Open`:
 
@@ -446,7 +451,7 @@ The shortest valid `Open`:
 With every field:
 
 ```json
-{"Open":{"directory":"/home/me/project","home":null,"provider":"claude","model":"claude-sonnet-4-5","yolo":false,"tools":[{"name":"files","reach":{"Command":{"program":"mcp-files","args":["--root","."],"env":[["LOG","warn"]]}}},{"name":"issues","reach":{"Http":{"url":"https://example.com/mcp","headers":[["Authorization","Bearer x"]]}}}],"denied":["web_search"],"disabled":["AGENTS.md"],"conversation":"c-42","history":null,"keep":50,"defaults":[["effort","high"]],"before":null,"languages":true,"navigation":true,"exhibits":true,"files":true,"terminals":true}}
+{"Open":{"directory":"/home/me/project","home":null,"provider":"claude","model":"claude-sonnet-4-5","yolo":false,"tools":[{"name":"files","reach":{"Command":{"program":"mcp-files","args":["--root","."],"env":[["LOG","warn"]]}}},{"name":"issues","reach":{"Http":{"url":"https://example.com/mcp","headers":[["Authorization","Bearer x"]]}}}],"denied":["web_search"],"disabled":["AGENTS.md"],"conversation":"c-42","history":null,"keep":50,"defaults":[["effort","high"]],"before":null,"languages":true,"navigation":true,"exhibits":true,"files":true,"terminals":true,"additional_directories":["/home/me/shared-lib"],"system_prompt":"Review for security."}}
 ```
 
 #### `ToolServer` and `Reach`
@@ -2362,6 +2367,20 @@ it, the folders its subagents worked in and the files kept for `Restore` and
 ```json
 [{"id":"first-chat","title":"Summarize project purpose","directory":"/home/me/project","changed":1767225600000,"turns":4,"open":false},{"id":"old","title":null,"directory":null,"changed":1700000000000,"turns":1,"open":false}]
 ```
+
+### `Offered`
+
+What a conversation would offer if it were opened, found without opening one: `omc_session::options(provider, model, directory, home, defaults)` returns it. The `settings` are those of the first `Settings` event such a conversation would send, made by the same code and with the defaults applied, and the `commands` those of its `Commands` event. Nothing is started, written or fetched: no hook runs, no language or tool server starts, and the models are the model catalog crab keeps, not the list a provider gives a signed-in account, so a model only the account has is not among the picks. What the project's files say counts only when the project is trusted.
+
+| Field      | Type              | Presence | Meaning                                                      |
+| ---------- | ----------------- | -------- | ------------------------------------------------------------ |
+| `settings` | list of `Setting` | required | The settings, as `Settings` carries them.                    |
+| `commands` | list of `Slash`   | required | The commands behind a slash, as `Commands` carries them.     |
+
+```json
+{"settings":[{"id":"mode","category":"mode","name":"Mode","current":"default","picks":[{"value":"default","name":"Ask","description":""}]}],"commands":[{"name":"compact","description":"Summarize the older part of the conversation"}]}
+```
+
 
 ### `Imported` and `ImportedTurn`
 

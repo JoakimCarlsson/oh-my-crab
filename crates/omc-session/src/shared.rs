@@ -974,6 +974,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// A new conversation's history file exists before its trace is attached, so its first spans are written, and a trace of a deleted conversation writes nothing more.
+    #[test]
+    fn a_new_conversations_first_spans_are_kept() {
+        let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/shared-spans");
+        let _ = std::fs::remove_dir_all(&folder);
+        let (shared, _events) = opened();
+        let (journal, _) = omc_agent::Journal::open(&folder.join("c.jsonl"), None).unwrap();
+        assert!(folder.join("c.jsonl").exists());
+        shared.attach(Some(journal));
+        shared
+            .trace
+            .record("chat first", 0, serde_json::Map::new(), None);
+        let spans = omc_trace::spans_path(&folder.join("c.jsonl"));
+        assert!(spans.exists());
+        shared.attach(None);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// The agent names an unnamed conversation once and the reader's name replaces it; both are saved and told to the client.
     #[test]
     fn naming_is_first_come_for_the_agent_and_always_for_the_reader() {
