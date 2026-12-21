@@ -121,6 +121,7 @@ async fn drive(
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks,
             routing: None,

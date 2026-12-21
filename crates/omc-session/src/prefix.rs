@@ -9,13 +9,14 @@ use async_trait::async_trait;
 use omc_agent::RECALL;
 use omc_context::{
     Discovered, Environment, Notice, PromptInput, build_prompt, context_changes,
-    environment_reminder, memory_notice, plan_mode_notice,
+    environment_reminder, instruction_bytes, memory_notice, plan_mode_notice, skill_list,
 };
 use omc_providers::{Message, Provider};
 use omc_tools::{
-    Caller, Concurrency, LOAD_TOOLS, LoadTools, Registry, Tool, ToolError, ToolOutput,
+    Caller, Concurrency, LOAD_TOOLS, LoadTools, MCP_PREFIX, Registry, Tool, ToolError, ToolOutput,
+    spec_tokens,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::toolset::Toolset;
 
@@ -58,6 +59,19 @@ pub(crate) struct Prefix {
     deferred: BTreeSet<&'static str>,
     /// What was found on disk when it was made, which the system prompt describes.
     discovered: Arc<Discovered>,
+    /// What the parts of the system prompt weigh.
+    sizes: Sizes,
+}
+
+/// The estimated tokens of the parts of a system prompt.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// The prompt without the instruction files and the skills list.
+    system: usize,
+    /// The instruction files.
+    instructions: usize,
+    /// The skills list.
+    skills: usize,
 }
 
 impl Prefix {
@@ -113,18 +127,61 @@ impl Prefix {
             unnamed,
             tree,
         });
+        let tokens = |bytes: usize| bytes.div_ceil(4);
+        let instructions = tokens(instruction_bytes(&discovered));
+        let skills = tokens(skill_list(&discovered).len());
+        let sizes = Sizes {
+            system: tokens(system.len()).saturating_sub(instructions + skills),
+            instructions,
+            skills,
+        };
         Self {
             key,
             system: Arc::from(system),
             specs,
             deferred,
             discovered,
+            sizes,
         }
     }
 
     /// What the prefix was made for.
     pub(crate) fn key(&self) -> &Key {
         &self.key
+    }
+
+    /// The estimated tokens of the prefix a request of the conversation carries, as the attributes of the turn's span keep them: the whole, the system prompt without the instruction files and the skills list, the instruction files, the skills list, the specifications of the built-in tools on the tool list, those of the tool-server tools on it, and how many tools are hidden until looked up. `registry` is the tool list [`Prefix::registry`] made.
+    pub(crate) fn weights(&self, registry: &Registry) -> Map<String, Value> {
+        let (mut tools, mut servers) = (0, 0);
+        for tool in registry.offered() {
+            let weight = spec_tokens(tool.as_ref());
+            if tool.name().starts_with(MCP_PREFIX) {
+                servers += weight;
+            } else {
+                tools += weight;
+            }
+        }
+        let Sizes {
+            system,
+            instructions,
+            skills,
+        } = self.sizes;
+        let mut attributes = Map::new();
+        for (key, value) in [
+            (
+                "crab.prefix.tokens",
+                system + instructions + skills + tools + servers,
+            ),
+            ("crab.prefix.system_tokens", system),
+            ("crab.prefix.instruction_tokens", instructions),
+            ("crab.prefix.skill_tokens", skills),
+            ("crab.prefix.tool_tokens", tools),
+            ("crab.prefix.mcp_tool_tokens", servers),
+            ("crab.prefix.hidden_tools", self.deferred.len()),
+        ] {
+            attributes.insert(key.into(), value.into());
+        }
+        attributes
     }
 
     /// The tools to offer: every tool of the prefix, described as when it was made, each running the tool of the same name in `toolset` for the mode `planning` says is on, and refusing the call when that mode has no such tool.

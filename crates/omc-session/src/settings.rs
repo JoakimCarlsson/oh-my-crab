@@ -83,6 +83,27 @@ pub(crate) fn parse_budget(value: &str) -> Option<Option<f64>> {
         .map(Some)
 }
 
+/// The setting naming the most tokens the context may reach before it is reduced, whatever the model's window.
+pub(crate) const CONTEXT_CEILING: &str = "context_ceiling";
+
+/// The ceilings the context ceiling setting offers besides `off`, in tokens.
+const CEILINGS: [&str; 4] = ["100000", "200000", "400000", "800000"];
+
+/// The value of the context ceiling setting for `ceiling`: `off` for none, else the tokens.
+pub(crate) fn ceiling_value(ceiling: Option<u64>) -> String {
+    ceiling.map_or_else(|| OFF.to_owned(), |tokens| tokens.to_string())
+}
+
+/// Why `setting` cannot be changed, when it is the context ceiling and `pinned` says the environment sets it for the process; nothing for any other setting or when it is not pinned.
+pub(crate) fn pinned_refusal(setting: &str, pinned: bool) -> Option<String> {
+    (setting == CONTEXT_CEILING && pinned).then(|| {
+        format!(
+            "{setting} is set by the environment variable {} and cannot be changed here; unset it to use the setting",
+            omc_agent::CEILING_ENV
+        )
+    })
+}
+
 /// The value of the cache setting that stands for `retention`.
 pub(crate) fn retention_value(retention: Retention) -> &'static str {
     match retention {
@@ -152,6 +173,8 @@ pub(crate) struct Offer<'a> {
     pub(crate) review: bool,
     /// The most US dollars one subagent run may spend; none for no limit.
     pub(crate) subagent_budget: Option<f64>,
+    /// The most tokens the context may reach before it is reduced; none for no ceiling, and the outer none when the environment decides it, which leaves the setting out.
+    pub(crate) ceiling: Option<Option<u64>>,
     /// Whether the files are kept before and after each turn.
     pub(crate) snapshots: bool,
     /// Whether background runs that end while the conversation waits start a turn that reports them.
@@ -371,6 +394,31 @@ pub(crate) fn offered(offer: &Offer<'_>) -> Vec<Setting> {
         current,
         picks: budgets,
     });
+    if let Some(ceiling) = offer.ceiling {
+        let current = ceiling_value(ceiling);
+        let mut picks = vec![pick(
+            OFF,
+            "Off",
+            "Context grows until the model's window is nearly full",
+        )];
+        if !CEILINGS.contains(&current.as_str()) && current != OFF {
+            picks.push(pick(&current, &format!("{current} tokens"), ""));
+        }
+        picks.extend(CEILINGS.iter().map(|tokens| {
+            pick(
+                tokens,
+                &format!("{}k tokens", &tokens[..tokens.len() - 3]),
+                "Past this size the context is reduced to half of it: old outputs left out, then shaken, then summarized",
+            )
+        }));
+        settings.push(Setting {
+            id: CONTEXT_CEILING.to_owned(),
+            category: CONTEXT_CEILING.to_owned(),
+            name: "Context ceiling".to_owned(),
+            current,
+            picks,
+        });
+    }
     settings.push(Setting {
         id: FUSION.to_owned(),
         category: FUSION.to_owned(),
@@ -449,6 +497,7 @@ mod tests {
             review: true,
             fusion: crate::fusion::Level::Off,
             subagent_budget: None,
+            ceiling: Some(Some(omc_agent::DEFAULT_CEILING)),
             snapshots: true,
             background_wake: true,
             retention: None,
@@ -480,6 +529,7 @@ mod tests {
                 "snapshots",
                 "background_wake",
                 "subagent_budget",
+                "context_ceiling",
                 "fusion",
                 "review",
                 "checkpoints"
@@ -509,7 +559,7 @@ mod tests {
     /// Effort is hidden when the model takes none, and otherwise falls back to medium.
     #[test]
     fn effort_follows_the_model() {
-        assert_eq!(offered(&offer(&[], &[], None)).len(), 10);
+        assert_eq!(offered(&offer(&[], &[], None)).len(), 11);
         let settings = offered(&offer(&[], &Effort::ALL, None));
         let effort = &settings[2];
         assert_eq!(
@@ -632,6 +682,40 @@ mod tests {
         assert_eq!(parse_budget("-1"), None);
         assert_eq!(parse_budget("lots"), None);
         assert_eq!(budget_value(parse_budget("5").unwrap()), "5");
+    }
+
+    /// The context ceiling is offered after the subagent budget, defaults to 200,000 tokens, shows a value set by hand among its picks, is left out when the environment pins it, and reads `off`, `0` and token counts.
+    #[test]
+    fn the_context_ceiling_defaults_to_200k() {
+        let models = [];
+        let mut offer = offer(&models, &[], None);
+        let find = |settings: Vec<Setting>| {
+            settings
+                .into_iter()
+                .find(|setting| setting.id == CONTEXT_CEILING)
+        };
+        let default = find(offered(&offer)).unwrap();
+        assert_eq!(default.current, "200000");
+        assert_eq!(default.picks.len(), 5);
+        offer.ceiling = Some(None);
+        assert_eq!(find(offered(&offer)).unwrap().current, OFF);
+        offer.ceiling = Some(Some(350_000));
+        let set = find(offered(&offer)).unwrap();
+        assert_eq!(set.current, "350000");
+        assert!(set.picks.iter().any(|pick| pick.value == "350000"));
+        offer.ceiling = None;
+        assert!(find(offered(&offer)).is_none());
+        assert_eq!(ceiling_value(None), OFF);
+        assert_eq!(ceiling_value(Some(150_000)), "150000");
+    }
+
+    /// A change to the context ceiling is refused with a message naming the environment variable while the environment sets it, and no other setting is, nor is it when the environment does not.
+    #[test]
+    fn the_environment_pins_the_context_ceiling() {
+        let reason = pinned_refusal(CONTEXT_CEILING, true).expect("pinned");
+        assert!(reason.contains("OMC_CONTEXT_CEILING"), "{reason}");
+        assert_eq!(pinned_refusal(CONTEXT_CEILING, false), None);
+        assert_eq!(pinned_refusal(MEMORY, true), None);
     }
 
     /// Waking on background runs is offered right after the file snapshots, on by default, and shows when it was turned off.

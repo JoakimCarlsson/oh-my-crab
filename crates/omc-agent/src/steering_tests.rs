@@ -56,6 +56,7 @@ async fn steered_turn(
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,

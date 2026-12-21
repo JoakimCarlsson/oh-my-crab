@@ -37,6 +37,11 @@ row, or makes three edits in a row to one file that leave it as it was, a
 notice telling it to change course is added to the results of that step, and
 after six such edits it is told to stop and explain to the user.
 
+When three replies in a row each make one call and that call is a `read`,
+`grep` or `glob`, a one-line tip to send independent lookups together in one
+reply is added to the result of the third; the count starts again after the
+tip and after any reply of another shape.
+
 When a reply writes text beside its tool calls, a notice telling the model to
 make its calls without text and keep its words for the final answer is added
 to the results of that step, at most twice a turn.

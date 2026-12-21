@@ -587,6 +587,21 @@ impl ChatModel for Metered {
     async fn warm(&self, request: Request<'_>) -> Result<Option<Tokens>, ProviderError> {
         self.inner.warm(request).await
     }
+
+    /// Tells the wrapped model that the history was reduced.
+    fn reduced(&self) {
+        self.inner.reduced();
+    }
+
+    /// Whether the wrapped model's prompt cache is cold.
+    fn cache_cold(&self) -> bool {
+        self.inner.cache_cold()
+    }
+
+    /// What the wrapped model charges and how long its cache entries live.
+    fn pricing(&self) -> Option<(omc_providers::Pricing, omc_providers::Retention)> {
+        self.inner.pricing()
+    }
 }
 
 /// The tool the agent ends the goal with, or reads it with.

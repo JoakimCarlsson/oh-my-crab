@@ -6,13 +6,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::tool::parse_args;
-use crate::{Registry, Tool, ToolError, ToolOutput};
+use crate::{MCP_PREFIX, Registry, Tool, ToolError, ToolOutput, server_of};
 
 /// The name the model calls the tool by.
 pub const LOAD_TOOLS: &str = "load_tools";
 
 /// The most characters of a hidden tool's summary.
 const SUMMARY_LIMIT: usize = 160;
+
+/// The most characters of the summary of a hidden tool-server tool, which a server may have dozens of.
+const SERVER_SUMMARY_LIMIT: usize = 100;
 
 /// What the model is told about the tool, before the hidden tools are listed.
 const PROMPT: &str = include_str!("../prompts/load_tools.md");
@@ -55,12 +58,7 @@ impl LoadTools {
                 schema: tool.schema(),
             })
             .collect();
-        let listing = hidden
-            .iter()
-            .map(|tool| format!("- `{}`: {}", tool.name, one_line_summary(&tool.description)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let description = render(PROMPT, &[("tools", listing.as_str())]);
+        let description = render(PROMPT, &[("tools", listed(&hidden).as_str())]);
         Self {
             hidden,
             description,
@@ -69,24 +67,75 @@ impl LoadTools {
 
     /// The text the model reads for the hidden tool `tool`: its name, description and schema.
     fn shown(tool: &Hidden) -> String {
-        let schema = serde_json::to_string(&tool.schema).unwrap_or_else(|_| "{}".to_owned());
-        format!(
-            "<tool name=\"{}\">\n<description>\n{}\n</description>\n<parameters>{schema}</parameters>\n</tool>",
-            tool.name,
-            tool.description.trim()
-        )
+        spec_text(tool.name, &tool.description, &tool.schema)
     }
+}
+
+/// The text `load_tools` gives for a tool called `name` with `description` and `schema`: the tool's name, description and parameters, as the model reads them.
+pub fn spec_text(name: &str, description: &str, schema: &Value) -> String {
+    let schema = serde_json::to_string(schema).unwrap_or_else(|_| "{}".to_owned());
+    format!(
+        "<tool name=\"{name}\">\n<description>\n{}\n</description>\n<parameters>{schema}</parameters>\n</tool>",
+        description.trim()
+    )
 }
 
 /// The first sentence of `description`, on one line, cut to [`SUMMARY_LIMIT`] characters.
 pub fn one_line_summary(description: &str) -> String {
+    summary(description, SUMMARY_LIMIT)
+}
+
+/// The first sentence of `description`, on one line, cut to `limit` characters.
+fn summary(description: &str, limit: usize) -> String {
     let line = description
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     let end = line.find(". ").map_or(line.len(), |at| at + 1);
-    line[..end].chars().take(SUMMARY_LIMIT).collect()
+    line[..end].chars().take(limit).collect()
+}
+
+/// Whether `asked`, a name or a prefix ending in `*`, names the tool called `name`.
+fn matches_name(asked: &str, name: &str) -> bool {
+    match asked.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => asked == name,
+    }
+}
+
+/// The lines that name every tool of `hidden` with a summary: the built-in ones first, one line each, then each tool server's tools under a heading with the name that loads them all at once.
+fn listed(hidden: &[Hidden]) -> String {
+    let mut lines: Vec<String> = hidden
+        .iter()
+        .filter(|tool| server_of(tool.name).is_none())
+        .map(|tool| format!("- `{}`: {}", tool.name, one_line_summary(&tool.description)))
+        .collect();
+    let mut servers: Vec<&str> = Vec::new();
+    for server in hidden.iter().filter_map(|tool| server_of(tool.name)) {
+        if !servers.contains(&server) {
+            servers.push(server);
+        }
+    }
+    for server in servers {
+        let tools: Vec<&Hidden> = hidden
+            .iter()
+            .filter(|tool| server_of(tool.name) == Some(server))
+            .collect();
+        lines.push(format!(
+            "\nTool server `{server}`, {} tool{}; `{MCP_PREFIX}{server}__*` loads them all:",
+            tools.len(),
+            if tools.len() == 1 { "" } else { "s" }
+        ));
+        lines.extend(tools.iter().map(|tool| {
+            format!(
+                "- `{}`: {}",
+                tool.name,
+                summary(&tool.description, SERVER_SUMMARY_LIMIT)
+            )
+        }));
+    }
+    lines.join("\n")
 }
 
 #[async_trait]
@@ -110,7 +159,7 @@ impl Tool for LoadTools {
                     "type": "array",
                     "items": { "type": "string" },
                     "minItems": 1,
-                    "description": "The hidden tools to load, by name."
+                    "description": "The hidden tools to load, by name. A name ending in `*`, such as `mcp__server__*`, loads every hidden tool that starts with it."
                 }
             },
             "required": ["names"]
@@ -147,12 +196,19 @@ impl Tool for LoadTools {
         let mut missing: Vec<&str> = Vec::new();
         for name in &args.names {
             let name = name.trim();
-            match self.hidden.iter().find(|tool| tool.name == name) {
-                Some(tool) if !found.iter().any(|known| known.name == tool.name) => {
+            let mut matched = false;
+            for tool in self
+                .hidden
+                .iter()
+                .filter(|tool| matches_name(name, tool.name))
+            {
+                matched = true;
+                if !found.iter().any(|known| known.name == tool.name) {
                     found.push(tool);
                 }
-                Some(_) => {}
-                None => missing.push(name),
+            }
+            if !matched {
+                missing.push(name);
             }
         }
         let known = || {
@@ -198,9 +254,9 @@ mod tests {
     use super::*;
     use crate::Deferral;
 
-    /// A registry of the built-in tools with `ast_grep` and `ast_edit` hidden.
-    fn registry() -> Registry {
-        let mut registry = Registry::builtin(crate::testutil::scratch("load-tools")).unwrap();
+    /// A registry of the built-in tools with `ast_grep` and `ast_edit` hidden, working in the scratch directory `name`, which no other test may share.
+    fn registry(name: &str) -> Registry {
+        let mut registry = Registry::builtin(crate::testutil::scratch(name)).unwrap();
         registry.defer(&Deferral::parse(Some("ast_*")));
         registry.fitted()
     }
@@ -208,7 +264,7 @@ mod tests {
     /// The description names every hidden tool with its first sentence, and only those.
     #[test]
     fn lists_the_hidden_tools_in_a_line_each() {
-        let registry = registry();
+        let registry = registry("load-tools-list");
         let lookup = registry.get(LOAD_TOOLS).unwrap();
         let description = lookup.description();
         assert!(description.contains("- `ast_edit`: Rewrite code by syntax tree across files"));
@@ -219,7 +275,7 @@ mod tests {
     /// Looking a tool up gives its description and schema; a name that is not hidden is noted, and a call naming none fails listing the hidden tools.
     #[tokio::test]
     async fn hands_over_description_and_schema() {
-        let registry = registry();
+        let registry = registry("load-tools-hand-over");
         let lookup = registry.get(LOAD_TOOLS).unwrap();
         let text = lookup
             .call(json!({"names": ["ast_grep", "read", "ast_grep"]}))
@@ -249,6 +305,53 @@ mod tests {
         assert_eq!(
             one_line_summary(&"x".repeat(400)).chars().count(),
             SUMMARY_LIMIT
+        );
+    }
+
+    /// A registry of two tool servers' tools, all hidden, with `big` as the description of the only tool of the second.
+    fn served(big: &str) -> Registry {
+        let mut registry = Registry::new();
+        for (name, description) in [
+            ("mcp__alpha__one", "Does one. More.".to_owned()),
+            ("mcp__alpha__two", "Does two.".to_owned()),
+            ("mcp__beta__only", big.to_owned()),
+        ] {
+            registry.register(crate::testutil::Served { name, description });
+        }
+        registry.defer(&Deferral::parse(Some("mcp__*")));
+        registry.fitted()
+    }
+
+    /// The tools of a server are listed under a heading with the name that loads them all, with summaries cut at a hundred characters.
+    #[test]
+    fn groups_server_tools_under_their_server() {
+        let registry = served(&"y".repeat(300));
+        let description = registry.get(LOAD_TOOLS).unwrap().description();
+        assert!(
+            description.contains("Tool server `alpha`, 2 tools; `mcp__alpha__*` loads them all:\n- `mcp__alpha__one`: Does one.\n- `mcp__alpha__two`: Does two."),
+            "{description}"
+        );
+        assert!(description.contains("Tool server `beta`, 1 tool;"));
+        assert!(description.contains(&format!("- `mcp__beta__only`: {}\n", "y".repeat(100))));
+        assert!(!description.contains(&"y".repeat(101)));
+    }
+
+    /// A name ending in `*` loads every hidden tool that starts with it, once, beside names given whole.
+    #[tokio::test]
+    async fn a_server_pattern_loads_all_its_tools() {
+        let registry = served("Big.");
+        let lookup = registry.get(LOAD_TOOLS).unwrap();
+        let text = lookup
+            .call(json!({"names": ["mcp__alpha__*", "mcp__alpha__two", "mcp__gamma__*"]}))
+            .await
+            .unwrap()
+            .text;
+        assert_eq!(text.matches("<tool name=\"mcp__alpha__one\">").count(), 1);
+        assert_eq!(text.matches("<tool name=\"mcp__alpha__two\">").count(), 1);
+        assert!(!text.contains("<tool name=\"mcp__beta__only\">"));
+        assert!(
+            text.contains("Not hidden tools, so not loaded: `mcp__gamma__*`"),
+            "{text}"
         );
     }
 }

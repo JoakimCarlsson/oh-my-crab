@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use super::capture::Capture;
+use super::capture::{Capture, share_budget};
 use crate::tool::parse_args;
 use crate::{
     Caller, Feed, JobKind, Jobs, Launch, NoCaller, Sandbox, Subject, Tool, ToolError, ToolOutput,
@@ -578,10 +578,15 @@ fn format_output(
     report(head, &[stdout, stderr])
 }
 
-/// `head`, the line saying how the command ended, followed by each of the `streams` that printed anything, rendered for the model.
+/// `head`, the line saying how the command ended, followed by each of the `streams` that printed anything, rendered for the model within one budget shared by them.
 fn report(mut head: String, streams: &[&Mutex<Capture>]) -> String {
-    for capture in streams {
-        let rendered = capture.lock().unwrap().render();
+    let demands: Vec<usize> = streams
+        .iter()
+        .map(|capture| capture.lock().unwrap().demand())
+        .collect();
+    let budgets = share_budget(&demands);
+    for (capture, budget) in streams.iter().zip(budgets) {
+        let rendered = capture.lock().unwrap().render(budget);
         if let Some(stream) = rendered {
             head.push('\n');
             head.push_str(&stream);
@@ -680,7 +685,7 @@ mod tests {
                 .contains("49999\n50000\n[stdout truncated: 288894 bytes in all")
         );
         assert!(out.text.contains("--- stderr ---\nfailed"));
-        assert!(out.text.len() < 31_000);
+        assert!(out.text.len() < 17_500);
         let path = saved_path(&out.text);
         let whole = std::fs::read_to_string(&path).unwrap();
         assert_eq!(whole.lines().count(), 50_000);
@@ -689,6 +694,40 @@ mod tests {
             .await
             .unwrap();
         assert!(read.text.contains("50000"));
+    }
+
+    /// One budget of 16,000 bytes covers both streams: stderr keeps at least a third when both are long, and each cut names the lines left out and the file with the whole of it.
+    #[tokio::test]
+    async fn one_budget_covers_both_streams() {
+        let (sandbox, _dir) = sandbox("bash-budget");
+        let tool = Bash::new(sandbox);
+        let out = tool
+            .call(json!({ "command": "seq 1 20000; seq 1 20000 | sed 's/^/err /' >&2" }))
+            .await
+            .unwrap();
+        assert!(out.text.len() < 17_500, "{}", out.text.len());
+        let (stdout, stderr) = out.text.split_once("--- stderr ---").unwrap();
+        assert!(stderr.len() > 5_000, "{}", stderr.len());
+        assert!(stdout.contains("20000\n[stdout truncated: "));
+        assert!(stderr.contains("err 20000\n[stderr truncated: "));
+        assert!(stdout.contains(", lines "));
+        assert!(stdout.contains(" left out; the whole output is in "));
+        assert!(stderr.contains(" left out; the whole output is in "));
+    }
+
+    /// A failing command with long output still shows the end of it, where its error is, and its exit code.
+    #[tokio::test]
+    async fn a_failing_command_keeps_the_end_of_its_output() {
+        let (sandbox, _dir) = sandbox("bash-fail-tail");
+        let tool = Bash::new(sandbox);
+        let out = tool
+            .call(json!({ "command": "seq 1 30000; echo 'error: the build failed' >&2; seq 1 30000 >&2; echo 'error: final cause' >&2; exit 3" }))
+            .await
+            .unwrap();
+        assert!(out.text.starts_with("exit code: 3"));
+        assert!(out.text.contains("error: final cause\n[stderr truncated: "));
+        assert!(out.text.contains("30000\n[stdout truncated: "));
+        assert!(out.text.len() < 17_500);
     }
 
     /// A background command returns a handle at once, `wait` reports its exit code and output, and a failing command is reported as failed.
@@ -730,7 +769,7 @@ mod tests {
         .unwrap();
         let text = jobs.wait().await.unwrap().text;
         assert!(text.contains(
-            "stdout truncated: 100004 bytes in all, showing the first 4000 and the last 26000"
+            "stdout truncated: 100004 bytes in all, showing the first 4000 and the last 12000"
         ));
         assert!(text.contains("xxxEND"));
         let whole = std::fs::read_to_string(saved_path(&text)).unwrap();
@@ -838,13 +877,47 @@ mod tests {
         assert!(!plain.text.contains("condensed"));
     }
 
+    /// Noisy output whose raw copy cannot be saved is not condensed away: it is shown raw, sized from the raw output.
+    #[tokio::test]
+    async fn unsavable_noisy_output_is_shown_raw() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("bash-condense-unsaved");
+        let script = dir.join("cargo");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor i in $(seq 1 400); do echo \"   Compiling crate$i v1.0.0\" >&2; done\necho 'warning: unused import' >&2\necho built\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = Sandbox::new(&dir)
+            .unwrap()
+            .with_spill(crate::Spill::disabled());
+        let out = Bash::new(sandbox)
+            .call(json!({ "command": "PATH=\"$PWD:$PATH\" cargo build" }))
+            .await
+            .unwrap();
+        assert!(
+            out.text.contains("   Compiling crate1 v1.0.0\n"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("   Compiling crate400 v1.0.0\nwarning: unused import")
+        );
+        assert!(!out.text.contains("truncated") && !out.text.contains("condensed"));
+    }
+
     /// A plain `cat` of a file is turned away naming `read`, runs when interception is off, and inside a pipeline runs with a tip.
     #[tokio::test]
     async fn steers_plain_file_reads_to_read() {
         let (sandbox, dir) = sandbox("bash-intercept");
         std::fs::write(dir.join("notes.txt"), "one\ntwo\n").unwrap();
         let tool = Bash::new(sandbox.clone());
-        assert!(tool.description().contains("`read` to show a file"));
+        assert!(
+            tool.description()
+                .contains("the result names the calls to send instead")
+        );
         let Err(ToolError::Failed(message)) =
             tool.call(json!({ "command": "cat notes.txt" })).await
         else {
@@ -861,7 +934,11 @@ mod tests {
                 .contains("2\n[tip: the `read` tool does what `cat` did here")
         );
         let open = Bash::new(sandbox).intercepting(false);
-        assert!(!open.description().contains("`read` to show a file"));
+        assert!(
+            !open
+                .description()
+                .contains("the result names the calls to send instead")
+        );
         let out = open
             .call(json!({ "command": "cat notes.txt" }))
             .await

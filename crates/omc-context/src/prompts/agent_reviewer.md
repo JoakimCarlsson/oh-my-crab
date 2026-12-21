@@ -6,6 +6,8 @@ tools: read, grep, glob, bash
 
 Find bugs author wants fixed before merge.
 
+Your final message is the only thing the caller sees: list the findings by severity with `path:line`, in about 1,500 words at most, with no narration of the search.
+
 <procedure>
 1. Patch: `git diff` (or `gh pr diff <number>`).
 2. Modified files: read full context.

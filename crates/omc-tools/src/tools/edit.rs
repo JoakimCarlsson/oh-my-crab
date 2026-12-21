@@ -1,6 +1,7 @@
 //! The `edit` tool: line-anchored edits that fail when the file has changed since it was read.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::conflict::{self, Take};
-use super::read::{Fold, folds};
+use super::read::{Fold, clip, folds};
 use super::snapshot::{is_outline_tag, outline_tag, tag};
 use super::{generated, lookalike};
 use crate::language::{Languages, Written, settle};
@@ -16,10 +17,16 @@ use crate::tool::{marked_lines, parse_args};
 use crate::{FileChange, Sandbox, Subject, Tool, ToolError, ToolOutput};
 
 /// Lines of context shown around a changed region in the preview.
-const PREVIEW_CONTEXT: usize = 2;
+const PREVIEW_CONTEXT: usize = 1;
 
 /// Most lines the preview of one file shows.
-const PREVIEW_LINES: usize = 40;
+const PREVIEW_LINES: usize = 24;
+
+/// Lines of context shown on either side of each targeted line in the error of a stale or unknown tag.
+const RETRY_CONTEXT: usize = 3;
+
+/// Most lines the error of a stale or unknown tag shows for one file.
+const RETRY_LINES: usize = 120;
 
 /// Changes lines of files, citing the snapshot tag the model read.
 pub struct Edit {
@@ -138,8 +145,8 @@ struct Pending {
     old: String,
     /// The file after the edit.
     new: String,
-    /// The first and one past the last line of `new` that the edit touched, 0-indexed.
-    region: (usize, usize),
+    /// The spans of lines of `new` that the edit touched, counted from 0 with the end excluded, in order.
+    regions: Vec<(usize, usize)>,
     /// Whether the edit cited an outline's tag, so that the tag it returns is
     /// an outline tag too and the lines folded away stay locked.
     outlined: bool,
@@ -162,7 +169,7 @@ impl Tool for Edit {
          can be changed: read a folded range first. An edit made with an outline's tag returns \
          the outline tag of the new contents, so folded lines stay locked until a read of their \
          range shows them. If the file changed since the tag was issued the call is rejected and \
-         nothing is written; read the file again. A call either applies to every file or to \
+         nothing is written; the error gives the current tag and the lines around your operations, to retry on at once. A call either applies to every file or to \
          none. A successful edit returns the new tag and a preview of the changed lines, so you \
          can edit again without reading. An insert at line 0 puts text at the top of a file and \
          needs no tag, so a line can be added to the top of files that were never read. To \
@@ -424,7 +431,7 @@ fn report(
         report.push(format!(
             "{}: tag {next}{note}{formatted}\n{}",
             item.shown,
-            preview(&item.new, item.region)
+            preview(&item.new, &item.regions, &item.shown)
         ));
         changes.push(FileChange {
             path: item.shown.clone(),
@@ -503,27 +510,191 @@ fn prepare(
         )));
     }
     if !cited.is_empty() && !cited.eq_ignore_ascii_case(&current) {
-        return Err(ToolError::Failed(format!(
-            "{} has changed since it was read (you cited tag {:?}, it is now {current}); \
-             read the file again and redo the edit against the new tag and line numbers",
-            section.path, section.tag
-        )));
+        return Err(retry_error(sandbox, &path, section, &old, &plain, outlined));
+    }
+    if !outlined && !cited.is_empty() {
+        refuse_unseen(sandbox, &path, section, &old, &plain)?;
     }
     let ops = place(&old, &section.ops)
         .map_err(|message| ToolError::Failed(format!("{}: {message}", section.path)))?;
     if outlined {
         refuse_folded(&path, &old, section, &ops)?;
     }
-    let (new, region) = rewrite(&old, &ops)
+    let (new, regions) = rewrite(&old, &ops)
         .map_err(|message| ToolError::Failed(format!("{}: {message}", section.path)))?;
     Ok(Pending {
         shown: sandbox.display(&path),
         path,
         old,
         new,
-        region,
+        regions,
         outlined,
     })
+}
+
+/// The error for a section whose cited tag is not the file's current one: it says whether the tag was never given for the file or the file changed since, that nothing was written, and shows the current text of `old`, numbered as `read` numbers it, around the lines the operations target, with `plain`, the current whole-file tag, when all those lines fit in [`RETRY_LINES`] lines. In that case the tag is noted in `sandbox` as shown for exactly those lines, so that a retry citing it may change only them, and for the whole file when they cover it. When they do not fit, no tag is given or noted and the message sends the model to `read` the file. `outlined` says the cited tag was an outline tag, which is never tracked, so the cause is then given for both possibilities.
+fn retry_error(
+    sandbox: &Sandbox,
+    path: &std::path::Path,
+    section: &Section,
+    old: &str,
+    plain: &str,
+    outlined: bool,
+) -> ToolError {
+    let cited = section.tag.trim();
+    let total = old.lines().count();
+    let windows = merged_windows(total, &targets(old, &section.ops));
+    let shown: usize = windows.iter().map(|(low, high)| high - low + 1).sum();
+    let complete = total == 0 || (!windows.is_empty() && shown <= RETRY_LINES);
+    let name = &section.path;
+    let mut cause = if outlined {
+        format!(
+            "{name}: outline tag {cited:?} is not the file's current one (the file changed since \
+             it was read, or the tag was never given for this file)"
+        )
+    } else if sandbox.was_shown(path, cited) {
+        format!("{name} has changed since it was read (you cited tag {cited:?})")
+    } else {
+        format!(
+            "{name}: tag {cited:?} was never given for this file; tags come from the header of \
+             a `read`, `grep`, `edit` or `write` result"
+        )
+    };
+    let lines = numbered(old, &windows);
+    if !complete {
+        return ToolError::Failed(format!(
+            "{cause}. Nothing was written. Your operations target more lines than fit here; some \
+             are below as they are now, the line numbers being the current ones. `read` the \
+             file, then redo the edit with the tag that read returns:\n{lines}"
+        ));
+    }
+    let _ = write!(cause, "; its tag is now {plain}");
+    if windows.first().is_none_or(|first| *first == (1, total)) && windows.len() <= 1 {
+        sandbox.note_shown(path, plain);
+    } else {
+        sandbox.note_partial(path, plain, windows);
+    }
+    ToolError::Failed(format!(
+        "{cause}. Nothing was written. Below are the lines your operations target as they are \
+         now, with context; the line numbers are the current ones. Redo the edit with tag \
+         {plain} against them; it covers only these lines, so `read` the file to change \
+         others:\n{lines}"
+    ))
+}
+
+/// Refuses the operations of `section` when `plain`, the current whole-file tag of `path`, was given only for some lines of `old` by [`retry_error`] and an operation targets a line outside them.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Failed`] naming the lines the tag covers and the lines the operation targets.
+fn refuse_unseen(
+    sandbox: &Sandbox,
+    path: &std::path::Path,
+    section: &Section,
+    old: &str,
+    plain: &str,
+) -> Result<(), ToolError> {
+    let Some(windows) = sandbox.view_of(path, plain) else {
+        return Ok(());
+    };
+    let outside = targets(old, &section.ops)
+        .into_iter()
+        .find(|&(first, last)| {
+            let first = first.max(1);
+            let last = last.max(first);
+            !windows
+                .iter()
+                .any(|&(low, high)| low <= first && last <= high)
+        });
+    let Some((first, last)) = outside else {
+        return Ok(());
+    };
+    let covered: Vec<String> = windows
+        .iter()
+        .map(|(low, high)| format!("{low}-{high}"))
+        .collect();
+    Err(ToolError::Failed(format!(
+        "{}: tag {plain} was given only for lines {} of the file, and an operation targets lines \
+         {first}-{last}. Nothing was written. `read` the file first, then edit with the tag that \
+         read returns",
+        section.path,
+        covered.join(", ")
+    )))
+}
+
+/// The 1-indexed first and last line each of `ops` targets in `old`: where [`place`] puts them, or the lines as the model wrote them when an operation cannot be placed.
+fn targets(old: &str, ops: &[Op]) -> Vec<(usize, usize)> {
+    match place(old, ops) {
+        Ok(placed) => placed
+            .iter()
+            .map(|op| (op.line, op.end.unwrap_or(op.line)))
+            .collect(),
+        Err(_) => ops
+            .iter()
+            .filter_map(|op| op.line.map(|line| (line, op.end.unwrap_or(line))))
+            .collect(),
+    }
+}
+
+/// The lines of a file of `total` lines within [`RETRY_CONTEXT`] lines of any of `spans`, as sorted first and last line pairs with the ones that touch merged; empty when the file or `spans` is.
+fn merged_windows(total: usize, spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut windows: Vec<(usize, usize)> = spans
+        .iter()
+        .map(|&(first, last)| {
+            let high = last.saturating_add(RETRY_CONTEXT).min(total);
+            let low = first.saturating_sub(RETRY_CONTEXT).max(1).min(high);
+            (low, high)
+        })
+        .collect();
+    windows.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(windows.len());
+    for (low, high) in windows {
+        match merged.last_mut() {
+            Some(last) if low <= last.1 + 1 => last.1 = last.1.max(high),
+            _ => merged.push((low, high)),
+        }
+    }
+    merged
+}
+
+/// The lines of `old` in `windows`, numbered as `read` numbers them with each line clipped as `read` clips it, gaps marked, cut after [`RETRY_LINES`] lines with a note; a note instead when the file is empty or `windows` is.
+fn numbered(old: &str, windows: &[(usize, usize)]) -> String {
+    if old.is_empty() {
+        return "[file is empty]".to_owned();
+    }
+    if windows.is_empty() {
+        return "[no line known]".to_owned();
+    }
+    let mut out = String::new();
+    let mut shown = 0usize;
+    let mut cut = false;
+    let mut lines = old.lines().enumerate();
+    let mut at = 0usize;
+    for &(low, high) in windows {
+        if shown == RETRY_LINES {
+            cut = true;
+            break;
+        }
+        let take = (high - low + 1).min(RETRY_LINES - shown);
+        cut |= take < high - low + 1;
+        if shown > 0 {
+            out.push_str("…\n");
+        }
+        for (index, line) in lines.by_ref().skip(low - 1 - at).take(take) {
+            let _ = writeln!(out, "{:>6}\t{}", index + 1, clip(line));
+        }
+        at = low - 1 + take;
+        shown += take;
+    }
+    if cut {
+        out.push_str("[more lines are targeted than shown]");
+    } else {
+        out.pop();
+    }
+    out
 }
 
 /// Whether every operation in `ops` is an insert at line 0, which puts text at the top of the file whatever the file holds, so that it needs no snapshot to be anchored to.
@@ -813,7 +984,7 @@ struct Step {
     lines: Vec<String>,
 }
 
-/// Applies `ops` to `old` and returns the new text and the touched region of it.
+/// Applies `ops` to `old` and returns the new text and the touched regions of it: spans of lines counted from 0 with the end excluded, in order, none overlapping.
 ///
 /// Every operation is checked against the lines of `old`, so line numbers do
 /// not shift as earlier operations apply.
@@ -822,7 +993,7 @@ struct Step {
 ///
 /// Returns a message when a line is out of range, text is missing, or two
 /// operations overlap.
-fn rewrite(old: &str, ops: &[Placed]) -> Result<(String, (usize, usize)), String> {
+fn rewrite(old: &str, ops: &[Placed]) -> Result<(String, Vec<(usize, usize)>), String> {
     let file = Lines::split(old);
     let total = file.bodies.len();
     let mut ranges: Vec<Step> = Vec::new();
@@ -880,7 +1051,9 @@ fn rewrite(old: &str, ops: &[Placed]) -> Result<(String, (usize, usize)), String
     ranges.sort_by_key(|step| step.first);
     if let Some(pair) = ranges.windows(2).find(|w| w[1].first <= w[0].last) {
         return Err(format!(
-            "operations on lines {}-{} and {}-{} overlap",
+            "operations on lines {}-{} and {}-{} overlap; merge them into one operation \
+             covering both (two `substitute`s on one line: one `replace` of the line, or run \
+             them in two calls)",
             pair[0].first, pair[0].last, pair[1].first, pair[1].last
         ));
     }
@@ -896,16 +1069,14 @@ fn rewrite(old: &str, ops: &[Placed]) -> Result<(String, (usize, usize)), String
     inserts.sort_by_key(|(gap, index, _)| (*gap, *index));
 
     let mut out: Vec<String> = Vec::new();
-    let mut low = usize::MAX;
-    let mut high = 0usize;
+    let mut regions: Vec<(usize, usize)> = Vec::new();
     let mut next_insert = inserts.iter().peekable();
     let mut next_range = ranges.iter().peekable();
     let mut line = 1usize;
     loop {
         let gap = line - 1;
         while let Some((_, _, lines)) = next_insert.next_if(|(g, _, _)| *g == gap) {
-            low = low.min(out.len());
-            high = high.max(out.len() + lines.len());
+            regions.push((out.len(), out.len() + lines.len()));
             out.extend(lines.iter().cloned());
         }
         if line > total {
@@ -913,13 +1084,11 @@ fn rewrite(old: &str, ops: &[Placed]) -> Result<(String, (usize, usize)), String
         }
         match next_range.next_if(|step| step.first == line) {
             Some(step) => {
-                low = low.min(out.len());
-                high = high.max(out.len() + step.lines.len());
+                regions.push((out.len(), out.len() + step.lines.len()));
                 out.extend(step.lines.iter().cloned());
                 line = step.last + 1;
                 for (_, _, lines) in inserts.iter().filter(|(g, _, _)| *g == step.last) {
-                    low = low.min(out.len());
-                    high = high.max(out.len() + lines.len());
+                    regions.push((out.len(), out.len() + lines.len()));
                     out.extend(lines.iter().cloned());
                 }
                 while next_insert.next_if(|(g, _, _)| *g <= step.last).is_some() {}
@@ -930,34 +1099,82 @@ fn rewrite(old: &str, ops: &[Placed]) -> Result<(String, (usize, usize)), String
             }
         }
     }
-    let region = if low == usize::MAX {
-        (0, 0)
-    } else {
-        (low, high)
-    };
-    Ok((file.join(out), region))
+    Ok((file.join(out), merged(regions)))
 }
 
-/// Shows the lines of `text` in `region` with context, numbered.
-fn preview(text: &str, region: (usize, usize)) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let from = region.0.saturating_sub(PREVIEW_CONTEXT).min(lines.len());
-    let mut to = (region.1 + PREVIEW_CONTEXT).min(lines.len());
-    let mut note = "";
-    if to - from > PREVIEW_LINES {
-        to = from + PREVIEW_LINES;
-        note = "\n[preview truncated]";
+/// `regions`, spans of lines counted from 0 with the end excluded, in order, with those that overlap or touch joined into one; a span with no lines marks where lines were removed.
+fn merged(mut regions: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    regions.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(regions.len());
+    for (low, high) in regions {
+        match joined.last_mut() {
+            Some(last) if low <= last.1 => last.1 = last.1.max(high),
+            _ => joined.push((low, high)),
+        }
     }
-    if from == to {
+    joined
+}
+
+/// Shows the lines of `text` in `regions`, spans of lines counted from 0 with the end excluded, with [`PREVIEW_CONTEXT`] line around each, numbered, at most [`PREVIEW_LINES`] in all. What does not fit is left out with a note naming the lines of `path` to read for it.
+fn preview(text: &str, regions: &[(usize, usize)], path: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
         return "[file is now empty]".to_string();
     }
-    let body = lines[from..to]
-        .iter()
-        .enumerate()
-        .map(|(i, line)| format!("{:>6}\t{line}", from + i + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{body}{note}")
+    let mut windows: Vec<(usize, usize)> = Vec::with_capacity(regions.len().max(1));
+    for &(low, high) in regions.iter().chain(regions.is_empty().then_some(&(0, 0))) {
+        let from = low.saturating_sub(PREVIEW_CONTEXT).min(lines.len());
+        let to = (high + PREVIEW_CONTEXT).min(lines.len());
+        match windows.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => windows.push((from, to)),
+        }
+    }
+    let mut out = String::new();
+    let mut left = PREVIEW_LINES;
+    let mut cut = None;
+    for (index, &(from, to)) in windows.iter().enumerate() {
+        if left == 0 {
+            cut = Some(from);
+            break;
+        }
+        if index > 0 {
+            out.push_str("…\n");
+        }
+        let shown_to = to.min(from + left);
+        for (offset, line) in lines[from..shown_to].iter().enumerate() {
+            let _ = writeln!(out, "{:>6}\t{}", from + offset + 1, clip(line));
+        }
+        left -= shown_to - from;
+        if shown_to < to {
+            cut = Some(shown_to);
+            break;
+        }
+    }
+    match cut {
+        Some(cut) => {
+            let more: usize = regions
+                .iter()
+                .map(|&(low, high)| {
+                    if low >= cut {
+                        (high - low).max(1)
+                    } else {
+                        high.saturating_sub(cut)
+                    }
+                })
+                .sum();
+            let end = windows.last().map_or(cut, |window| window.1);
+            let _ = write!(
+                out,
+                "[... {more} more changed lines; read {path}:{}-{end}]",
+                cut + 1
+            );
+        }
+        None => {
+            out.truncate(out.trim_end().len());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1006,6 +1223,76 @@ mod tests {
         assert_eq!(out.changes.len(), 1);
         assert_eq!(out.changes[0].old, "a\nb\nc\n");
         assert_eq!(out.changes[0].new, "a\nB\nc\n");
+    }
+
+    /// Six operations in one file preview each changed line with one line of context around it and nothing between them, within the cap.
+    #[tokio::test]
+    async fn previews_each_changed_region_alone() {
+        let (tool, dir) = tool("edit-six");
+        let body: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+        let t = put(&dir, "f.txt", &body);
+        let ops: Vec<Value> = [10, 50, 90, 130, 170, 190]
+            .iter()
+            .map(|line| json!({ "op": "replace", "line": line, "text": "changed" }))
+            .collect();
+        let out = tool
+            .call(call("f.txt", &t, Value::Array(ops)))
+            .await
+            .unwrap();
+        let numbered = out.text.lines().filter(|l| l.contains('\t')).count();
+        assert_eq!(numbered, 18, "{}", out.text);
+        assert!(
+            out.text
+                .contains("     9\tline 9\n    10\tchanged\n    11\tline 11\n…\n")
+        );
+        assert!(!out.text.contains("line 20\n"));
+        assert!(!out.text.contains("more changed lines"));
+    }
+
+    /// A preview longer than 24 lines stops there and names how many changed lines and which lines to read.
+    #[tokio::test]
+    async fn long_previews_say_what_to_read() {
+        let (tool, dir) = tool("edit-long");
+        let body: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let t = put(&dir, "f.txt", &body);
+        let text = (1..=40)
+            .map(|n| format!("new {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = tool
+            .call(call(
+                "f.txt",
+                &t,
+                json!([{ "op": "replace", "line": 11, "end": 20, "text": text }]),
+            ))
+            .await
+            .unwrap();
+        let numbered = out.text.lines().filter(|l| l.contains('\t')).count();
+        assert_eq!(numbered, PREVIEW_LINES, "{}", out.text);
+        assert!(
+            out.text
+                .contains("[... 17 more changed lines; read f.txt:34-51]"),
+            "{}",
+            out.text
+        );
+    }
+
+    /// A line longer than `read` shows is clipped in the preview, as it is when read.
+    #[tokio::test]
+    async fn previews_clip_long_lines() {
+        let (tool, dir) = tool("edit-clip");
+        let long = format!("{} UNIQUE {}", "m".repeat(50_000), "m".repeat(50_000));
+        let t = put(&dir, "f.txt", &format!("a\n{long}\nc\n"));
+        let out = tool
+            .call(call(
+                "f.txt",
+                &t,
+                json!([{ "op": "substitute", "line": 2, "find": "UNIQUE", "text": "MMM" }]),
+            ))
+            .await
+            .unwrap();
+        assert!(out.text.len() < 3_000, "{}", out.text.len());
+        assert!(out.text.contains("tag "));
     }
 
     /// A range is replaced by any number of lines.
@@ -1219,6 +1506,8 @@ mod tests {
     async fn stale_tag_is_rejected() {
         let (tool, dir) = tool("edit-stale");
         let t = put(&dir, "f.txt", "a\nb\n");
+        tool.sandbox
+            .note_shown(&dir.canonicalize().unwrap().join("f.txt"), &t);
         std::fs::write(dir.join("f.txt"), "a\nchanged\n").unwrap();
         let result = tool
             .call(call(
@@ -1227,7 +1516,9 @@ mod tests {
                 json!([{ "op": "replace", "line": 1, "text": "x" }]),
             ))
             .await;
-        assert!(matches!(result, Err(ToolError::Failed(m)) if m.contains("read the file again")));
+        assert!(
+            matches!(result, Err(ToolError::Failed(m)) if m.contains("has changed since it was read") && m.contains("Nothing was written"))
+        );
         assert_eq!(get(&dir, "f.txt"), "a\nchanged\n");
     }
 
@@ -1505,7 +1796,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("has changed since it was read"), "{error}");
+        assert!(error.contains("was never given for this file"), "{error}");
         let outline = tool
             .call(call(
                 "f.txt",
@@ -1515,7 +1806,8 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(outline.contains("it is now O"), "{outline}");
+        assert!(outline.contains("outline tag"), "{outline}");
+        assert!(outline.contains("its tag is now"), "{outline}");
     }
 
     /// The approval prompt shows the old and new lines.
@@ -1745,7 +2037,7 @@ mod tests {
             path,
             old: "old\n".into(),
             new: "new\n".into(),
-            region: (0, 1),
+            regions: vec![(0, 1)],
             outlined: false,
         };
         let pending = vec![item(dir.join("a.txt")), item(dir.join("missing/b.txt"))];
@@ -1808,5 +2100,236 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(get(&dir, "f.rs"), "C\n");
+    }
+
+    /// A tag never given for the file says so, and the error carries the current tag and the targeted lines, so that a retry with that tag is accepted.
+    #[tokio::test]
+    async fn unknown_tag_error_carries_what_a_retry_needs() {
+        let (tool, dir) = tool("edit-unknown");
+        let text: String = (1..=20).map(|n| format!("l{n}\n")).collect();
+        put(&dir, "f.txt", &text);
+        let error = tool
+            .call(call(
+                "f.txt",
+                "0000",
+                json!([{ "op": "replace", "line": 10, "text": "x" }]),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was never given for this file"), "{error}");
+        assert!(error.contains("Nothing was written"), "{error}");
+        assert!(
+            error.contains("     7\tl7\n") && error.contains("    13\tl13"),
+            "{error}"
+        );
+        assert!(!error.contains("l6\n") && !error.contains("l14"), "{error}");
+        assert_eq!(get(&dir, "f.txt"), text);
+        let current = tag(text.as_bytes());
+        assert!(error.contains(&current), "{error}");
+        let retried = tool
+            .call(call(
+                "f.txt",
+                &current,
+                json!([{ "op": "replace", "line": 10, "text": "x" }]),
+            ))
+            .await;
+        assert!(retried.is_ok(), "{retried:?}");
+    }
+
+    /// A tag the model was shown for an earlier state is stale; windows of several operations merge and the lines shown are capped.
+    #[tokio::test]
+    async fn stale_tag_error_merges_windows_and_caps_lines() {
+        let (tool, dir) = tool("edit-stale-windows");
+        let text: String = (1..=400).map(|n| format!("l{n}\n")).collect();
+        let old = put(&dir, "f.txt", &text);
+        tool.sandbox
+            .note_shown(&dir.canonicalize().unwrap().join("f.txt"), &old);
+        std::fs::write(dir.join("f.txt"), format!("{text}more\n")).unwrap();
+        let near = json!([
+            { "op": "replace", "line": 10, "text": "x" },
+            { "op": "replace", "line": 12, "text": "y" }
+        ]);
+        let error = tool
+            .call(call("f.txt", &old, near))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("has changed since it was read"), "{error}");
+        assert_eq!(error.matches("l10\n").count(), 1, "{error}");
+        assert!(
+            error.contains("     7\tl7") && error.contains("    15\tl15"),
+            "{error}"
+        );
+        assert!(!error.contains("…"), "{error}");
+        let wide = json!([{ "op": "delete", "line": 1, "end": 300 }]);
+        let error = tool
+            .call(call("f.txt", &old, wide))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("[more lines are targeted than shown]"),
+            "{error}"
+        );
+        assert!(error.contains("`read` the file"), "{error}");
+        assert!(
+            !error.contains(&tag(format!("{text}more\n").as_bytes())),
+            "{error}"
+        );
+    }
+
+    /// An overlap error says how to merge the operations.
+    #[tokio::test]
+    async fn overlap_error_says_how_to_merge() {
+        let (tool, dir) = tool("edit-overlap");
+        let t = put(&dir, "f.txt", "abc\n");
+        let error = tool
+            .call(call(
+                "f.txt",
+                &t,
+                json!([
+                    { "op": "substitute", "line": 1, "find": "a", "text": "x" },
+                    { "op": "substitute", "line": 1, "find": "c", "text": "y" }
+                ]),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("overlap; merge them into one operation"),
+            "{error}"
+        );
+    }
+
+    /// The path of `name` in `dir` as the sandbox keys files by.
+    fn keyed(dir: &std::path::Path, name: &str) -> PathBuf {
+        dir.canonicalize().unwrap().join(name)
+    }
+
+    /// The current tag the error gives covers only the lines it showed: a retry that changes other lines is refused, one inside them is accepted, and a `read` of the file lifts the limit.
+    #[tokio::test]
+    async fn the_retry_tag_covers_only_the_lines_shown() {
+        let (tool, dir) = tool("edit-partial");
+        let text: String = (1..=30).map(|n| format!("l{n}\n")).collect();
+        put(&dir, "f.txt", &text);
+        let current = tag(text.as_bytes());
+        let ops = |line: u64| json!([{ "op": "replace", "line": line, "text": "x" }]);
+        let error = tool
+            .call(call("f.txt", "0000", ops(10)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("its tag is now {current}")),
+            "{error}"
+        );
+        assert!(error.contains("covers only these lines"), "{error}");
+        let outside = tool
+            .call(call("f.txt", &current, ops(25)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(outside.contains("given only for lines 7-13"), "{outside}");
+        assert!(outside.contains("targets lines 25-25"), "{outside}");
+        assert!(outside.contains("`read` the file first"), "{outside}");
+        let untagged = tool
+            .call(json!({ "files": [{ "path": "f.txt", "ops": ops(10) }] }))
+            .await;
+        assert!(untagged.is_err());
+        assert_eq!(get(&dir, "f.txt"), text);
+        crate::tools::Read::new(tool.sandbox.clone())
+            .call(json!({ "path": "f.txt" }))
+            .await
+            .unwrap();
+        let lifted = tool.call(call("f.txt", &current, ops(25))).await;
+        assert!(lifted.is_ok(), "{lifted:?}");
+        assert!(get(&dir, "f.txt").contains("x\n"));
+    }
+
+    /// An error whose lines were cut at the cap gives and registers no tag, so that nothing the model did not see can be edited with it.
+    #[tokio::test]
+    async fn a_cut_error_gives_no_tag() {
+        let (tool, dir) = tool("edit-cut");
+        let text: String = (1..=400).map(|n| format!("l{n}\n")).collect();
+        put(&dir, "f.txt", &text);
+        let current = tag(text.as_bytes());
+        let wide = json!([{ "op": "delete", "line": 1, "end": 300 }]);
+        let error = tool
+            .call(call("f.txt", "0000", wide))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains(&current), "{error}");
+        assert!(error.contains("`read` the file"), "{error}");
+        assert!(!tool.sandbox.was_shown(&keyed(&dir, "f.txt"), &current));
+        assert!(
+            tool.sandbox
+                .view_of(&keyed(&dir, "f.txt"), &current)
+                .is_none()
+        );
+        let untagged = tool
+            .call(json!({ "files": [{ "path": "f.txt", "ops": [{ "op": "delete", "line": 1 }] }] }))
+            .await;
+        assert!(matches!(untagged, Err(ToolError::InvalidArguments(_))));
+    }
+
+    /// A stale or unknown outline tag gets the same cause text and windows, with the plain tag, and only the shown lines can then be edited.
+    #[tokio::test]
+    async fn outline_tags_get_windows_too() {
+        let (tool, dir) = tool("edit-outline-stale");
+        let text: String = (1..=30).map(|n| format!("l{n}\n")).collect();
+        put(&dir, "f.txt", &text);
+        let current = tag(text.as_bytes());
+        let error = tool
+            .call(call(
+                "f.txt",
+                "O0000",
+                json!([{ "op": "replace", "line": 10, "text": "x" }]),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outline tag"), "{error}");
+        assert!(
+            error.contains(&format!("its tag is now {current}")),
+            "{error}"
+        );
+        assert!(error.contains("    10\tl10"), "{error}");
+        let outside = tool
+            .call(call(
+                "f.txt",
+                &current,
+                json!([{ "op": "replace", "line": 25, "text": "x" }]),
+            ))
+            .await;
+        assert!(outside.is_err());
+        let inside = tool
+            .call(call(
+                "f.txt",
+                &current,
+                json!([{ "op": "replace", "line": 11, "text": "x" }]),
+            ))
+            .await;
+        assert!(inside.is_ok(), "{inside:?}");
+    }
+
+    /// Lines in the error are clipped as `read` clips them.
+    #[tokio::test]
+    async fn long_lines_in_the_error_are_clipped() {
+        let (tool, dir) = tool("edit-clip");
+        let text = format!("a\n{}\nc\n", "m".repeat(50_000));
+        put(&dir, "f.txt", &text);
+        let error = tool
+            .call(call(
+                "f.txt",
+                "0000",
+                json!([{ "op": "replace", "line": 2, "text": "x" }]),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[line truncated]"), "{error}");
+        assert!(error.len() < 5_000, "{}", error.len());
     }
 }

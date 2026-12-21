@@ -143,6 +143,7 @@ fn context_on<'a>(
         refresh: None,
         notebook: None,
         window,
+        ceiling: None,
         checkpoint: None,
         hooks: None,
         routing: None,
@@ -163,10 +164,10 @@ async fn compacts_past_the_threshold_before_the_request() {
     let model = Script::new(vec![say("answered")], Vec::new());
     let registry = Registry::new();
     let approvals = deny_all();
-    let mut history = earlier_turns(500, 900);
+    let mut history = earlier_turns(40_000, 90_000);
     let events = Mutex::new(Vec::new());
     run_turn(
-        &context_on(&model, &registry, &approvals, Some(1_000)),
+        &context_on(&model, &registry, &approvals, Some(100_000)),
         &mut history,
         "next".into(),
         &|event| events.lock().unwrap().push(event),
@@ -184,7 +185,7 @@ async fn compacts_past_the_threshold_before_the_request() {
         panic!("no compaction recorded");
     };
     assert_eq!(compaction.first_kept, 2);
-    assert_eq!(compaction.tokens_before, 901);
+    assert_eq!(compaction.tokens_before, 90_001);
     let events = events.lock().unwrap();
     assert!(events.iter().any(|event| matches!(
         event,
@@ -192,7 +193,7 @@ async fn compacts_past_the_threshold_before_the_request() {
     )));
     assert!(events.iter().any(|event| matches!(
         event,
-        AgentEvent::Used(tokens) if tokens.context() > 0 && tokens.context() < 850
+        AgentEvent::Used(tokens) if tokens.context() > 0 && tokens.context() < 85_000
     )));
 }
 
@@ -206,16 +207,17 @@ async fn the_summarizer_writes_the_summary() {
             model: fast.clone(),
             name: "fast-1".to_owned(),
             effort: Some(omc_providers::Effort::Low),
+            window: None,
         }),
         fallback: None,
     };
     let registry = Registry::new();
     let approvals = deny_all();
-    let mut history = earlier_turns(500, 900);
+    let mut history = earlier_turns(40_000, 90_000);
     run_turn(
         &Context {
             routing: Some(&routing),
-            ..context_on(&model, &registry, &approvals, Some(1_000))
+            ..context_on(&model, &registry, &approvals, Some(100_000))
         },
         &mut history,
         "next".into(),
@@ -306,10 +308,10 @@ async fn a_failed_summary_at_the_threshold_lets_the_turn_go_on() {
     );
     let registry = Registry::new();
     let approvals = deny_all();
-    let mut history = earlier_turns(500, 900);
+    let mut history = earlier_turns(40_000, 90_000);
     let failures = Mutex::new(0);
     run_turn(
-        &context_on(&model, &registry, &approvals, Some(1_000)),
+        &context_on(&model, &registry, &approvals, Some(100_000)),
         &mut history,
         "next".into(),
         &|event| {
@@ -344,7 +346,7 @@ async fn a_compaction_is_saved_in_the_journal() {
     let _ = std::fs::remove_file(&path);
     let (journal, mut history) = crate::Journal::open(&path, None).unwrap();
     let scribe = journal.scribe();
-    for message in earlier_turns(500, 900) {
+    for message in earlier_turns(40_000, 90_000) {
         scribe.append(&message).unwrap();
         history.push(message);
     }
@@ -352,7 +354,7 @@ async fn a_compaction_is_saved_in_the_journal() {
     let registry = Registry::new();
     let approvals = deny_all();
     run_turn_recorded(
-        &context_on(&model, &registry, &approvals, Some(1_000)),
+        &context_on(&model, &registry, &approvals, Some(100_000)),
         &mut history,
         "next".into(),
         &|_| {},
@@ -378,14 +380,14 @@ async fn a_failed_compaction_is_saved_as_a_lost_turn() {
     let _ = std::fs::remove_file(&path);
     let (journal, mut history) = crate::Journal::open(&path, None).unwrap();
     let scribe = journal.scribe();
-    for message in earlier_turns(500, 900) {
+    for message in earlier_turns(40_000, 90_000) {
         scribe.append(&message).unwrap();
         history.push(message);
     }
     let model = Script::new(Vec::new(), vec![say("")]);
     let registry = Registry::new();
     let approvals = deny_all();
-    let context = context_on(&model, &registry, &approvals, Some(1_000));
+    let context = context_on(&model, &registry, &approvals, Some(100_000));
     let mark = |id: &str| crate::Mark {
         id: id.to_owned(),
         text: "/compact".to_owned(),
@@ -718,9 +720,9 @@ async fn a_blocked_automatic_compaction_lets_the_turn_go_on() {
     let blocking = Guarding::new(crate::Compacting::Blocked("not now".into()));
     let context = Context {
         hooks: Some(&blocking),
-        ..context_on(&model, &registry, &approvals, Some(1_000))
+        ..context_on(&model, &registry, &approvals, Some(100_000))
     };
-    let mut history = earlier_turns(500, 900);
+    let mut history = earlier_turns(40_000, 90_000);
     run_turn(&context, &mut history, "next".into(), &|_| {})
         .await
         .unwrap();
@@ -757,9 +759,9 @@ async fn an_approved_plan_survives_a_compaction() {
             images: Vec::new(),
         }]),
     ];
-    history.extend(earlier_turns(500, 900));
+    history.extend(earlier_turns(40_000, 90_000));
     run_turn(
-        &context_on(&model, &registry, &approvals, Some(1_000)),
+        &context_on(&model, &registry, &approvals, Some(100_000)),
         &mut history,
         "next".into(),
         &|_| {},
@@ -801,4 +803,883 @@ fn audio_counts_toward_the_context_and_is_named_in_the_transcript() {
     ];
     let text = crate::compaction::transcript(&history, &[0, 1]);
     assert!(text.contains("[User attached 2 audio clip(s)]"), "{text}");
+}
+
+/// Hooks that keep every reduction they are told of, and count the reductions declined, those of the subagents they are given for too.
+#[derive(Default)]
+pub(crate) struct Reductions {
+    /// What they were told, in order.
+    pub(crate) told: std::sync::Arc<Mutex<Vec<crate::Reduction>>>,
+    /// How many times they were told a reduction was declined.
+    pub(crate) declined: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl crate::Hooks for Reductions {
+    /// Lets every call pass.
+    async fn before_tool(
+        &self,
+        _call: &omc_providers::ToolCall,
+        _arguments: &serde_json::Value,
+    ) -> crate::Screened {
+        crate::Screened::default()
+    }
+
+    /// Adds nothing to a result.
+    async fn after_tool(
+        &self,
+        _call: &omc_providers::ToolCall,
+        _arguments: &serde_json::Value,
+        _output: &str,
+    ) -> crate::Followed {
+        crate::Followed::default()
+    }
+
+    /// Keeps `reduction`.
+    fn reduced(&self, reduction: &crate::Reduction) {
+        self.told.lock().unwrap().push(*reduction);
+    }
+
+    /// Lets every turn end.
+    async fn stop(&self, _answer: &str, _again: bool) -> Option<String> {
+        None
+    }
+
+    /// Hooks that keep what the subagent is told with the rest.
+    fn for_subagent(&self, _id: &str, _kind: &str) -> std::sync::Arc<dyn crate::Hooks> {
+        std::sync::Arc::new(Reductions {
+            told: self.told.clone(),
+            declined: self.declined.clone(),
+        })
+    }
+
+    /// Counts the look that found a reduction not worth its cost.
+    fn declined(&self) {
+        self.declined
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The estimate of a whole context counts the tool specs, and the tool specs count their schemas.
+#[test]
+fn the_estimate_counts_the_tool_specs() {
+    let history = vec![Message::User("hello".into())];
+    let plain = crate::compaction::estimated(&history, &crate::compaction::Prefix::of("sys"));
+    let tooled = crate::compaction::estimated(
+        &history,
+        &crate::compaction::Prefix {
+            system: "sys",
+            tools: 500,
+        },
+    );
+    assert_eq!(tooled, plain + 500);
+    let spec = omc_providers::ToolSpec {
+        name: "ab".into(),
+        description: "cd".into(),
+        schema: serde_json::json!({}),
+    };
+    assert_eq!(crate::agent::spec_tokens(&[spec]), 2);
+}
+
+/// A tool of the name given whose every call gives a different text of as many lines as the number given, about 5.5 tokens each.
+struct Bulk(&'static str, usize);
+
+#[async_trait]
+impl omc_tools::Tool for Bulk {
+    /// Returns the name it was made with.
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    /// Says what the tool does.
+    fn description(&self) -> &'static str {
+        "Gives a lot of text."
+    }
+
+    /// Takes a number.
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}})
+    }
+
+    /// Gives text as long as the tool was made for, made of the number it was given.
+    async fn call(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<omc_tools::ToolOutput, omc_tools::ToolError> {
+        let n = args["n"].as_u64().unwrap_or_default();
+        Ok(omc_tools::ToolOutput::new(
+            format!("line {n} of the output\n").repeat(self.1),
+        ))
+    }
+}
+
+/// `replies` replies that each call the tool `name`, then an answer.
+fn bulk_turns(name: &str, replies: usize) -> Vec<Result<Reply, ProviderError>> {
+    let mut turns: Vec<Result<Reply, ProviderError>> = (0..replies)
+        .map(|n| {
+            Ok(Reply {
+                tool_calls: vec![omc_providers::ToolCall {
+                    id: format!("b{n}"),
+                    name: name.into(),
+                    arguments: serde_json::json!({ "n": n }),
+                }],
+                ..Reply::default()
+            })
+        })
+        .collect();
+    turns.push(say("done"));
+    turns
+}
+
+/// A model that answers as a provider does: it gives the replies of `inner` and says each request took in the system prompt, the tool specs and the messages, as `ratio` times what [`crate::compaction::estimate`] counts, and charges what an Opus model does when `priced`.
+struct Counting {
+    /// The model that makes the replies.
+    inner: Script,
+    /// How many tokens it counts for each token the estimate counts.
+    ratio: f64,
+    /// Whether it says what it charges.
+    priced: bool,
+}
+
+#[async_trait]
+impl ChatModel for Counting {
+    /// Answers like `inner`, and says what the request took.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        let counted = (request.system.len() as u64).div_ceil(4)
+            + crate::agent::spec_tokens(request.tools)
+            + request
+                .messages
+                .iter()
+                .map(crate::compaction::estimate)
+                .sum::<u64>();
+        let summary = request.system.contains("checkpoint summaries");
+        let mut reply = self.inner.complete(request, sink).await?;
+        if !summary {
+            reply.tokens = Some(Tokens {
+                input: (counted as f64 * self.ratio) as u64,
+                ..Tokens::default()
+            });
+        }
+        Ok(reply)
+    }
+
+    /// The prices of an Opus model: 25 times as much to write a cache entry as to read one.
+    fn pricing(&self) -> Option<(omc_providers::Pricing, omc_providers::Retention)> {
+        self.priced.then_some((
+            omc_providers::Pricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.20,
+                cache_write: 5.0,
+                cache_write_long: 8.0,
+            },
+            omc_providers::Retention::Short,
+        ))
+    }
+}
+
+/// A turn context over a window of a million tokens with a ceiling of `ceiling` tokens, the system prompt `system` and the hooks `hooks`.
+fn gated<'a>(
+    model: &'a dyn ChatModel,
+    registry: &'a Registry,
+    approvals: &'a crate::Approvals,
+    hooks: &'a Reductions,
+    system: &'a str,
+    ceiling: u64,
+) -> Context<'a> {
+    Context {
+        model,
+        registry,
+        approvals,
+        system,
+        effort: None,
+        refresh: None,
+        notebook: None,
+        window: Some(1_000_000),
+        ceiling: Some(ceiling),
+        checkpoint: None,
+        hooks: Some(hooks),
+        routing: None,
+    }
+}
+
+/// Routing whose summaries are written by a model that does not say what it charges.
+fn unpriced_summaries() -> crate::Routing {
+    crate::Routing {
+        summarizer: Some(crate::Picked {
+            model: std::sync::Arc::new(Script::new(Vec::new(), Vec::new())),
+            name: "summarizer".to_owned(),
+            effort: None,
+            window: None,
+        }),
+        fallback: None,
+    }
+}
+
+/// A run of `replies` replies at `ceiling` that each call the tool `name`, which gives about 5,000 tokens, with a prefix of 27,500 tokens and a provider that counts `ratio` times the estimate; the model, the history and what the hooks were told.
+async fn stress(
+    name: &'static str,
+    replies: usize,
+    ceiling: u64,
+    ratio: f64,
+) -> (Vec<Message>, Reductions) {
+    let model = Counting {
+        inner: Script::new(bulk_turns(name, replies), Vec::new()),
+        ratio,
+        priced: true,
+    };
+    let mut registry = Registry::new();
+    registry.register(Bulk(name, 900));
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let system = "z".repeat(110_000);
+    let routing = unpriced_summaries();
+    let context = Context {
+        routing: Some(&routing),
+        ..gated(&model, &registry, &approvals, &reductions, &system, ceiling)
+    };
+    let mut history = Vec::new();
+    run_turn(&context, &mut history, "go".into(), &|_| {})
+        .await
+        .unwrap();
+    (history, reductions)
+}
+
+/// At a ceiling of 100,000 with a prefix of 27,500 tokens and 5,000 tokens a reply, nothing is done before the context is about 147,000 tokens, where a reduction by summary pays for the first time; it leaves the request at the prefix, the room for a summary and the tail kept, on the scale the provider counts, and every reduction was worth at least twice its cost.
+#[tokio::test]
+async fn a_context_at_the_ceiling_is_reduced_only_when_it_pays() {
+    let (_, reductions) = stress("skill", 60, 100_000, 1.0).await;
+    let told = reductions.told.lock().unwrap().clone();
+    let first = told.first().expect("a reduction");
+    assert!(
+        (140_000..=170_000).contains(&first.tokens_before),
+        "{first:?}"
+    );
+    assert_eq!(
+        (first.kind, first.cause),
+        (crate::ReductionKind::Compact, "grew")
+    );
+    let expected = 27_500 + crate::compaction::SUMMARY_RESERVE_TOKENS + 20_000;
+    assert!(first.tokens_after > 27_500, "{first:?}");
+    assert!(first.tokens_after <= expected + expected / 10, "{first:?}");
+    assert!(told.len() <= 3, "{told:?}");
+    for reduction in &told {
+        let forecast = reduction.forecast.expect("weighed");
+        assert!(forecast.saving >= 2 * forecast.cost, "{reduction:?}");
+        assert!(reduction.tokens_before >= 140_000, "{reduction:?}");
+    }
+    assert!(
+        reductions
+            .declined
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
+}
+
+/// Where the outputs can be left out, that is the deep reduction: it leaves at most half of the request, and the size it reports for it is the size the provider counts for the next request, though the provider counts 1.3 times the estimate.
+#[tokio::test]
+async fn leaving_outputs_out_is_reported_on_the_providers_scale() {
+    let (history, reductions) = stress("bulk", 60, 100_000, 1.3).await;
+    let told = reductions.told.lock().unwrap().clone();
+    let first = told.first().expect("a reduction");
+    assert_eq!(
+        (first.kind, first.cause),
+        (crate::ReductionKind::Prune, "grew")
+    );
+    assert!(first.tokens_after * 2 <= first.tokens_before, "{first:?}");
+    let at = history
+        .iter()
+        .position(|message| matches!(message, Message::Pruning(_)))
+        .expect("a pruning");
+    let next = history[at..]
+        .iter()
+        .find_map(|message| match message {
+            Message::Assistant(reply) => reply.tokens,
+            _ => None,
+        })
+        .expect("a reply after it")
+        .context();
+    let gap = next.abs_diff(first.tokens_after);
+    assert!(
+        gap * 100 <= next * 3,
+        "{next} counted, {} said",
+        first.tokens_after
+    );
+}
+
+/// A context that grows by 1,200 tokens a reply at a ceiling of 200,000 is left alone until it is there, and is reduced about once in a hundred replies after that.
+#[tokio::test]
+async fn a_slow_context_is_reduced_about_every_hundred_replies() {
+    let model = Counting {
+        inner: Script::new(bulk_turns("bulk", 400), Vec::new()),
+        ratio: 1.0,
+        priced: true,
+    };
+    let mut registry = Registry::new();
+    registry.register(Bulk("bulk", 200));
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let system = "z".repeat(80_000);
+    let routing = unpriced_summaries();
+    let context = Context {
+        routing: Some(&routing),
+        ..gated(&model, &registry, &approvals, &reductions, &system, 200_000)
+    };
+    let mut history = Vec::new();
+    run_turn(&context, &mut history, "go".into(), &|_| {})
+        .await
+        .unwrap();
+    let told = reductions.told.lock().unwrap().clone();
+    assert!((1..=4).contains(&told.len()), "{told:?}");
+    assert!(told[0].tokens_before >= 200_000, "{:?}", told[0]);
+    for reduction in &told {
+        let replies = reduction.replies_since_previous;
+        assert!(replies.is_none_or(|replies| replies >= 90), "{reduction:?}");
+    }
+}
+
+/// A history whose request counted `prefix + old` tokens at the first of `replies` replies and `growth` more at each later one, ending in a prompt of `growth` tokens.
+fn counted_history(prefix: u64, old: u64, replies: u64, growth: u64) -> Vec<Message> {
+    let mut history = vec![Message::User("o".repeat(old as usize * 4))];
+    for reply in 0..replies {
+        history.push(Message::Assistant(Reply {
+            tokens: Some(Tokens {
+                input: prefix + old + reply * growth,
+                ..Tokens::default()
+            }),
+            ..Reply::default()
+        }));
+        history.push(Message::User("u".repeat(growth as usize * 4)));
+    }
+    history
+}
+
+/// A request of 100,000 tokens at the ceiling, growing 5,000 a reply, would be reduced to about 45,000 for more than it saves: it is left alone, nothing is written, and the look is counted; the same history past the window's limit is reduced whatever it costs, and says so.
+#[tokio::test]
+async fn a_reduction_that_does_not_pay_waits_unless_the_limit_is_passed() {
+    let model = Script::new(Vec::new(), Vec::new());
+    let registry = Registry::new();
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let prefix = crate::compaction::Prefix {
+        system: "",
+        tools: 20_000,
+    };
+    let mut history = counted_history(20_000, 30_000, 10, 5_000);
+    let before = history.len();
+    let context = gated(&model, &registry, &approvals, &reductions, "", 100_000);
+    let made = crate::agent::make_room(
+        &context,
+        &mut history,
+        &prefix,
+        crate::agent::Cause::Grew,
+        &|_| {},
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(made, crate::agent::Outcome::Declined);
+    assert_eq!(history.len(), before);
+    assert_eq!(model.summary_requests(), 0);
+    assert_eq!(
+        reductions
+            .declined
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let limited = Context {
+        window: Some(65_000),
+        ..gated(&model, &registry, &approvals, &reductions, "", 100_000)
+    };
+    let made = crate::agent::make_room(
+        &limited,
+        &mut history,
+        &prefix,
+        crate::agent::Cause::Grew,
+        &|_| {},
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(made, crate::agent::Outcome::Reduced);
+    assert_eq!(model.summary_requests(), 1);
+    let told = reductions.told.lock().unwrap().clone();
+    assert_eq!(
+        (told[0].kind, told[0].cause),
+        (crate::ReductionKind::Compact, "limit")
+    );
+}
+
+/// A provider's count of an earlier request corrects the estimate of the request after a reduction, which has no count of its own: with a count of 1.5 times the estimate, the estimate is scaled by 1.5.
+#[test]
+fn the_estimate_is_calibrated_against_the_providers_count() {
+    let prefix = crate::compaction::Prefix::of("");
+    let mut history = vec![
+        Message::User("u".repeat(400)),
+        Message::Assistant(Reply {
+            tokens: Some(Tokens {
+                input: 150,
+                ..Tokens::default()
+            }),
+            ..Reply::default()
+        }),
+    ];
+    assert_eq!(crate::compaction::calibration(&history, &prefix), 1.5);
+    history.push(Message::Pruning(omc_providers::Pruning::default()));
+    assert_eq!(crate::compaction::context_tokens(&history, &prefix), 150);
+    assert_eq!(crate::compaction::estimated(&history, &prefix), 100);
+}
+
+/// A read made again is no longer left out between reductions, since that rewrote the cache for a small saving: nothing is written until a reduction pays.
+#[tokio::test]
+async fn a_repeated_read_alone_writes_nothing() {
+    let model = Script::new(vec![say("done")], Vec::new());
+    let registry = Registry::new();
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let read = |id: &str| calling(id, "read", serde_json::json!({"path": "a"}));
+    let mut history = vec![
+        Message::User("go".into()),
+        read("a"),
+        bash_output("a", 'x', 500),
+        read("b"),
+        bash_output("b", 'x', 500),
+    ];
+    let context = gated(&model, &registry, &approvals, &reductions, "", 100_000);
+    run_turn(&context, &mut history, "again".into(), &|_| {})
+        .await
+        .unwrap();
+    assert!(
+        !history
+            .iter()
+            .any(|message| matches!(message, Message::Pruning(_)))
+    );
+}
+
+/// A model over [`Counting`] that says its prompt cache is cold before the request numbered `cold_at`, counted from nothing, and counts the reductions it is told of.
+struct Chilly {
+    /// The model that answers.
+    inner: Counting,
+    /// How many requests were answered.
+    asked: std::sync::atomic::AtomicUsize,
+    /// Before which request the cache is cold, when it is.
+    cold_at: Option<usize>,
+    /// How many reductions it was told of.
+    reduced: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl ChatModel for Chilly {
+    /// Answers like `inner` and counts the request.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        let reply = self.inner.complete(request, sink).await;
+        if reply.is_ok() {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        reply
+    }
+
+    /// Counts the reduction.
+    fn reduced(&self) {
+        self.reduced
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Cold before the request numbered `cold_at`.
+    fn cache_cold(&self) -> bool {
+        self.cold_at == Some(self.asked.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// What `inner` charges.
+    fn pricing(&self) -> Option<(omc_providers::Pricing, omc_providers::Retention)> {
+        self.inner.pricing()
+    }
+}
+
+/// What a run with a cold cache came to.
+struct Chilled {
+    /// The history.
+    history: Vec<Message>,
+    /// What the hooks were told.
+    reductions: Reductions,
+    /// How many reductions the model was told of.
+    reduced: usize,
+    /// How many summary requests the summarizer got.
+    summaries: usize,
+}
+
+impl Chilled {
+    /// The tokens each request counted, in order.
+    fn counted(&self) -> Vec<u64> {
+        self.history
+            .iter()
+            .filter_map(|message| match message {
+                Message::Assistant(reply) => reply.tokens.map(|tokens| tokens.context()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Runs `replies` replies that each call the tool `name`, which gives about 5,000 tokens, with a prefix of 27,500 tokens under a ceiling of `ceiling` tokens, the model saying its cache is cold before the request numbered `cold_at`.
+async fn chilled(
+    name: &'static str,
+    replies: usize,
+    ceiling: u64,
+    cold_at: Option<usize>,
+) -> Chilled {
+    let model = Chilly {
+        inner: Counting {
+            inner: Script::new(bulk_turns(name, replies), Vec::new()),
+            ratio: 1.0,
+            priced: true,
+        },
+        asked: std::sync::atomic::AtomicUsize::new(0),
+        cold_at,
+        reduced: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut registry = Registry::new();
+    registry.register(Bulk(name, 900));
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let system = "z".repeat(110_000);
+    let summarizer = std::sync::Arc::new(Script::new(Vec::new(), Vec::new()));
+    let routing = crate::Routing {
+        summarizer: Some(crate::Picked {
+            model: summarizer.clone(),
+            name: "summarizer".to_owned(),
+            effort: None,
+            window: None,
+        }),
+        fallback: None,
+    };
+    let context = Context {
+        routing: Some(&routing),
+        ..gated(&model, &registry, &approvals, &reductions, &system, ceiling)
+    };
+    let mut history = Vec::new();
+    run_turn(&context, &mut history, "go".into(), &|_| {})
+        .await
+        .unwrap();
+    Chilled {
+        history,
+        reductions,
+        reduced: model.reduced.load(std::sync::atomic::Ordering::SeqCst),
+        summaries: summarizer.summary_requests(),
+    }
+}
+
+/// A context of about 170,000 tokens far under the ceiling is pruned right before a request that finds the cache cold: the cause is `cold`, nothing is summarized, the model is told so that it stops warming, and the request after it counts well under half of the one before, which is what is written again.
+#[tokio::test]
+async fn a_cold_request_is_preceded_by_a_deep_prune() {
+    let run = chilled("bulk", 40, 900_000, Some(28)).await;
+    let told = run.reductions.told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "{told:?}");
+    let reduction = &told[0];
+    assert_eq!(
+        (reduction.kind, reduction.cause),
+        (crate::ReductionKind::Prune, "cold")
+    );
+    assert!(reduction.tokens_before >= 80_000, "{reduction:?}");
+    assert!(
+        reduction.tokens_after * 2 <= reduction.tokens_before,
+        "{reduction:?}"
+    );
+    let forecast = reduction.forecast.expect("weighed");
+    assert_eq!(forecast.cost, 0);
+    assert_eq!(run.summaries, 0);
+    assert_eq!(run.reduced, 1);
+    let counted = run.counted();
+    assert!(counted[28] * 2 < counted[27], "{counted:?}");
+}
+
+/// What a turn on a cold cache came to.
+struct ColdRun {
+    /// The kind and cause of each reduction the hooks were told of.
+    told: Vec<(crate::ReductionKind, &'static str)>,
+    /// The summary requests made.
+    summaries: usize,
+    /// The reductions the model was told of.
+    reduced: usize,
+    /// The weighings left alone.
+    declined: usize,
+}
+
+/// Runs a turn that starts with `history` and a prompt, answered with `turns`, on a model whose cache is cold before its first answered request, under a ceiling that is never reached.
+async fn cold_start(history: Vec<Message>, turns: Vec<Result<Reply, ProviderError>>) -> ColdRun {
+    let model = Chilly {
+        inner: Counting {
+            inner: Script::new(turns, Vec::new()),
+            ratio: 1.0,
+            priced: true,
+        },
+        asked: std::sync::atomic::AtomicUsize::new(0),
+        cold_at: Some(0),
+        reduced: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let registry = Registry::new();
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let summarizer = std::sync::Arc::new(Script::new(Vec::new(), Vec::new()));
+    let routing = crate::Routing {
+        summarizer: Some(crate::Picked {
+            model: summarizer.clone(),
+            name: "summarizer".to_owned(),
+            effort: None,
+            window: None,
+        }),
+        fallback: None,
+    };
+    let context = Context {
+        routing: Some(&routing),
+        ..gated(&model, &registry, &approvals, &reductions, "", 900_000)
+    };
+    let mut history = history;
+    run_turn(&context, &mut history, "next".into(), &|_| {})
+        .await
+        .unwrap();
+    let told = reductions
+        .told
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|each| (each.kind, each.cause))
+        .collect();
+    ColdRun {
+        told,
+        summaries: summarizer.summary_requests(),
+        reduced: model.reduced.load(std::sync::atomic::Ordering::SeqCst),
+        declined: reductions
+            .declined
+            .load(std::sync::atomic::Ordering::SeqCst),
+    }
+}
+
+/// A cold context of about 180,000 tokens that cannot be pruned is summarized before the first request of a new turn, once, as cold, and the warm-up of the old entry is stopped.
+#[tokio::test]
+async fn a_large_cold_context_is_summarized_at_the_start_of_a_turn() {
+    let run = cold_start(
+        counted_history(20_000, 150_000, 8, 5_000),
+        vec![say("done")],
+    )
+    .await;
+    assert_eq!(run.told, [(crate::ReductionKind::Compact, "cold")]);
+    assert_eq!(run.summaries, 1);
+    assert_eq!(run.reduced, 1);
+}
+
+/// After a short pause at about 100,000 tokens nothing is summarized: a cold summary needs 150,000 tokens.
+#[tokio::test]
+async fn a_cold_context_under_150k_is_not_summarized() {
+    let run = cold_start(counted_history(20_000, 70_000, 8, 5_000), vec![say("done")]).await;
+    assert!(run.told.is_empty(), "{:?}", run.told);
+    assert_eq!((run.summaries, run.reduced), (0, 0));
+}
+
+/// A cold look that leaves the context alone is made, and counted, once for a request, however often the request is sent again after a failure.
+#[tokio::test(start_paused = true)]
+async fn a_retried_request_does_not_repeat_the_cold_look() {
+    let run = cold_start(
+        counted_history(20_000, 70_000, 8, 5_000),
+        vec![
+            Err(ProviderError::Unfinished),
+            Err(ProviderError::Unfinished),
+            say("done"),
+        ],
+    )
+    .await;
+    assert!(run.told.is_empty());
+    assert_eq!(run.declined, 1);
+}
+
+/// A cold request in the middle of a turn, after tools ran, never summarizes the turn under way, however large the context: only a prune may be made then.
+#[tokio::test]
+async fn a_cold_request_in_the_middle_of_a_turn_is_not_summarized() {
+    let run = chilled("skill", 45, 900_000, Some(38)).await;
+    assert!(run.reductions.told.lock().unwrap().is_empty());
+    assert_eq!((run.summaries, run.reduced), (0, 0));
+}
+
+/// Without a cold request nothing is reduced far under the ceiling, and a cold request of a context under 80,000 tokens is left as it is.
+#[tokio::test]
+async fn only_a_large_cold_context_is_reduced() {
+    let warm = chilled("bulk", 40, 900_000, None).await;
+    assert!(warm.reductions.told.lock().unwrap().is_empty());
+    assert_eq!(warm.reduced, 0);
+    let small = chilled("bulk", 40, 900_000, Some(6)).await;
+    assert!(small.reductions.told.lock().unwrap().is_empty());
+    assert_eq!(small.reduced, 0);
+}
+
+/// A context that is cold and also over the ceiling is reduced once, as cold, and not again for the ceiling.
+#[tokio::test]
+async fn a_cold_request_over_the_ceiling_is_reduced_once() {
+    let run = chilled("bulk", 40, 100_000, Some(28)).await;
+    let told = run.reductions.told.lock().unwrap().clone();
+    let colds = told.iter().filter(|each| each.cause == "cold").count();
+    assert_eq!(colds, 1, "{told:?}");
+}
+
+/// A cold request in the middle of a turn that cannot be summarized still gets the usual weighing: a context over the ceiling that pays is reduced as `grew`, not as `cold`.
+#[tokio::test]
+async fn a_cold_decline_falls_through_to_the_ceiling() {
+    let run = chilled("skill", 45, 200_000, Some(36)).await;
+    let told = run.reductions.told.lock().unwrap().clone();
+    assert!(told.iter().all(|each| each.cause != "cold"), "{told:?}");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        (told[0].kind, told[0].cause),
+        (crate::ReductionKind::Compact, "grew")
+    );
+    let counted = run.counted();
+    assert!(counted[36] * 2 < counted[35], "{counted:?}");
+}
+
+/// A context of `history`, sent with 20,000 tokens of tool specs, weighed for `cause` by a main model that charges as an Opus model, under `ceiling` and a window of `window` tokens, with a summarizer that fails every request; what came of it, the history after it and what the hooks were told.
+async fn failing_summary(
+    history: Vec<Message>,
+    cause: crate::agent::Cause,
+    ceiling: u64,
+    window: u64,
+) -> (
+    Result<crate::agent::Outcome, String>,
+    Vec<Message>,
+    Vec<(crate::ReductionKind, &'static str)>,
+) {
+    let model = Counting {
+        inner: Script::new(Vec::new(), Vec::new()),
+        ratio: 1.0,
+        priced: true,
+    };
+    let registry = Registry::new();
+    let approvals = deny_all();
+    let reductions = Reductions::default();
+    let routing = crate::Routing {
+        summarizer: Some(crate::Picked {
+            model: std::sync::Arc::new(Script::new(
+                Vec::new(),
+                (0..6).map(|_| Err(ProviderError::NoModels)).collect(),
+            )),
+            name: "summarizer".to_owned(),
+            effort: None,
+            window: None,
+        }),
+        fallback: None,
+    };
+    let context = Context {
+        window: Some(window),
+        routing: Some(&routing),
+        ..gated(&model, &registry, &approvals, &reductions, "", ceiling)
+    };
+    let prefix = crate::compaction::Prefix {
+        system: "",
+        tools: 20_000,
+    };
+    let mut history = history;
+    let made = crate::agent::make_room(&context, &mut history, &prefix, cause, &|_| {}, None).await;
+    let told = reductions
+        .told
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|each| (each.kind, each.cause))
+        .collect();
+    (made, history, told)
+}
+
+/// A summary that fails when the reduction is not unconditional, cold or gate-passed, is nothing done and no error, and the shallow leaving out beside it is made only when it is weighed and worth it: here it saves less than it costs, so it is declined and the history is left as it was.
+#[tokio::test]
+async fn a_failed_optional_summary_is_declined_not_an_error() {
+    for (cause, ceiling) in [
+        (crate::agent::Cause::Grew, 200_000),
+        (crate::agent::Cause::Cold, 200_000),
+    ] {
+        let history = crate::testkit::heavy_history(true);
+        let length = history.len();
+        let (made, after, told) = failing_summary(history, cause, ceiling, 1_000_000).await;
+        assert_eq!(made, Ok(crate::agent::Outcome::Declined), "{cause:?}");
+        assert_eq!(after.len(), length);
+        assert!(told.is_empty());
+    }
+}
+
+/// When the reduction is unconditional, a failed summary gives way to the leaving out that was planned beside it, reported as a fall back, so that the summary is not tried again at once; with nothing to leave out it is an error.
+#[tokio::test]
+async fn a_failed_unconditional_summary_falls_back_or_fails() {
+    let history = crate::testkit::heavy_history(true);
+    let (made, after, told) =
+        failing_summary(history, crate::agent::Cause::Grew, 200_000, 400_000).await;
+    assert_eq!(made, Ok(crate::agent::Outcome::FellBack));
+    assert!(
+        after
+            .iter()
+            .any(|message| matches!(message, Message::Pruning(_)))
+    );
+    assert!(told.iter().all(|(_, cause)| *cause == "limit"), "{told:?}");
+    let (made, after, _) = failing_summary(
+        counted_history(20_000, 150_000, 8, 5_000),
+        crate::agent::Cause::Grew,
+        200_000,
+        100_000,
+    )
+    .await;
+    assert!(made.is_err(), "{made:?}");
+    assert!(
+        !after
+            .iter()
+            .any(|message| matches!(message, Message::Compaction(_)))
+    );
+}
+
+/// A model whose window leaves no room above the size at which the context is looked at (200,000 tokens, the ceiling's own) is reduced as `limit` whatever it costs, as before; on a larger window the same history is weighed and left alone.
+#[tokio::test]
+async fn a_window_of_the_ceilings_size_always_reduces_unweighed() {
+    for (window, expected) in [
+        (200_000, Ok(crate::agent::Outcome::Reduced)),
+        (1_000_000, Ok(crate::agent::Outcome::Declined)),
+    ] {
+        let model = Counting {
+            inner: Script::new(Vec::new(), Vec::new()),
+            ratio: 1.0,
+            priced: true,
+        };
+        let registry = Registry::new();
+        let approvals = deny_all();
+        let reductions = Reductions::default();
+        let routing = unpriced_summaries();
+        let context = Context {
+            window: Some(window),
+            routing: Some(&routing),
+            ..gated(&model, &registry, &approvals, &reductions, "", 170_000)
+        };
+        let prefix = crate::compaction::Prefix {
+            system: "",
+            tools: 20_000,
+        };
+        let mut history = counted_history(20_000, 100_000, 6, 12_000);
+        let made = crate::agent::make_room(
+            &context,
+            &mut history,
+            &prefix,
+            crate::agent::Cause::Grew,
+            &|_| {},
+            None,
+        )
+        .await;
+        assert_eq!(made, expected, "window {window}");
+        let told = reductions.told.lock().unwrap().clone();
+        if window == 200_000 {
+            assert_eq!(told[0].cause, "limit");
+        } else {
+            assert!(told.is_empty());
+        }
+    }
 }

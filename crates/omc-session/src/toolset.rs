@@ -6,12 +6,15 @@ use omc_agent::{
     Approvals, EventSink, Hooks, Isolation, Models, Nesting, Task, TaskSettings, Throttle,
     crew_tools,
 };
-use omc_context::{Discovered, Environment, PromptInput, build_subagent_prompt, subagent_plan};
+use omc_context::{
+    AgentDefinition, Discovered, Environment, PromptInput, build_subagent_prompt, subagent_plan,
+};
 use omc_memory::Memories;
 use omc_providers::{ChatModel, Effort};
 use omc_tools::{
-    Ask, Checkpoint, CheckpointTool, ContextNotes, Deferral, ExitPlanMode, Host, Jobs, MemoryEdit,
-    MemorySearch, NewContext, Notebook, Registry, Remember, Rewind, SetTitle, Show, Todo, Wait,
+    Ask, Checkpoint, CheckpointTool, ContextNotes, Deferral, ExitPlanMode, Host, Jobs, MCP_PREFIX,
+    MemoryEdit, MemorySearch, NewContext, Notebook, Registry, Remember, Rewind, SetTitle, Show,
+    Todo, Wait,
 };
 
 /// Gives the plan the reader approved while it is being carried out, which the subagents started meanwhile are told of; nothing while there is none or a new plan is being made.
@@ -151,6 +154,7 @@ fn assemble(inputs: &Inputs<'_>, plan: bool) -> Registry {
     let environment = inputs.environment.clone();
     let tree = inputs.tree.clone();
     let approved_plan = inputs.approved_plan.clone();
+    let held = sub_base.clone();
     let task = Arc::new(Task::new(TaskSettings {
         model: inputs.model.clone(),
         models: inputs.models.clone(),
@@ -161,12 +165,17 @@ fn assemble(inputs: &Inputs<'_>, plan: bool) -> Registry {
         effort: inputs.effort,
         prompt: Arc::new(move |agent, tools, apart, model| {
             let own = subagent_environment(&environment, apart, model);
+            let hidden: Vec<String> = tools
+                .iter()
+                .filter(|name| subagent_hides(&held, agent, name))
+                .cloned()
+                .collect();
             let prompt = build_subagent_prompt(
                 PromptInput {
                     environment: own.as_ref().unwrap_or(&environment),
                     discovered: &discovered,
                     tools,
-                    hidden: &[],
+                    hidden: &hidden,
                     plan: false,
                     unnamed: false,
                     tree: &tree,
@@ -230,6 +239,14 @@ fn subagent_tools(base: &Registry) -> Registry {
     tools
 }
 
+/// Whether the subagent `agent` has the tool `name` hidden until it loads it with `load_tools`: never a tool its definition names, which is on its tool list; otherwise a tool hidden in `base`, the registry its tools come from, or a tool of a tool server, which subagents never get on their tool list unasked.
+fn subagent_hides(base: &Registry, agent: &AgentDefinition, name: &str) -> bool {
+    if agent.tools.iter().flatten().any(|listed| listed == name) {
+        return false;
+    }
+    name.starts_with(MCP_PREFIX) || base.is_deferred(name)
+}
+
 #[cfg(test)]
 /// Tests for the tools of each mode.
 mod tests {
@@ -277,12 +294,77 @@ mod tests {
         with_deferral(denied, checkpoint, memories, &Deferral::none(), use_inputs)
     }
 
+    /// A tool that stands in for one of a tool server, with a description of any length.
+    struct Served {
+        /// The name the model calls it by.
+        name: &'static str,
+        /// What it does.
+        description: String,
+    }
+
+    #[async_trait::async_trait]
+    impl omc_tools::Tool for Served {
+        /// Returns the name it was made with.
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        /// Returns the description it was made with.
+        fn description(&self) -> &str {
+            &self.description
+        }
+
+        /// Takes one string.
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}})
+        }
+
+        /// Answers with its name.
+        async fn call(
+            &self,
+            _: serde_json::Value,
+        ) -> Result<omc_tools::ToolOutput, omc_tools::ToolError> {
+            Ok(omc_tools::ToolOutput::new(self.name.to_owned()))
+        }
+    }
+
+    /// `count` stand-ins for the tools of the servers `a` and `b`, each with `bytes` bytes of description.
+    fn servers(count: usize, bytes: usize) -> Vec<Served> {
+        ["mcp__a__one", "mcp__a__two", "mcp__b__one", "mcp__b__two"]
+            .into_iter()
+            .take(count)
+            .map(|name| Served {
+                name,
+                description: format!("Does {name}. {}", "d".repeat(bytes)),
+            })
+            .collect()
+    }
+
     /// Hands `use_inputs` the inputs of a toolset like [`with_inputs`], hiding the tools `deferral` names, and returns what it made of them.
     fn with_deferral<T>(
         denied: &[String],
         checkpoint: Option<Arc<Checkpoint>>,
         memories: Option<Arc<Memories>>,
         deferral: &Deferral,
+        use_inputs: impl FnOnce(&Inputs<'_>) -> T,
+    ) -> T {
+        with_servers(
+            denied,
+            checkpoint,
+            memories,
+            deferral,
+            Vec::new(),
+            use_inputs,
+        )
+    }
+
+    /// Hands `use_inputs` the inputs of a toolset like [`with_deferral`], with the tools of `served` added beside the built-in ones.
+    fn with_servers<T>(
+        denied: &[String],
+        checkpoint: Option<Arc<Checkpoint>>,
+        memories: Option<Arc<Memories>>,
+        deferral: &Deferral,
+        served: Vec<Served>,
         use_inputs: impl FnOnce(&Inputs<'_>) -> T,
     ) -> T {
         let (out, _events) = tokio::sync::mpsc::unbounded_channel();
@@ -292,6 +374,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut base = Registry::builtin(&dir).unwrap();
         base.register(omc_script::Script::new(omc_tools::Spill::disabled()));
+        for tool in served {
+            base.register(tool);
+        }
         let locations = omc_context::Locations {
             directory: dir.clone(),
             root: None,
@@ -638,5 +723,229 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// Freezes the prefix of a conversation over `tools`, as the first turn does.
+    fn freeze(tools: &Toolset) -> crate::prefix::Prefix {
+        let locations = omc_context::Locations {
+            directory: std::path::PathBuf::from("/work"),
+            root: None,
+            home: None,
+            claude: None,
+            codex: None,
+            crab: None,
+            project: true,
+        };
+        crate::prefix::Prefix::freeze(
+            crate::prefix::Key {
+                provider: omc_providers::Provider::Claude,
+                model: "m".into(),
+                checkpoints: false,
+                memory: false,
+            },
+            tools,
+            &Environment::detect(&locations, "m"),
+            "",
+            Arc::new(Discovered::default()),
+            false,
+        )
+    }
+
+    /// The tool list a prefix offers outside plan mode.
+    fn offered(prefix: &crate::prefix::Prefix, tools: &Toolset) -> Registry {
+        let planning: crate::prefix::Planning = Arc::new(|| false);
+        prefix.registry(tools, &planning)
+    }
+
+    /// The names on a tool list.
+    fn listed(registry: &Registry) -> Vec<&'static str> {
+        registry.offered().map(|tool| tool.name()).collect()
+    }
+
+    /// `lsp` is hidden by default: marked so in the inventory with the instruction to load it first, named with a summary by `load_tools`, off the tool list, and loadable with its schema; the variable can keep it on the list.
+    #[tokio::test]
+    async fn lsp_is_hidden_by_default_and_loadable() {
+        let tools = with_deferral(&[], None, None, &Deferral::parse(None), Toolset::build);
+        assert!(tools.tools(false).is_deferred("lsp") && tools.tools(true).is_deferred("lsp"));
+        let prefix = freeze(&tools);
+        assert!(
+            prefix
+                .system
+                .contains("- `lsp` (hidden: `load_tools` it first)")
+        );
+        assert!(
+            prefix
+                .system
+                .contains("`load_tools` it first when the tool inventory marks it hidden")
+        );
+        let list = offered(&prefix, &tools);
+        assert!(!listed(&list).contains(&"lsp") && listed(&list).contains(&"task"));
+        assert!(
+            list.get(omc_tools::LOAD_TOOLS)
+                .unwrap()
+                .description()
+                .contains("- `lsp`: Ask the language server of a file about code")
+        );
+        let loaded = list
+            .call(omc_tools::LOAD_TOOLS, serde_json::json!({"names": ["lsp"]}))
+            .await
+            .unwrap();
+        assert!(loaded.text.contains("<tool name=\"lsp\">") && loaded.text.contains("\"action\""));
+        for kept in ["ast_grep", "none"] {
+            let tools = with_deferral(
+                &[],
+                None,
+                None,
+                &Deferral::parse(Some(kept)),
+                Toolset::build,
+            );
+            assert!(!tools.tools(false).is_deferred("lsp"), "{kept}");
+        }
+        let present = with_deferral(
+            &[],
+            None,
+            None,
+            &Deferral::parse(None).keeping("lsp"),
+            Toolset::build,
+        );
+        assert!(!present.tools(false).is_deferred("lsp"));
+        assert!(present.tools(false).is_deferred("ast_grep"));
+        let prefix = freeze(&present);
+        assert!(prefix.system.contains("- `lsp`\n"));
+        assert!(listed(&offered(&prefix, &present)).contains(&"lsp"));
+    }
+
+    /// Tool-server tools weighing more than the budget are all hidden, when no server alone fits, and grouped by server in the inventory and in `load_tools`, which loads a whole server by its pattern; lighter ones stay on the list; the variable overrides the weight both ways.
+    #[tokio::test]
+    async fn heavy_tool_servers_are_hidden_as_groups() {
+        let default = Deferral::parse(None);
+        let heavy = with_servers(
+            &[],
+            None,
+            None,
+            &default,
+            servers(4, 20_000),
+            Toolset::build,
+        );
+        for name in ["mcp__a__one", "mcp__a__two", "mcp__b__one", "mcp__b__two"] {
+            assert!(heavy.tools(false).is_deferred(name), "{name}");
+        }
+        let prefix = freeze(&heavy);
+        assert!(
+            prefix
+                .system
+                .contains("- `mcp__a__*`: 2 tools of the tool server `a` (hidden:")
+        );
+        assert!(
+            prefix
+                .system
+                .contains("- `mcp__b__*`: 2 tools of the tool server `b` (hidden:")
+        );
+        assert!(!prefix.system.contains("- `mcp__a__one`"));
+        let list = offered(&prefix, &heavy);
+        assert!(listed(&list).iter().all(|name| !name.starts_with("mcp__")));
+        let lookup = list
+            .get(omc_tools::LOAD_TOOLS)
+            .unwrap()
+            .description()
+            .to_owned();
+        assert!(lookup.contains("Tool server `a`, 2 tools; `mcp__a__*` loads them all:"));
+        assert!(lookup.contains("- `mcp__b__one`: Does mcp__b__one."));
+        let loaded = list
+            .call(
+                omc_tools::LOAD_TOOLS,
+                serde_json::json!({"names": ["mcp__a__*"]}),
+            )
+            .await
+            .unwrap();
+        assert!(loaded.text.contains("<tool name=\"mcp__a__one\">"));
+        assert!(loaded.text.contains("<tool name=\"mcp__a__two\">"));
+        assert!(!loaded.text.contains("<tool name=\"mcp__b__one\">"));
+        let weights = prefix.weights(&list);
+        assert_eq!(weights["crab.prefix.mcp_tool_tokens"], 0);
+
+        let light = with_servers(&[], None, None, &default, servers(2, 100), Toolset::build);
+        assert!(!light.tools(false).is_deferred("mcp__a__one"));
+        let prefix = freeze(&light);
+        let list = offered(&prefix, &light);
+        assert!(listed(&list).contains(&"mcp__a__one"));
+        assert!(
+            prefix.weights(&list)["crab.prefix.mcp_tool_tokens"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+
+        let kept = Deferral::parse(Some("default"));
+        let tools = with_servers(&[], None, None, &kept, servers(4, 9_000), Toolset::build);
+        assert!(!tools.tools(false).is_deferred("mcp__a__one"));
+        let forced = Deferral::parse(Some("default,mcp__*"));
+        let tools = with_servers(&[], None, None, &forced, servers(2, 100), Toolset::build);
+        assert!(tools.tools(false).is_deferred("mcp__a__one"));
+    }
+
+    /// What is hidden is decided when the prefix is frozen: a tool server that connects later is not added to the tool list, and one that made the frozen prefix hide its tools does not bring them back by weighing less later.
+    #[test]
+    fn a_frozen_prefix_keeps_its_tool_list() {
+        let default = Deferral::parse(None);
+        let light = with_servers(&[], None, None, &default, servers(2, 100), Toolset::build);
+        let prefix = freeze(&light);
+        let before = listed(&offered(&prefix, &light));
+        let heavy = with_servers(&[], None, None, &default, servers(4, 9_000), Toolset::build);
+        let after = listed(&offered(&prefix, &heavy));
+        assert_eq!(before, after);
+        assert!(after.contains(&"mcp__a__two") && !after.contains(&"mcp__b__one"));
+
+        let heavy_first = freeze(&heavy);
+        let before = listed(&offered(&heavy_first, &heavy));
+        let later = with_servers(&[], None, None, &default, servers(4, 100), Toolset::build);
+        assert_eq!(before, listed(&offered(&heavy_first, &later)));
+        assert!(!before.contains(&"mcp__a__one"));
+    }
+
+    /// The weights of a prefix add up, the tool weights are those of the tool list, and tool-server specifications count apart from the built-in ones.
+    #[test]
+    fn prefix_weights_split_the_prefix() {
+        let default = Deferral::parse(None);
+        let light = with_servers(&[], None, None, &default, servers(2, 100), Toolset::build);
+        let prefix = freeze(&light);
+        let list = offered(&prefix, &light);
+        let weights = prefix.weights(&list);
+        let get = |key: &str| weights[key].as_u64().unwrap();
+        assert_eq!(
+            get("crab.prefix.tokens"),
+            get("crab.prefix.system_tokens")
+                + get("crab.prefix.instruction_tokens")
+                + get("crab.prefix.skill_tokens")
+                + get("crab.prefix.tool_tokens")
+                + get("crab.prefix.mcp_tool_tokens")
+        );
+        assert_eq!(
+            get("crab.prefix.tool_tokens") + get("crab.prefix.mcp_tool_tokens"),
+            list.offered_tokens() as u64
+        );
+        assert!(get("crab.prefix.mcp_tool_tokens") > 0 && get("crab.prefix.system_tokens") > 0);
+        assert!(get("crab.prefix.hidden_tools") >= 1);
+    }
+
+    /// A subagent has a tool-server tool hidden unless its definition names it, and any other tool as the registry it takes its tools from has it.
+    #[test]
+    fn subagents_hide_server_tools_they_do_not_name() {
+        let mut base = Registry::new();
+        for tool in servers(1, 10) {
+            base.register(tool);
+        }
+        base.register(Served {
+            name: "grep",
+            description: String::new(),
+        });
+        base.defer_named("grep");
+        let mut agent = omc_context::builtin_agents().remove(0);
+        assert!(subagent_hides(&base, &agent, "mcp__a__one"));
+        assert!(subagent_hides(&base, &agent, "grep"));
+        assert!(!subagent_hides(&base, &agent, "read"));
+        agent.tools = Some(vec!["mcp__a__one".into(), "grep".into()]);
+        assert!(!subagent_hides(&base, &agent, "mcp__a__one"));
+        assert!(!subagent_hides(&base, &agent, "grep"));
     }
 }

@@ -8,6 +8,9 @@ use super::selector::Selector;
 use super::{guard, html, lines};
 use crate::{Spill, ToolError, ToolOutput};
 
+/// What the note in the header of a web read begins with when the page was longer than one read fetches and only its start was kept, before the size it was cut at; a result that holds it does not hold the whole page.
+pub const PAGE_CUT: &str = "cut at ";
+
 /// Most bytes of a response body read; the rest is dropped.
 const MAX_BODY: usize = 10 << 20;
 
@@ -264,7 +267,7 @@ pub(super) fn render(
         mime.clone()
     });
     if page.truncated {
-        notes.push(format!("cut at {}", media::size(MAX_BODY)));
+        notes.push(format!("{PAGE_CUT}{}", media::size(MAX_BODY)));
     }
     let text = match media::sniff(&page.body) {
         Some(Media::Image(media_type)) => {
@@ -336,10 +339,12 @@ pub(super) fn render(
 /// Numbers the lines of `text`, called `label`, that `selector` picks, as a
 /// file's lines are numbered.
 ///
-/// When `text` is longer than one read shows, it is saved whole in `spill`
-/// under a name made from `kind`, a note names the file, and the note saying
-/// where to go on points into it, so that the rest is read from there with
-/// line suffixes instead of being fetched again.
+/// When this call's output stops before the lines asked for end, `text` is
+/// saved whole in `spill` under a name made from `kind` and its content, once
+/// however often it is read, a note names the file, and the note saying where
+/// to go on points into it, so that the rest is read from there with line
+/// suffixes instead of being fetched again. A read that shows everything it
+/// was asked for saves nothing and mentions no file.
 ///
 /// # Errors
 ///
@@ -351,19 +356,21 @@ pub(super) fn number_saved(
     spill: &Spill,
     kind: &str,
 ) -> Result<String, ToolError> {
-    let mut numbered = lines::number(
+    let mut numbered = lines::number_within(
         || Ok(std::io::Cursor::new(text.as_bytes())),
         selector,
         label,
+        lines::WEB_MAX_LINES,
+        lines::WEB_MAX_BYTES,
     )?;
-    let total = text.lines().count();
-    if (total > lines::MAX_LINES || text.len() > lines::MAX_BYTES)
-        && let Ok(path) = spill.save(kind, text.as_bytes())
+    if numbered.contains(lines::CONTINUES)
+        && let Ok(path) = spill.save_once(kind, text.as_bytes())
     {
         let path = path.display().to_string();
+        let total = text.lines().count();
         numbered = numbered.replace(
-            &format!("[more lines remain; continue with {label}:"),
-            &format!("[more lines remain; continue with {path}:"),
+            &format!("{}{label}:", lines::CONTINUES),
+            &format!("{}{path}:", lines::CONTINUES),
         );
         numbered.push_str(&format!(
             "[all {total} lines are saved in {path}; read the rest there with line suffixes \
@@ -680,9 +687,7 @@ mod tests {
             .path();
         let shown = saved.display();
         assert!(
-            text.contains(&format!(
-                "[more lines remain; continue with {shown}:2001]\n"
-            )),
+            text.contains(&format!("[more lines remain; continue with {shown}:601]\n")),
             "{text}"
         );
         let note = text.lines().last().unwrap();
@@ -695,6 +700,50 @@ mod tests {
             .unwrap()
             .text;
         assert!(!short.contains("saved in"), "{short}");
+    }
+
+    /// A long page is saved once however often it is read, and only a read that was cut mentions the copy.
+    #[test]
+    fn saves_a_long_page_once() {
+        let dir = crate::testutil::scratch("web-once");
+        let spill = Spill::new(&dir);
+        let body: String = (1..=2500).map(|n| format!("line {n}\n")).collect();
+        let page = page("text/plain", body.as_bytes());
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+        let ranged = render(&page, &Selector::parse("601-700").unwrap(), &spill)
+            .unwrap()
+            .text;
+        assert!(!ranged.contains("saved in"), "{ranged}");
+        assert_eq!(files(), 0);
+        for _ in 0..3 {
+            let whole = render(&page, &Selector::default(), &spill).unwrap().text;
+            assert!(whole.contains("saved in"), "{whole}");
+        }
+        assert_eq!(files(), 1);
+        let tail = render(&page, &Selector::parse("2401-").unwrap(), &spill)
+            .unwrap()
+            .text;
+        assert!(!tail.contains("saved in"), "{tail}");
+        assert_eq!(files(), 1);
+    }
+
+    /// A page of long lines stops at the byte cap of 20,000 bytes, well before the line cap, and names the next line.
+    #[test]
+    fn stops_pages_at_the_byte_cap() {
+        let dir = crate::testutil::scratch("web-bytes");
+        let spill = Spill::new(&dir);
+        let body: String = (1..=100)
+            .map(|_| format!("{}\n", "x".repeat(300)))
+            .collect();
+        let text = render(
+            &page("text/plain", body.as_bytes()),
+            &Selector::default(),
+            &spill,
+        )
+        .unwrap()
+        .text;
+        assert!(text.len() < lines::WEB_MAX_BYTES + 1_000, "{}", text.len());
+        assert!(text.contains(":66]\n"), "{text}");
     }
 
     /// An HTML page keeps its main content and says so.

@@ -6,13 +6,25 @@ use super::selector::{self, Selector};
 use crate::ToolError;
 
 /// Most lines one call returns.
-pub(super) const MAX_LINES: usize = 2000;
+pub(crate) const MAX_LINES: usize = 2000;
 
 /// Most bytes of text one call returns.
-pub(super) const MAX_BYTES: usize = 50_000;
+pub(crate) const MAX_BYTES: usize = 50_000;
+
+/// Most lines one call returns of a web page or a remote file, which are read for one section at a time.
+pub(crate) const WEB_MAX_LINES: usize = 600;
+
+/// Most bytes of text one call returns of a web page or a remote file.
+pub(crate) const WEB_MAX_BYTES: usize = 20_000;
 
 /// Longest line kept, in characters; longer lines are cut.
-const MAX_LINE_CHARS: usize = 2000;
+pub(crate) const MAX_LINE_CHARS: usize = 2000;
+
+/// What the note that ends a read cut at the line or byte limit begins with, before the selector that goes on where it stopped; a result that holds it does not hold every line asked for.
+pub const CONTINUES: &str = "[more lines remain; continue with ";
+
+/// What a line cut at [`MAX_LINE_CHARS`] ends with; a result that holds it does not hold the whole of that line.
+pub const LINE_CUT: &str = "… [line truncated]";
 
 /// The line printed where the output skips lines between two ranges.
 const GAP: &str = "…\n";
@@ -32,6 +44,21 @@ pub(super) fn number<R: BufRead>(
     open: impl Fn() -> io::Result<R>,
     selector: &Selector,
     label: &str,
+) -> Result<String, ToolError> {
+    number_within(open, selector, label, MAX_LINES, MAX_BYTES)
+}
+
+/// Numbers the lines as [`number`] does, stopping at `max_lines` lines or once `max_bytes` bytes are written, which web pages and remote files do at [`WEB_MAX_LINES`] and [`WEB_MAX_BYTES`].
+///
+/// # Errors
+///
+/// Same as [`number`].
+pub(super) fn number_within<R: BufRead>(
+    open: impl Fn() -> io::Result<R>,
+    selector: &Selector,
+    label: &str,
+    max_lines: usize,
+    max_bytes: usize,
 ) -> Result<String, ToolError> {
     let total = if selector.needs_total() {
         Some(count(open()?)?)
@@ -65,11 +92,11 @@ pub(super) fn number<R: BufRead>(
             continue;
         }
         let line = std::str::from_utf8(&buf).map_err(|_| not_text(label))?;
-        if shown >= MAX_LINES || out.len() >= MAX_BYTES {
+        if shown >= max_lines || out.len() >= max_bytes {
             let mut rest = vec![(line_number, last)];
             rest.extend_from_slice(&ranges[current + 1..]);
             out.push_str(&format!(
-                "[more lines remain; continue with {label}:{}]\n",
+                "{CONTINUES}{label}:{}]\n",
                 selector::render(&rest)
             ));
             return Ok(out);
@@ -119,11 +146,11 @@ pub(super) fn not_text(label: &str) -> ToolError {
     ToolError::Failed(format!("{label} looks like a binary file"))
 }
 
-/// Cuts `line` to [`MAX_LINE_CHARS`] characters, marking the cut.
-pub(super) fn clip(line: &str) -> String {
+/// Cuts `line` to [`MAX_LINE_CHARS`] characters, marking the cut; a line that fits is borrowed.
+pub(crate) fn clip(line: &str) -> std::borrow::Cow<'_, str> {
     match line.char_indices().nth(MAX_LINE_CHARS) {
-        Some((end, _)) => format!("{}… [line truncated]", &line[..end]),
-        None => line.to_string(),
+        Some((end, _)) => format!("{}{LINE_CUT}", &line[..end]).into(),
+        None => line.into(),
     }
 }
 
@@ -168,6 +195,14 @@ mod tests {
         assert_eq!(out.matches('\t').count(), MAX_LINES);
         let open = pick(&text, "1");
         assert!(open.ends_with("[more lines remain; continue with t:2001]\n"));
+    }
+
+    /// The phrases other crates tell a cut read by are the ones the read writes.
+    #[test]
+    fn the_cut_markers_are_the_ones_written() {
+        let text = "x\n".repeat(MAX_LINES + 1);
+        assert!(pick(&text, "1").contains(CONTINUES));
+        assert!(clip(&"y".repeat(MAX_LINE_CHARS + 1)).ends_with(LINE_CUT));
     }
 
     /// Text that is not UTF-8 is refused.

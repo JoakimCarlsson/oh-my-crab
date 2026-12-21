@@ -6,11 +6,17 @@
 //! A [`Trace`] writes the spans of one conversation, one JSON object a line, to a file beside
 //! its saved history, as each span ends. [`read`] reads such a file back, and [`insights`]
 //! works out from the spans of many conversations what keeps going wrong in them.
+/// What requests cost, by model, purpose and context size, and why: chains, cache misses and reductions.
+pub mod cost;
+/// A what-if replay of recorded conversations under a context ceiling.
+pub mod simulate;
 
 mod ids;
 pub mod insights;
 pub mod quality;
 mod span;
+/// Counts over exported span files that show how much work the tool calls wasted.
+pub mod stats;
 mod tally;
 mod trace;
 

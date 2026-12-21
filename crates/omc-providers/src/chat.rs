@@ -274,8 +274,21 @@ pub struct Pruning {
     /// The large fenced blocks cut out of earlier prompts and replies, each replaced with a short note.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub excised: Vec<Excised>,
+    /// The images of earlier tool results and prompts that are no longer given to the model, each with a note in its place; the text around them stays.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagesDropped>,
     /// About how many tokens the context held right after the outputs were left out, system prompt included.
     pub tokens_after: u64,
+}
+
+/// The images of one tool result, or of one prompt with images attached, that are not given to the model.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImagesDropped {
+    /// The position in the history of the tool results or of the images.
+    pub at: usize,
+    /// The id of the call whose result held the images; empty for images the reader attached.
+    #[serde(default)]
+    pub call_id: String,
 }
 
 /// One fenced block cut out of the text of a prompt or a reply in what the model is given.
@@ -310,6 +323,10 @@ pub enum Elision {
     Superseded,
     /// It was heavy and older than the recent messages, and the context was shaken to make room without a summary.
     Shaken,
+    /// A later read of the same file returned every line this one did, so this copy is not needed. Saved journals that hold only the other reasons load as before; one that holds this reason does not load in a build that lacks it.
+    Covered,
+    /// The file was changed by a later `edit` or `write`, so this copy is out of date and its line numbers have shifted. Same compatibility as [`Elision::Covered`].
+    Changed,
 }
 
 /// A summary that stands in for the older part of a history, recorded at the point it was made.
@@ -330,6 +347,8 @@ pub struct Compaction {
     pub read_files: Vec<String>,
     /// The files changed in the summarized messages and in those summarized before them.
     pub modified_files: Vec<String>,
+    /// The hidden tools the model loaded with `load_tools` in the summarized messages and in those summarized before them, whose schemas the summary no longer holds.
+    pub loaded_tools: Vec<String>,
 }
 
 /// The kind of a block of a streamed reply.
@@ -429,6 +448,19 @@ pub trait ChatModel: Send + Sync {
     async fn warm(&self, request: Request<'_>) -> Result<Option<Tokens>, ProviderError> {
         let _ = request;
         Ok(None)
+    }
+
+    /// Told that the history of the conversation this model serves was made smaller, by a pruning, a shaking or a compaction, so that the request it last sent is no longer the start of the next one; a model that keeps that request warm stops doing so. It does nothing by default.
+    fn reduced(&self) {}
+
+    /// Whether the next request is expected to find nothing in the provider's prompt cache for this conversation: the entries its last request wrote have outlived their lifetime, or a change of model made them useless. The agent reduces a context that is to be rewritten whole anyway before it is, since that costs nothing extra. It is never so by default, nor for a model that does not know when it last asked.
+    fn cache_cold(&self) -> bool {
+        false
+    }
+
+    /// What the model charges and how long the cache entries its requests write live, when that is known; nothing by default and for a model whose prices are not. The agent weighs a reduction of the history against what it costs to rewrite the cache by it.
+    fn pricing(&self) -> Option<(crate::Pricing, Retention)> {
+        None
     }
 }
 

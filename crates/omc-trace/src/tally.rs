@@ -38,9 +38,20 @@ pub(crate) struct Tally {
     priced: bool,
     /// Compactions in the turn.
     compactions: u32,
+    /// Steps that made the context smaller: prunes, shakes and compactions.
+    reductions: u32,
+    /// How many tokens those steps took out of the context, by their own counts.
+    tokens_reduced: u64,
+    /// How many times the context was looked at for a reduction that was not worth its cost.
+    declined: u32,
 }
 
 impl Tally {
+    /// Counts a look at the context that found a reduction not worth its cost.
+    pub(crate) fn decline(&mut self) {
+        self.declined += 1;
+    }
+
     /// Counts a span that ended in the turn, with `attributes`, failed when `error` names how.
     pub(crate) fn count(&mut self, attributes: &Map<String, Value>, error: Option<&str>) {
         let text = |key: &str| attributes.get(key).and_then(Value::as_str);
@@ -54,6 +65,12 @@ impl Tally {
                 }
             }
             Some("compact") => self.compactions += 1,
+            Some("reduce") => {
+                let tokens = |key: &str| attributes.get(key).and_then(Value::as_u64).unwrap_or(0);
+                self.reductions += 1;
+                self.tokens_reduced += tokens("crab.reduce.tokens_before")
+                    .saturating_sub(tokens("crab.reduce.tokens_after"));
+            }
             Some("execute_tool") => {
                 let tool = text("gen_ai.tool.name").unwrap_or_default();
                 let target = text("crab.tool.target").unwrap_or_default();
@@ -158,6 +175,12 @@ impl Tally {
         attributes.insert("crab.turn.refused".into(), json!(self.refused));
         attributes.insert("crab.turn.tests".into(), json!(self.tests));
         attributes.insert("crab.turn.compactions".into(), json!(self.compactions));
+        attributes.insert("crab.turn.reductions".into(), json!(self.reductions));
+        attributes.insert(
+            "crab.turn.tokens_reduced".into(),
+            json!(self.tokens_reduced),
+        );
+        attributes.insert("crab.turn.declined_reductions".into(), json!(self.declined));
         if let Some(passed) = self.last_test_passed {
             attributes.insert("crab.turn.tests_passed".into(), json!(passed));
         }
@@ -334,5 +357,23 @@ mod tests {
         ] {
             assert!(!is_correction(said), "{said}");
         }
+    }
+
+    /// Looks at the context that found a reduction not worth its cost are counted on the turn as declined, and `reduce` spans as reductions with the tokens they took out.
+    #[test]
+    fn counts_declined_looks_and_reductions() {
+        let mut tally = Tally::default();
+        tally.decline();
+        tally.decline();
+        let mut attributes = Map::new();
+        attributes.insert("gen_ai.operation.name".into(), json!("reduce"));
+        attributes.insert("crab.reduce.tokens_before".into(), json!(150_000));
+        attributes.insert("crab.reduce.tokens_after".into(), json!(50_000));
+        tally.count(&attributes, None);
+        let mut turn = Map::new();
+        tally.settle(&mut turn, "done", None);
+        assert_eq!(turn["crab.turn.declined_reductions"], json!(2));
+        assert_eq!(turn["crab.turn.reductions"], json!(1));
+        assert_eq!(turn["crab.turn.tokens_reduced"], json!(100_000));
     }
 }

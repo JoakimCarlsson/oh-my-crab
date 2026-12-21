@@ -45,13 +45,13 @@ pub use exit_plan::ExitPlanMode;
 pub use github::GitHub;
 pub use glob::Glob;
 pub use grep::Grep;
-pub use load_tools::{LOAD_TOOLS, LoadTools, one_line_summary};
+pub use load_tools::{LOAD_TOOLS, LoadTools, one_line_summary, spec_text};
 pub use lsp::Lsp;
 pub use memory::{MemoryEdit, MemorySearch, Remember};
 pub use notes::{ContextNotes, NewContext};
 pub use read::{
-    AUDIO_FORMATS, Audio, AudioFormat, MAX_AUDIO_BYTES, Read, attached_audio, attached_image,
-    audio_media_type, encoded_image,
+    AUDIO_FORMATS, Audio, AudioFormat, MAX_AUDIO_BYTES, READ_CONTINUES, READ_LINE_CUT,
+    READ_PAGE_CUT, Read, attached_audio, attached_image, audio_media_type, encoded_image,
 };
 pub use show::Show;
 pub use skill::Skill;

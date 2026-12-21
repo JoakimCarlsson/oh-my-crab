@@ -26,6 +26,7 @@ async fn drive(model: &Router, registry: &Registry) -> Vec<Message> {
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,
@@ -148,6 +149,7 @@ async fn drive_with_notebook(
             refresh: None,
             notebook: Some(notebook),
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,
@@ -255,6 +257,7 @@ async fn the_notebook_is_saved_to_the_journal() {
             refresh: None,
             notebook: Some(&notebook),
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,
@@ -271,7 +274,7 @@ async fn the_notebook_is_saved_to_the_journal() {
     assert_eq!(journal.notes(), "kept");
 }
 
-/// A request that fills most of the window gets a reminder on the tool results that follow, once.
+/// A request that fills most of the size at which the context is reduced, when the reduction could not be made because no summary could be written, gets a reminder to save the notes on the tool results that follow, once.
 #[tokio::test]
 async fn a_full_window_brings_one_reminder() {
     let notebook = Arc::new(Notebook::new());
@@ -299,6 +302,7 @@ async fn a_full_window_brings_one_reminder() {
             refresh: None,
             notebook: Some(&notebook),
             window: Some(100),
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,
@@ -319,6 +323,57 @@ async fn a_full_window_brings_one_reminder() {
         .filter(|result| result.text.contains("<context-window-reminder>"))
         .count();
     assert_eq!(reminders, 1);
+}
+
+/// A request that nears the size at which the context is reduced brings no reminder while the reduction can still be made, since it keeps everything the model could need through `recall` and a summary.
+#[tokio::test]
+async fn a_reduction_that_can_be_made_brings_no_reminder() {
+    let notebook = Arc::new(Notebook::new());
+    let registry = notebook_registry(&notebook);
+    let model = Router::new(|seen| {
+        let mut reply = if seen.messages < 6 {
+            call("n", "context_notes", json!({}))
+        } else {
+            say("done")
+        };
+        reply.tokens = Some(omc_providers::Tokens {
+            input: 700,
+            ..Default::default()
+        });
+        reply
+    });
+    let mut history = Vec::new();
+    run_turn(
+        &Context {
+            model: &*model,
+            registry: &registry,
+            approvals: &deny_all(),
+            system: "",
+            effort: None,
+            refresh: None,
+            notebook: Some(&notebook),
+            window: Some(1_000),
+            ceiling: None,
+            checkpoint: None,
+            hooks: None,
+            routing: None,
+        },
+        &mut history,
+        "go".into(),
+        &|_: AgentEvent| {},
+    )
+    .await
+    .unwrap();
+    let reminders = history
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .filter(|result| result.text.contains("<context-window-reminder>"))
+        .count();
+    assert_eq!(reminders, 0);
 }
 
 /// A registry with the builtin tools in `dir` and the two checkpoint tools over `checkpoint`.
@@ -350,6 +405,7 @@ async fn drive_with_checkpoint(
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: Some(checkpoint),
             hooks: None,
             routing: None,
@@ -502,6 +558,7 @@ async fn a_rewind_is_saved_to_the_journal() {
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: Some(&checkpoint),
             hooks: None,
             routing: None,
@@ -551,6 +608,7 @@ async fn a_failed_turn_clears_the_checkpoint() {
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: Some(&checkpoint),
             hooks: None,
             routing: None,
@@ -628,6 +686,7 @@ async fn a_terminal_is_reported_under_its_call() {
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,

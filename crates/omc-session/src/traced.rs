@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use omc_agent::{CompactTrigger, Followed, Hooks, Screened};
+use omc_agent::{CompactTrigger, Followed, Hooks, Reduction, Screened};
 use omc_providers::ToolCall;
 use serde_json::{Map, Value, json};
 
@@ -67,11 +67,16 @@ impl Traced {
         {
             attributes.insert("crab.skill.name".into(), json!(name));
         }
+        self.mark_subagent(&mut attributes);
+        attributes
+    }
+
+    /// Adds the id and kind of the subagent these checks belong to, when they are not the main agent's, to `attributes`.
+    fn mark_subagent(&self, attributes: &mut Map<String, Value>) {
         if let Some((id, kind)) = &self.subagent {
             attributes.insert("crab.subagent.id".into(), json!(id));
             attributes.insert("crab.subagent.kind".into(), json!(kind));
         }
-        attributes
     }
 }
 
@@ -202,7 +207,7 @@ impl Hooks for Traced {
         Followed::default()
     }
 
-    /// Writes a `compact` span for a compaction `trigger` started.
+    /// Writes a `compact` span for a compaction `trigger` started, of the main agent or of the subagent these checks belong to.
     async fn after_compact(&self, trigger: CompactTrigger, summary: &str) {
         let mut attributes = Map::new();
         attributes.insert("gen_ai.operation.name".into(), json!("compact"));
@@ -211,8 +216,60 @@ impl Hooks for Traced {
             "crab.compact.summary_chars".into(),
             json!(summary.chars().count()),
         );
+        attributes.insert(
+            "crab.compact.summary_tokens".into(),
+            json!((summary.len() as u64).div_ceil(4)),
+        );
+        self.mark_subagent(&mut attributes);
         self.trace
             .record("compact", omc_trace::now_nanos(), attributes, None);
+    }
+
+    /// Writes a `reduce <kind>` span for a step that made the context smaller: how large the request was before and after, the size at which it was looked at, what the reduction was expected to save and cost, and what the step left out.
+    fn reduced(&self, reduction: &Reduction) {
+        let mut attributes = Map::new();
+        attributes.insert("gen_ai.operation.name".into(), json!("reduce"));
+        attributes.insert("crab.reduce.kind".into(), json!(reduction.kind.name()));
+        attributes.insert("crab.reduce.cause".into(), json!(reduction.cause));
+        attributes.insert(
+            "crab.reduce.tokens_before".into(),
+            json!(reduction.tokens_before),
+        );
+        attributes.insert(
+            "crab.reduce.tokens_after".into(),
+            json!(reduction.tokens_after),
+        );
+        if let Some(trigger) = reduction.trigger {
+            attributes.insert("crab.reduce.trigger_tokens".into(), json!(trigger));
+        }
+        if let Some(forecast) = reduction.forecast {
+            attributes.insert(
+                "crab.reduce.predicted_saving".into(),
+                json!(forecast.saving),
+            );
+            attributes.insert("crab.reduce.predicted_cost".into(), json!(forecast.cost));
+            attributes.insert("crab.reduce.growth_tokens".into(), json!(forecast.growth));
+        }
+        attributes.insert("crab.reduce.elided".into(), json!(reduction.elided));
+        attributes.insert("crab.reduce.excised".into(), json!(reduction.excised));
+        if let Some(replies) = reduction.replies_since_previous {
+            attributes.insert("crab.reduce.replies_since_previous".into(), json!(replies));
+        }
+        if let Some(tokens) = reduction.summary_tokens {
+            attributes.insert("crab.reduce.summary_tokens".into(), json!(tokens));
+        }
+        self.mark_subagent(&mut attributes);
+        self.trace.record(
+            &format!("reduce {}", reduction.kind.name()),
+            omc_trace::now_nanos(),
+            attributes,
+            None,
+        );
+    }
+
+    /// Counts the look at the context that found a reduction not worth its cost on the turn.
+    fn declined(&self) {
+        self.trace.declined();
     }
 
     /// Never keeps a turn going.

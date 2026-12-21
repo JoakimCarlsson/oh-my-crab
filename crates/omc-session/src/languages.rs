@@ -44,6 +44,11 @@ impl ClientLanguages {
         }
     }
 
+    /// Whether questions about code go to the client, as when the conversation was opened it said it answers them.
+    pub(crate) fn navigates(&self) -> bool {
+        self.navigates.load(Ordering::Relaxed)
+    }
+
     /// Has questions about code go to the client from now on when `navigates`, or be refused without asking it, as for a client that did not say it answers them.
     pub(crate) fn set_navigation(&self, navigates: bool) {
         self.navigates.store(navigates, Ordering::Relaxed);
@@ -466,6 +471,20 @@ pub(crate) fn own_servers(_directory: &Path, _trusted: bool) -> Option<Arc<dyn L
     None
 }
 
+/// Whether a server of the harness's own is installed for a language the project in `directory` is written in, as the files at its root say.
+#[cfg(feature = "lsp")]
+pub(crate) fn project_has_server(directory: &Path) -> bool {
+    omc_lsp::default_specs()
+        .iter()
+        .any(|spec| spec.is_used_in(directory) && spec.is_installed())
+}
+
+/// No server of the harness's own is installed, since it was built without them.
+#[cfg(not(feature = "lsp"))]
+pub(crate) fn project_has_server(_directory: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 /// Tests for asking the client.
 mod tests {
@@ -605,5 +624,19 @@ mod tests {
         assert_eq!(languages.format(Path::new("/w/a.rs")).await, None);
         languages.answer(1, LanguageAnswer::Formatted { text: None });
         assert!(languages.tickets.is_empty());
+    }
+
+    /// A client that did not say it answers questions about code has none, one that did has them, and a folder with none of the files that name a language has no server of the harness's own.
+    #[test]
+    fn knows_whether_a_language_server_can_be_asked() {
+        let (out, _events) = tokio::sync::mpsc::unbounded_channel();
+        let languages = ClientLanguages::new(out);
+        assert!(!languages.navigates());
+        languages.set_navigation(true);
+        assert!(languages.navigates());
+        let empty = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/tests/omc-session/no-language");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!project_has_server(&empty));
     }
 }

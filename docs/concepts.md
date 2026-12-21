@@ -210,7 +210,7 @@ the plan model cannot be used, the client is told with a `Failed` event and
 A `Settings` event lists what the client can change, with the value each has
 now: `model`, `mode`, `effort` (when the model takes one), `cache` and
 `cache_warming` (when the provider offers them), `memory`, `plan_model`,
-`plan_autosave` and `checkpoints`.
+`plan_autosave`, `context_ceiling` and `checkpoints`.
 The client changes one with `Set`, and `crab` answers with a new `Settings`
 event. A new value applies from the next request.
 

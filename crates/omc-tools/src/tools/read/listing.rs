@@ -7,13 +7,9 @@ use ignore::WalkBuilder;
 /// Most entries one listing shows.
 pub(super) const MAX_ENTRIES: usize = 500;
 
-/// Lists the entries of the directory `dir`, called `label` in the header.
-///
-/// Directories come first and end in `/`; within each group entries are sorted
-/// by name. Entries that `.gitignore` excludes, and `.git` itself, are left
-/// out. Past [`MAX_ENTRIES`] a last line says how many more there are.
-pub(super) fn list(dir: &Path, label: &str) -> String {
-    let mut entries: Vec<(bool, String)> = WalkBuilder::new(dir)
+/// The entries of the directory `dir` that a listing shows, as whether each is a directory and its name: those that `.gitignore` does not exclude, `.git` itself left out, in no particular order.
+fn shown_entries(dir: &Path) -> Vec<(bool, String)> {
+    WalkBuilder::new(dir)
         .hidden(false)
         .require_git(false)
         .max_depth(Some(1))
@@ -25,7 +21,33 @@ pub(super) fn list(dir: &Path, label: &str) -> String {
             let name = entry.file_name().to_string_lossy().into_owned();
             (entry.path().is_dir(), name)
         })
-        .collect();
+        .collect()
+}
+
+/// Whether a listing of `dir` leaves out an entry that `ls` shows, with entries whose names start with a dot counted only when `all`: one that `.gitignore` excludes, `.git`, or any past [`MAX_ENTRIES`]; also when the directory cannot be read.
+pub(crate) fn hides_entries(dir: &Path, all: bool) -> bool {
+    let Ok(names) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let wanted = names
+        .flatten()
+        .filter(|entry| all || !entry.file_name().to_string_lossy().starts_with('.'))
+        .count();
+    let shown = shown_entries(dir);
+    let kept = shown
+        .iter()
+        .filter(|(_, name)| all || !name.starts_with('.'))
+        .count();
+    kept < wanted || shown.len() > MAX_ENTRIES
+}
+
+/// Lists the entries of the directory `dir`, called `label` in the header.
+///
+/// Directories come first and end in `/`; within each group entries are sorted
+/// by name. Entries that `.gitignore` excludes, and `.git` itself, are left
+/// out. Past [`MAX_ENTRIES`] a last line says how many more there are.
+pub(super) fn list(dir: &Path, label: &str) -> String {
+    let mut entries = shown_entries(dir);
     if entries.is_empty() {
         return format!("[directory {label} is empty]");
     }
@@ -86,5 +108,26 @@ mod tests {
     fn reports_empty_directories() {
         let dir = scratch("read-listing-empty");
         assert_eq!(list(&dir, "d"), "[directory d is empty]");
+    }
+
+    /// A listing hides what `.gitignore` excludes, `.git` and entries past the cap; dot entries matter only when `ls -a` would show them.
+    #[test]
+    fn tells_when_a_listing_hides_entries() {
+        let dir = scratch("read-listing-hides");
+        std::fs::write(dir.join("a.rs"), "").unwrap();
+        std::fs::write(dir.join(".env"), "").unwrap();
+        assert!(!hides_entries(&dir, false));
+        assert!(!hides_entries(&dir, true));
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        assert!(!hides_entries(&dir, false));
+        assert!(hides_entries(&dir, true));
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(dir.join("x.log"), "").unwrap();
+        assert!(hides_entries(&dir, false));
+        let big = scratch("read-listing-hides-big");
+        for index in 0..MAX_ENTRIES + 1 {
+            std::fs::write(big.join(format!("f{index:04}")), "").unwrap();
+        }
+        assert!(hides_entries(&big, false));
     }
 }

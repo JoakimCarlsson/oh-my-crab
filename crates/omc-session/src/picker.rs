@@ -81,6 +81,7 @@ impl SessionPicker {
                 model: given,
                 name,
                 effort,
+                window: Some(omc_providers::context_window(provider, &id)),
             };
             return Ok((provider, id, picked));
         }
@@ -110,6 +111,7 @@ impl SessionPicker {
             )),
             name,
             effort,
+            window: Some(omc_providers::context_window(provider, &id)),
         };
         Ok((provider, id, picked))
     }
@@ -202,7 +204,7 @@ fn signed_out(provider: Provider, error: &AuthError) -> String {
 }
 
 /// The provider `wanted` names before its first `/`, and what follows, when it names one and something follows.
-fn provider_named(wanted: &str) -> Option<(Provider, &str)> {
+pub(crate) fn provider_named(wanted: &str) -> Option<(Provider, &str)> {
     let (prefix, rest) = wanted.split_once('/')?;
     let provider = Provider::from_id(prefix.trim())?;
     (!rest.trim().is_empty()).then_some((provider, rest.trim()))

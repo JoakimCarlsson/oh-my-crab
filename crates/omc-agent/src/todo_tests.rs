@@ -71,6 +71,7 @@ async fn turn_on(model: &Replies, dir: &Path, history: &mut Vec<Message>, prompt
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,

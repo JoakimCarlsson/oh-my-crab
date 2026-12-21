@@ -248,6 +248,20 @@ impl Trace {
         write(&mut inner, &span);
     }
 
+    /// Counts one look at the context in the turn under way that found a reduction not worth its cost, so that nothing was done and no span was written; does nothing without a turn.
+    pub fn declined(&self) {
+        if let Some(open) = &mut self.lock().turn {
+            open.tally.decline();
+        }
+    }
+
+    /// Adds `attributes` to the span of the turn under way, replacing the ones it has under the same keys; does nothing without a turn.
+    pub fn annotate_turn(&self, attributes: Map<String, Value>) {
+        if let Some(open) = &mut self.lock().turn {
+            open.attributes.extend(attributes);
+        }
+    }
+
     /// Writes that the reader did `what` to the turn `turn` after it ended, such as `restored`,
     /// `undone`, `retried` or `corrected`, as a span of its own.
     pub fn outcome(&self, turn: &str, what: &str) {
@@ -359,6 +373,33 @@ mod tests {
             "{}",
             &long[long.len() - 30..]
         );
+    }
+
+    /// Attributes added to the turn under way land on its span, replacing earlier ones of the same key, and adding them without a turn does nothing.
+    #[test]
+    fn annotates_the_turn_under_way() {
+        let root = folder("annotated");
+        let trace = Trace::new();
+        std::fs::write(root.join("a.jsonl"), "").unwrap();
+        trace.attach(Some(&root.join("a.jsonl")));
+        let mut early = Map::new();
+        early.insert("crab.prefix.tokens".into(), json!(1));
+        trace.annotate_turn(early);
+        let mut context = Map::new();
+        context.insert("crab.prefix.tokens".into(), json!(2));
+        trace.begin_turn("t-1", "hi", context);
+        let mut weights = Map::new();
+        weights.insert("crab.prefix.tokens".into(), json!(14_000));
+        weights.insert("crab.prefix.mcp_tool_tokens".into(), json!(0));
+        trace.annotate_turn(weights);
+        trace.end_turn(Ending::Done);
+        let spans = read(&root.join("a.spans.jsonl"));
+        let turn = spans
+            .iter()
+            .find(|span| span.name == "invoke_agent")
+            .expect("a turn span");
+        assert_eq!(turn.number("crab.prefix.tokens"), Some(14_000));
+        assert_eq!(turn.number("crab.prefix.mcp_tool_tokens"), Some(0));
     }
 
     /// A prompt that corrects the turn before marks that turn corrected with the correcting words.

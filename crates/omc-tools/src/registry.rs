@@ -6,11 +6,12 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::coerce::{coerce, prepare};
+use crate::deferral::{MCP_PREFIX, server_of, spec_tokens};
 use crate::tools::{
     AstEdit, AstGrep, Bash, DependencyAudit, Edit, Eval, GitHub, Glob, Grep, LOAD_TOOLS, LoadTools,
     Lsp, Read, WebSearch, Write,
 };
-use crate::{Deferral, Jobs, Languages, Sandbox, Tool, ToolError, ToolOutput};
+use crate::{Deferral, Jobs, Languages, Sandbox, Spill, Tool, ToolError, ToolOutput};
 
 /// A set of tools addressable by name.
 #[derive(Clone, Default)]
@@ -19,12 +20,19 @@ pub struct Registry {
     tools: BTreeMap<&'static str, Arc<dyn Tool>>,
     /// The names of the tools left out of the tool list until the model looks them up with `load_tools`.
     deferred: BTreeSet<&'static str>,
+    /// Where tool output too long to show is saved whole: the sandbox's folder for a registry of built-in tools.
+    spill: Spill,
 }
 
 impl Registry {
     /// Creates an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Where tool output too long to show is saved whole, which anything made from these tools saves its own long output in too.
+    pub fn spill(&self) -> &Spill {
+        &self.spill
     }
 
     /// Creates a registry holding every built-in tool, confined to `root`.
@@ -64,6 +72,7 @@ impl Registry {
     /// Creates a registry holding every built-in tool, confined to `sandbox` and saving long output where it says, in which `bash` can start background runs in `jobs` when they are given, and `edit` and `write` have the files they write formatted by `languages` and report what it says is wrong with them.
     pub fn builtin_for(sandbox: Sandbox, jobs: Option<Arc<Jobs>>, languages: Languages) -> Self {
         let mut registry = Self::new();
+        registry.spill = sandbox.spill().clone();
         registry.register(Read::new(sandbox.clone()));
         registry.register(Grep::new(sandbox.clone()));
         registry.register(Glob::new(sandbox.clone()));
@@ -100,15 +109,61 @@ impl Registry {
 
     /// Leaves the tools `deferral` names out of the tool list until the model looks them up; they stay registered and run like any other when called.
     ///
+    /// When `deferral` is the default, the tool-server tools are left out too, a whole server at a time, the heaviest first and by name among equals, until those still on the list weigh no more than [`crate::MCP_SPEC_BUDGET`] tokens together, as [`Registry::mcp_tokens`] counts them; lighter servers stay on the list.
+    ///
     /// [`Registry::fitted`] then gives the registry the `load_tools` tool that names them and hands over their schemas.
     pub fn defer(&mut self, deferral: &Deferral) {
-        let names: Vec<&'static str> = self
+        let mut names: Vec<&'static str> = self
             .tools
             .keys()
             .copied()
             .filter(|name| deferral.defers(name))
             .collect();
+        if let Some(budget) = deferral.budget() {
+            names.extend(self.servers_over(budget, &names));
+        }
         self.deferred.extend(names);
+    }
+
+    /// The tool-server tools of the servers to leave out so that the ones still on the tool list, not counting those already left out or in `hidden`, weigh no more than `budget` tokens: whole servers, heaviest first, ties by name.
+    fn servers_over(&self, budget: usize, hidden: &[&'static str]) -> Vec<&'static str> {
+        let mut servers: BTreeMap<&str, (usize, Vec<&'static str>)> = BTreeMap::new();
+        for (name, tool) in &self.tools {
+            if name.starts_with(MCP_PREFIX)
+                && !self.deferred.contains(name)
+                && !hidden.contains(name)
+            {
+                let own = servers.entry(server_of(name).unwrap_or(name)).or_default();
+                own.0 += spec_tokens(tool.as_ref());
+                own.1.push(name);
+            }
+        }
+        let mut left: usize = servers.values().map(|own| own.0).sum();
+        let mut heaviest: Vec<(&str, (usize, Vec<&'static str>))> = servers.into_iter().collect();
+        heaviest.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+        let mut over = Vec::new();
+        for (_, (weight, tools)) in heaviest {
+            if left <= budget {
+                break;
+            }
+            left -= weight;
+            over.extend(tools);
+        }
+        over
+    }
+
+    /// The estimated tokens the specifications of the registered tool-server tools take in a request, hidden ones included.
+    pub fn mcp_tokens(&self) -> usize {
+        self.tools
+            .iter()
+            .filter(|(name, _)| name.starts_with(MCP_PREFIX))
+            .map(|(_, tool)| spec_tokens(tool.as_ref()))
+            .sum()
+    }
+
+    /// The estimated tokens the specifications of the tools on the tool list take in a request, `load_tools` included: those not left out until looked up.
+    pub fn offered_tokens(&self) -> usize {
+        self.offered().map(|tool| spec_tokens(tool.as_ref())).sum()
     }
 
     /// Leaves the tool called `name` out of the tool list until the model looks it up, when it is registered.
@@ -118,9 +173,27 @@ impl Registry {
         }
     }
 
+    /// Puts the tool called `name` on the tool list again, when it was left out until looked up.
+    pub fn offer_named(&mut self, name: &str) {
+        self.deferred.remove(name);
+    }
+
     /// Whether the tool called `name` is registered and left out of the tool list until looked up.
     pub fn is_deferred(&self, name: &str) -> bool {
         self.deferred.contains(name) && self.tools.contains_key(name)
+    }
+
+    /// The description and schema of the tool called `name` as `load_tools` hands them over, when the tool is registered and left out of the tool list until looked up.
+    pub fn hidden_spec(&self, name: &str) -> Option<String> {
+        let tool = self
+            .tools
+            .get(name)
+            .filter(|_| self.deferred.contains(name))?;
+        Some(crate::spec_text(
+            tool.name(),
+            tool.description(),
+            &tool.schema(),
+        ))
     }
 
     /// Whether any registered tool is left out of the tool list until looked up.
@@ -148,6 +221,7 @@ impl Registry {
                 .map(|(name, tool)| (*name, tool.clone()))
                 .collect(),
             deferred: self.deferred.clone(),
+            spill: self.spill.clone(),
         }
     }
 
@@ -160,6 +234,7 @@ impl Registry {
                 .map(|(name, tool)| (*name, tool.foreground().unwrap_or_else(|| tool.clone())))
                 .collect(),
             deferred: self.deferred.clone(),
+            spill: self.spill.clone(),
         }
     }
 
@@ -172,6 +247,7 @@ impl Registry {
                 .map(|(name, tool)| (*name, tool.fitted(self).unwrap_or_else(|| tool.clone())))
                 .collect(),
             deferred: self.deferred.clone(),
+            spill: self.spill.clone(),
         };
         fitted.remove(LOAD_TOOLS);
         if fitted.has_deferred() {
@@ -196,6 +272,7 @@ impl Registry {
                 })
                 .collect(),
             deferred: self.deferred.clone(),
+            spill: self.spill.clone(),
         }
     }
 
@@ -216,6 +293,7 @@ impl Registry {
                 })
                 .collect(),
             deferred: self.deferred.clone(),
+            spill: self.spill.clone(),
         }
     }
 
@@ -399,5 +477,83 @@ mod tests {
         };
         assert!(message.contains("args: missing required property `pattern`"));
         assert!(message.contains("args.limit: expected integer, got string"));
+    }
+
+    /// A registry of `count` tool-server tools of `bytes` bytes of description each, and the `echo` tool.
+    fn served(count: usize, bytes: usize) -> Registry {
+        let mut registry = Registry::new();
+        registry.register(Echo);
+        for name in ["mcp__a__one", "mcp__a__two", "mcp__b__one", "mcp__b__two"]
+            .into_iter()
+            .take(count)
+        {
+            registry.register(crate::testutil::Served {
+                name,
+                description: "d".repeat(bytes),
+            });
+        }
+        registry
+    }
+
+    /// Tool-server tools stay on the list while they weigh no more than the budget; over it, whole servers are hidden, the heaviest first and by name among equals, until the rest fits, so that lighter servers stay listed.
+    #[test]
+    fn the_heaviest_tool_servers_are_hidden_until_the_rest_fits() {
+        let mut light = served(2, 9_000);
+        light.defer(&Deferral::parse(None));
+        assert!(light.mcp_tokens() < crate::MCP_SPEC_BUDGET);
+        assert!(!light.has_deferred());
+        let mut heavy = served(4, 9_000);
+        heavy.defer(&Deferral::parse(None));
+        assert!(heavy.mcp_tokens() > crate::MCP_SPEC_BUDGET);
+        assert!(heavy.is_deferred("mcp__a__one") && !heavy.is_deferred("mcp__b__two"));
+        assert!(!heavy.is_deferred("echo") && !heavy.is_deferred("mcp__b__one"));
+        let fitted = heavy.fitted();
+        assert!(fitted.get(crate::LOAD_TOOLS).is_some());
+        assert!(fitted.offered().any(|tool| tool.name() == "mcp__b__one"));
+        let again = {
+            let mut once = heavy.clone();
+            once.defer(&Deferral::parse(None));
+            once.fitted().offered_tokens()
+        };
+        assert_eq!(again, fitted.offered_tokens());
+
+        let mut uneven = Registry::new();
+        for (name, bytes) in [
+            ("mcp__big__a", 20_000),
+            ("mcp__big__b", 20_000),
+            ("mcp__mid__a", 8_000),
+            ("mcp__small__a", 1_000),
+        ] {
+            uneven.register(crate::testutil::Served {
+                name,
+                description: "d".repeat(bytes),
+            });
+        }
+        uneven.defer(&Deferral::parse(None));
+        assert!(uneven.is_deferred("mcp__big__a") && uneven.is_deferred("mcp__big__b"));
+        assert!(!uneven.is_deferred("mcp__mid__a") && !uneven.is_deferred("mcp__small__a"));
+    }
+
+    /// The variable overrides the weight rule both ways: set to anything, heavy tools stay on the list unless named; named, light ones are hidden.
+    #[test]
+    fn the_variable_overrides_the_budget_both_ways() {
+        for kept in ["default", "none", "", "debug"] {
+            let mut heavy = served(4, 9_000);
+            heavy.defer(&Deferral::parse(Some(kept)));
+            assert!(!heavy.has_deferred(), "{kept}");
+        }
+        let mut forced = served(2, 100);
+        forced.defer(&Deferral::parse(Some("default,mcp__*")));
+        assert!(forced.is_deferred("mcp__a__one") && forced.is_deferred("mcp__a__two"));
+    }
+
+    /// A tool can be put back on the list after it was hidden.
+    #[test]
+    fn a_hidden_tool_can_be_offered_again() {
+        let mut registry = served(2, 100);
+        registry.defer_named("mcp__a__one");
+        assert!(registry.is_deferred("mcp__a__one"));
+        registry.offer_named("mcp__a__one");
+        assert!(!registry.is_deferred("mcp__a__one"));
     }
 }

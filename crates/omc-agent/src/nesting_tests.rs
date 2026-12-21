@@ -32,6 +32,7 @@ impl ModelPicker for Small {
                 model: self.model.clone(),
                 name: "small-1".to_owned(),
                 effort: Some(Effort::Low),
+                window: None,
             }),
             other => Err(format!("no model matching {other}; models are: small-1")),
         }
@@ -58,6 +59,7 @@ fn tool(
             current: "big-1".to_owned(),
             picker,
             choices: vec!["`@fast`: small-1".to_owned()],
+            ..Models::default()
         },
         registry: Arc::new(Registry::builtin(&dir).unwrap()),
         approvals: deny_all(),

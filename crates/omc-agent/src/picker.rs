@@ -14,6 +14,8 @@ pub struct Picked {
     pub name: String,
     /// How hard it is asked to think; nothing when it does not think.
     pub effort: Option<Effort>,
+    /// The size of its context window in tokens, when it is known.
+    pub window: Option<u64>,
 }
 
 /// Finds a model by the name an agent definition or a `task` call gives it.
@@ -27,6 +29,23 @@ pub trait ModelPicker: Send + Sync {
     async fn pick(&self, wanted: &str) -> Result<Picked, String>;
 }
 
+/// Which subagent a conversation belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Subagent {
+    /// Its id among the subagents of the conversation, which its hooks and trace spans know it by.
+    pub id: String,
+    /// The kind of subagent it is.
+    pub kind: String,
+    /// The model it asks, as it is shown: its id, after the provider and a `/` when another provider than the conversation's serves it.
+    pub model: String,
+}
+
+/// Wraps the model a subagent asks, once for each conversation it holds, so that what the wrapper does for that conversation, such as keeping its prompt cache warm, ends with it.
+pub trait Watch: Send + Sync {
+    /// The model `who` asks, `model` wrapped for its conversation. The wrapper is kept as long as the subagent's turn runs and dropped when it ends, however it ends.
+    fn watch(&self, model: Arc<dyn ChatModel>, who: &Subagent) -> Arc<dyn ChatModel>;
+}
+
 /// Where the models of subagents come from.
 #[derive(Clone, Default)]
 pub struct Models {
@@ -36,15 +55,24 @@ pub struct Models {
     pub picker: Option<Arc<dyn ModelPicker>>,
     /// The models the `task` tool offers the agent to choose from, one line each such as `` `@fast`: claude-haiku-5-5 ``; empty when none are known.
     pub choices: Vec<String>,
+    /// The size of the context window, in tokens, of the model subagents ask when nothing names another, when it is known; a subagent's context is reduced before it fills nearly all of it. Without it, only the ceiling bounds a subagent's context.
+    pub window: Option<u64>,
+    /// The most tokens the context of every subagent, at every level, may reach before it is reduced, whatever its window; none for no ceiling.
+    pub ceiling: Option<u64>,
+    /// What wraps the model of each subagent conversation; nothing leaves the model as it is.
+    pub watch: Option<Arc<dyn Watch>>,
 }
 
 impl Models {
-    /// The same models, with `current` as the name of the default one.
-    pub(crate) fn named(&self, current: &str) -> Self {
+    /// The same models, with `current` as the name of the default one, whose context window holds `window` tokens when that is known.
+    pub(crate) fn named(&self, current: &str, window: Option<u64>) -> Self {
         Self {
             current: current.to_owned(),
             picker: self.picker.clone(),
             choices: self.choices.clone(),
+            window,
+            ceiling: self.ceiling,
+            watch: self.watch.clone(),
         }
     }
 }

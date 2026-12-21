@@ -150,6 +150,14 @@ skill can still be loaded by name. When a conversation has no skills the
 `skill` tool is still offered, so the tool list stays the same, and refuses
 every call.
 
+The list takes at most 6,000 bytes of the prompt. A longer one is cut in two
+steps, the project's skills first and then the others by name: each
+description is cut to its first sentence or 120 characters, and when the list
+is still too long, as many skills as fit keep their descriptions and the last
+line says how many more there are, names them without descriptions (up to
+2,000 bytes of names) and says that `skill` loads any skill by name. A `skill`
+call with a name it does not know answers with the names of every skill.
+
 Every skill, hidden or not, is also a slash command. The `Commands` event lists
 `compact` and then each skill with its description, and is sent again whenever
 the skills change. A prompt whose first word is `/name` or `$name` for a skill

@@ -179,3 +179,48 @@ pub fn said(result: &str) -> &str {
         .next()
         .unwrap_or(result)
 }
+
+/// A history of about 520,000 tokens that pruning alone cannot bring under 200,000: six prompts of 30,000 tokens, which stay, and thirteen calls of `bash` among them, each answered with an output of 24,600 tokens, which can be left out but the latest 40,000. When `counted`, each reply says what its request counted, a context of 20,000 tokens of prefix and what came before, so the context grows by about 25,000 tokens a reply; otherwise no reply says.
+pub fn heavy_history(counted: bool) -> Vec<omc_providers::Message> {
+    use omc_providers::{Message, Tokens, ToolResult};
+    let mut history = Vec::new();
+    let mut running = 20_000u64;
+    let mut pair = 0;
+    for group in 0..6 {
+        history.push(Message::User("u".repeat(30_000 * 4)));
+        running += 30_000;
+        for _ in 0..(if group < 5 { 2 } else { 3 }) {
+            let id = format!("c{pair}");
+            pair += 1;
+            history.push(Message::Assistant(Reply {
+                tool_calls: vec![ToolCall {
+                    id: id.clone(),
+                    name: "bash".into(),
+                    arguments: json!({}),
+                }],
+                tokens: counted.then(|| Tokens {
+                    input: running,
+                    ..Tokens::default()
+                }),
+                ..Reply::default()
+            }));
+            history.push(Message::ToolResults(vec![ToolResult {
+                call_id: id,
+                name: "bash".into(),
+                text: "x".repeat(24_600 * 4),
+                is_error: false,
+                images: Vec::new(),
+            }]));
+            running += 24_600;
+        }
+    }
+    history.push(Message::Assistant(Reply {
+        text: "ok".into(),
+        tokens: counted.then(|| Tokens {
+            input: running,
+            ..Tokens::default()
+        }),
+        ..Reply::default()
+    }));
+    history
+}
