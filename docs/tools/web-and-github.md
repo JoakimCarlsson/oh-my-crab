@@ -13,10 +13,13 @@ its text page by page, JSON is indented with its keys in the order sent
 (`url:raw` keeps it as sent), and other text is shown as it is. Nothing on the
 page runs: scripts are dropped unread. Line selectors work as they do for
 files (`url:100-200`). A fetch takes at most 30 seconds and reads at most
-10 MiB of the body. A page longer than one read shows is saved whole, in the
-same folder as long `bash` output, and the note that says where to go on
-points into that file, so the rest is paged from disk rather than fetched
-again.
+10 MiB of the body. One read shows at most 600 lines or 20,000 bytes of a page
+or of a remote GitHub file, counted after the main content is picked, since a
+page is read a section at a time; the note names the next range to read. A
+page longer than that is saved whole, once however often it is read, in the
+same folder as long `bash` output, and the note that says where to go on points
+into that file, so the rest is paged from disk rather than fetched again. A
+read that shows everything it asked for saves nothing and mentions no file.
 
 GitHub is read through the same tool, by URL or by a short path, without the
 model needing other tools:

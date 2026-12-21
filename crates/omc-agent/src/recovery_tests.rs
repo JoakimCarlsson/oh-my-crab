@@ -107,6 +107,7 @@ fn context<'a>(
         refresh: None,
         notebook: None,
         window: None,
+        ceiling: None,
         checkpoint: None,
         hooks: None,
         routing: None,
@@ -596,6 +597,7 @@ impl crate::ModelPicker for Backups {
             model: self.model.clone(),
             name: wanted.to_owned(),
             effort: None,
+            window: None,
         })
     }
 }

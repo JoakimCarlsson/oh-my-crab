@@ -8,9 +8,39 @@ use std::sync::{Arc, Mutex};
 use omc_providers::Tokens;
 use omc_wire::{SubagentSpend, micros};
 
+use crate::picker::Subagent;
+
 tokio::task_local! {
     /// The meter of the subagent run the current task works for.
     static CURRENT: Arc<Meter>;
+    /// The subagent whose conversation the current task asks the model for.
+    static ACTING: Subagent;
+}
+
+/// The subagent whose conversation the current task asks the model for, so that what is recorded about a request can say whose it is; nothing outside a subagent's run.
+pub fn acting_subagent() -> Option<Subagent> {
+    ACTING.try_with(Clone::clone).ok()
+}
+
+/// Runs `work` as the conversation of `who`, which [`acting_subagent`] then names.
+pub(crate) async fn acting<F: Future>(who: Subagent, work: F) -> F::Output {
+    ACTING.scope(who, work).await
+}
+
+/// The meter of the subagent run a task works for, kept to charge requests to it from a task of another origin, as the warm requests of a conversation, which a spawned task sends long after the request they repeat.
+#[derive(Clone)]
+pub struct Billing(Arc<Meter>);
+
+impl Billing {
+    /// The meter of the subagent run the current task works for; nothing outside a subagent's run.
+    pub fn capture() -> Option<Self> {
+        CURRENT.try_with(Arc::clone).ok().map(Self)
+    }
+
+    /// Runs `work` with the model requests it makes charged to the captured meter and those above it, as [`charge`] does.
+    pub async fn scope<F: Future>(&self, work: F) -> F::Output {
+        CURRENT.scope(self.0.clone(), work).await
+    }
 }
 
 /// Something told what a subagent has cost so far each time that grows.
@@ -208,5 +238,19 @@ mod tests {
             cost_line(&fresh.tally(), &fresh.tally()).unwrap(),
             "(Subagent cost: $1.25.)"
         );
+    }
+
+    /// The subagent a task works for is named inside its run and by nothing outside it.
+    #[tokio::test]
+    async fn the_acting_subagent_is_named_inside_its_run() {
+        assert!(acting_subagent().is_none());
+        let who = Subagent {
+            id: "1.2".into(),
+            kind: "task".into(),
+            model: "m".into(),
+        };
+        let named = acting(who.clone(), async { acting_subagent() }).await;
+        assert_eq!(named, Some(who));
+        assert!(acting_subagent().is_none());
     }
 }

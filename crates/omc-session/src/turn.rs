@@ -26,7 +26,7 @@ use crate::slots;
 use crate::spend::Priced;
 use crate::toolset::{Inputs, Toolset};
 use crate::translate::translate_all;
-use crate::warmer::Recorder;
+use crate::warmer::{Recorder, Watcher, Whose};
 
 /// Keeps `streamed` holding the text of the reply being written: `event` adds a chunk to it, and the end of a model request, after which the reply is saved whole, empties it.
 fn follow_reply(streamed: &Mutex<String>, event: &omc_agent::AgentEvent) {
@@ -118,6 +118,39 @@ impl ChatModel for Switch {
         let (model, request) = self.route(request);
         model.complete_uncached(request, sink).await
     }
+
+    /// Tells both models that the history was reduced.
+    fn reduced(&self) {
+        self.main.reduced();
+        self.plan.reduced();
+    }
+
+    /// Whether the cache of the model the next request goes to is cold: the plan model's while plan mode is on, the conversation's otherwise.
+    fn cache_cold(&self) -> bool {
+        if (self.planning)() {
+            self.plan.cache_cold()
+        } else {
+            self.main.cache_cold()
+        }
+    }
+
+    /// What the model the next request goes to charges: the plan model's while plan mode is on, the conversation's otherwise.
+    fn pricing(&self) -> Option<(omc_providers::Pricing, omc_providers::Retention)> {
+        if (self.planning)() {
+            self.plan.pricing()
+        } else {
+            self.main.pricing()
+        }
+    }
+
+    /// Warms `request` with the model of the mode on now.
+    async fn warm(
+        &self,
+        request: Request<'_>,
+    ) -> Result<Option<omc_providers::Tokens>, ProviderError> {
+        let (model, request) = self.route(request);
+        model.warm(request).await
+    }
 }
 
 /// What a turn is asked to do.
@@ -186,6 +219,35 @@ impl ChatModel for Timed {
     ) -> Result<Option<omc_providers::Tokens>, ProviderError> {
         self.inner.warm(request).await
     }
+
+    /// Tells the wrapped model that the history was reduced.
+    fn reduced(&self) {
+        self.inner.reduced();
+    }
+
+    /// Whether the wrapped model's prompt cache is cold.
+    fn cache_cold(&self) -> bool {
+        self.inner.cache_cold()
+    }
+
+    /// What the wrapped model charges and how long its cache entries live.
+    fn pricing(&self) -> Option<(omc_providers::Pricing, omc_providers::Retention)> {
+        self.inner.pricing()
+    }
+}
+
+/// `model` as the loop of a turn asks it: its requests counted toward what the conversation cost as the model `id` of `provider`, `main` saying they are the main loop's, and toward the conversation's goal. Everything the wrapped model says it charges or knows of its cache reaches the loop through both.
+pub(crate) fn metered(
+    model: Arc<dyn ChatModel>,
+    shared: &Arc<Shared>,
+    provider: Provider,
+    id: &str,
+    main: bool,
+) -> Arc<dyn ChatModel> {
+    Arc::new(Metered {
+        inner: Arc::new(Priced::of(model, shared.clone(), provider, id, main)),
+        shared: shared.clone(),
+    })
 }
 
 /// Everything one turn needs.
@@ -344,17 +406,14 @@ impl Turn {
         planner: Option<Planner>,
         job: Job,
     ) -> Ended {
-        let priced = |main: bool| -> Arc<dyn ChatModel> {
-            Arc::new(Metered {
-                inner: Arc::new(Priced::of(
-                    model.clone(),
-                    self.shared.clone(),
-                    self.provider,
-                    &self.model,
-                    main,
-                )),
-                shared: self.shared.clone(),
-            })
+        let priced = |main: bool| {
+            metered(
+                model.clone(),
+                &self.shared,
+                self.provider,
+                &self.model,
+                main,
+            )
         };
         let helper = priced(false);
         let reviewing = helper.clone();
@@ -370,6 +429,7 @@ impl Turn {
             provider if provider == self.provider => planner.id.clone(),
             provider => format!("{}/{}", provider.def().id, planner.id),
         });
+        let ceiling = self.shared.context_ceiling();
         let window = omc_providers::context_window(self.provider, &self.model);
         let window = planner.as_ref().map_or(window, |planner| {
             window.min(omc_providers::context_window(planner.provider, &planner.id))
@@ -474,16 +534,27 @@ impl Turn {
         let routing = self
             .routing(&picker, &layers, planner_id.as_deref(), planning())
             .await;
+        let deferral = if self.shared.has_language_servers() {
+            Deferral::from_env().keeping("lsp")
+        } else {
+            Deferral::from_env()
+        };
         let toolset = Toolset::build(&Inputs {
             base: &self.base,
             denied: &self.denied,
-            deferral: &Deferral::from_env(),
+            deferral: &deferral,
             host,
             model: subagent_model,
             models: Models {
                 current: self.model.clone(),
                 picker: Some(picker.clone()),
                 choices: layers.choices(&self.model),
+                window: Some(window),
+                ceiling,
+                watch: Some(Arc::new(Watcher {
+                    shared: self.shared.clone(),
+                    provider: self.provider,
+                })),
             },
             throttle: self.shared.throttle.clone(),
             roster: self.shared.roster.clone(),
@@ -525,6 +596,7 @@ impl Turn {
             )
         });
         let registry = prefix.registry(&toolset, &planning);
+        self.shared.trace.annotate_turn(prefix.weights(&registry));
         let _running = self.shared.warmer.running();
         let recorder: Arc<dyn ChatModel> = Arc::new(Recorder {
             inner: model.clone(),
@@ -532,6 +604,8 @@ impl Turn {
             provider: self.provider,
             model: self.model.clone(),
             checkpoints: checkpoint.is_some(),
+            whose: Whose::Main,
+            warmer: self.shared.warmer.clone(),
         });
         let asked: Arc<dyn ChatModel> = match planner {
             Some(planner) => Arc::new(Switch {
@@ -542,6 +616,8 @@ impl Turn {
                     provider: planner.provider,
                     model: planner.id,
                     checkpoints: checkpoint.is_some(),
+                    whose: Whose::Plan,
+                    warmer: self.shared.warmer.clone(),
                 }),
                 effort: planner.effort,
                 planning: planning.clone(),
@@ -557,6 +633,7 @@ impl Turn {
             refresh: None,
             notebook: Some(&self.shared.notebook),
             window: Some(window),
+            ceiling,
             checkpoint: checkpoint.as_deref(),
             hooks: checks.as_deref(),
             routing: Some(&routing),
@@ -592,7 +669,7 @@ impl Turn {
                 told.extend(added);
                 told.extend(extended);
                 told.extend(self.shared.goals.reminder());
-                told.push(TURN_RULES.to_owned());
+                told.push(turn_rules().to_owned());
                 told.push(prompt);
                 let steering: Option<&dyn omc_agent::Steering> = if self
                     .hooks
@@ -818,8 +895,34 @@ pub(crate) async fn connect(
 /// How a conversation started, as `SessionStart` hooks are told it, when it was just compacted.
 const START_COMPACT: &str = "compact";
 
-/// The rules models break most, restated right before every prompt of the reader's, where they weigh most, since the system prompt sits far back in a long conversation.
-const TURN_RULES: &str = "<system-reminder>\nA question gets an answer only: change nothing. A complaint about your own earlier work, even phrased as \"why did you...?\", is an order to redo it now, not to explain. An order gets done in full in this turn and checked before you stop, unless plan mode is on, and nothing beyond it: no commit, push, install or release unless this message asks for it, and never reset, force-push, rebase or discard work on your own; stop and report instead. Edit files only with `edit`, `write` or `ast_edit`, never through `bash` (no `sed -i`, heredocs or inline scripts that write files). When the work needs tools, open with a tool call, not text, and write nothing between tool calls: no narration, fragments or notes to yourself. When it needs none, answer directly; never call a tool just to have called one. Final reply after work on files or commands: one paragraph of at most two lines, plain text, saying what was done and how it was checked. When the user asks for text to read (a poem, a draft, an explanation), write that text itself in the chat, in full, not into a file. Leave out which rules or instructions you followed, findings outside the request, a recap of each change and offers.\n</system-reminder>";
+/// Builds the text of the rules models break most, with `$refusal` as the sentence about changing files through `bash`.
+macro_rules! turn_rules_with {
+    ($refusal:expr) => {
+        concat!(
+            "<system-reminder>\nA question gets an answer only: change nothing. A complaint about your own earlier work, even phrased as \"why did you...?\", is an order to redo it now, not to explain. An order gets done in full in this turn and checked before you stop, unless plan mode is on, and nothing beyond it: no commit, push, install or release unless this message asks for it, and never reset, force-push, rebase or discard work on your own; stop and report instead. ",
+            $refusal,
+            " Every reply re-sends the conversation: send all independent calls in one reply. When the work needs tools, open with a tool call, not text, and write nothing between tool calls: no narration, fragments or notes to yourself. When it needs none, answer directly; never call a tool just to have called one. Final reply after work on files or commands: one paragraph of at most two lines, plain text, saying what was done and how it was checked. When the user asks for text to read (a poem, a draft, an explanation), write that text itself in the chat, in full, not into a file. Leave out which rules or instructions you followed, findings outside the request, a recap of each change and offers.\n</system-reminder>"
+        )
+    };
+}
+
+/// The rules models break most, restated right before every prompt of the reader's, where they weigh most, since the system prompt sits far back in a long conversation; they say `bash` refuses writing files, as it does unless its interception is switched off.
+const TURN_RULES: &str = turn_rules_with!(
+    "`bash` refuses writing a file in every form (`sed -i`, redirects, heredocs, inline scripts), scratch files too: `write` for a new file or rewrite, `edit` for a change."
+);
+
+/// The same rules for a `bash` that interception is switched off for.
+const TURN_RULES_OPEN: &str =
+    turn_rules_with!("Edit files with `edit`, `write` or `ast_edit`, not through `bash`.");
+
+/// The rules to send with a prompt: [`TURN_RULES`] unless interception of `bash` is switched off.
+fn turn_rules() -> &'static str {
+    if omc_context::bash_intercepting() {
+        TURN_RULES
+    } else {
+        TURN_RULES_OPEN
+    }
+}
 
 /// Whether `event` says the main agent's conversation was compacted.
 fn compacted(event: &omc_agent::AgentEvent) -> bool {
@@ -849,7 +952,20 @@ mod tests {
 
     /// What the model is sent for a reader's `prompt` that comes with no notice: the turn rules, then the prompt.
     fn ruled(prompt: &str) -> String {
-        format!("{}\n\n{prompt}", super::TURN_RULES)
+        format!("{}\n\n{prompt}", super::turn_rules())
+    }
+
+    /// Both versions of the turn rules batch calls; only the one for a `bash` that refuses says so about writing files.
+    #[test]
+    fn the_turn_rules_follow_the_interception_switch() {
+        assert!(super::TURN_RULES.contains("`bash` refuses writing a file in every form"));
+        assert!(!super::TURN_RULES_OPEN.contains("refuses"));
+        for rules in [super::TURN_RULES, super::TURN_RULES_OPEN] {
+            assert!(rules.contains("send all independent calls in one reply"));
+            assert!(
+                rules.starts_with("<system-reminder>\n") && rules.ends_with("</system-reminder>")
+            );
+        }
     }
 
     use async_trait::async_trait;
@@ -1334,11 +1450,7 @@ mod tests {
         else {
             panic!("turn failed");
         };
-        history.push(Message::Pruning(omc_providers::Pruning {
-            elided: Vec::new(),
-            excised: Vec::new(),
-            tokens_after: 0,
-        }));
+        history.push(Message::Pruning(omc_providers::Pruning::default()));
         let model_after = Arc::new(Reacher {
             seen: Mutex::new(Vec::new()),
         });
@@ -2433,7 +2545,7 @@ mod tests {
         let Some(Message::ToolResults(last)) = history.get(history.len() - 2) else {
             panic!("no results");
         };
-        assert!(last[0].is_error && last[0].text.contains("read the file again"));
+        assert!(last[0].is_error && last[0].text.contains("has changed since it was read"));
         let mut diffs = Vec::new();
         while let Ok(event) = events.try_recv() {
             if let Event::Tool(tool) = event
@@ -2623,3 +2735,7 @@ mod tests {
 #[cfg(test)]
 #[path = "slot_tests.rs"]
 mod slot_tests;
+
+#[cfg(test)]
+#[path = "chain_tests.rs"]
+mod chain_tests;

@@ -85,6 +85,24 @@ struct Args {
     /// The wall time it may run, in seconds.
     timeout: Option<u64>,
 }
+/// The names of the hidden tools `names` for a description: each built-in tool by name, and the tools of a tool server, which may be dozens, as the pattern `mcp__<server>__*` with their number.
+fn hidden_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut servers: Vec<(&str, usize)> = Vec::new();
+    for name in names {
+        match omc_tools::server_of(name) {
+            Some(server) => match servers.iter_mut().find(|(known, _)| *known == server) {
+                Some((_, count)) => *count += 1,
+                None => servers.push((server, 1)),
+            },
+            None => parts.push(format!("`{name}`")),
+        }
+    }
+    for (server, count) in servers {
+        parts.push(format!("`{}{server}__*` ({count})", omc_tools::MCP_PREFIX));
+    }
+    parts
+}
 
 /// Runs a JavaScript program that calls the agent's other tools.
 pub struct Script {
@@ -115,11 +133,12 @@ impl Script {
             .filter(|tool| !tools.is_deferred(tool.name()))
             .map(|tool| signature::signature(tool.name(), &tool.schema(), tool.data_shape()))
             .collect();
-        let hidden: Vec<String> = usable
-            .iter()
-            .filter(|tool| tools.is_deferred(tool.name()))
-            .map(|tool| format!("`{}`", tool.name()))
-            .collect();
+        let hidden = hidden_names(
+            usable
+                .iter()
+                .filter(|tool| tools.is_deferred(tool.name()))
+                .map(|tool| tool.name()),
+        );
         let mut listing = if listing.is_empty() {
             "(none)".to_owned()
         } else {
@@ -127,7 +146,7 @@ impl Script {
         };
         if !hidden.is_empty() {
             listing.push_str(&format!(
-                "\n\nHidden from your tool list, callable the same way once you have loaded their parameters with `load_tools`: {}.",
+                "\n\nHidden from your tool list: {}. A script may call them like the rest, as `tools.<name>(args)`, without loading them first; `load_tools` shows their parameters, and a call whose arguments do not fit fails.",
                 hidden.join(", ")
             ));
         }

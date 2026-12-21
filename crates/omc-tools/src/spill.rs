@@ -100,6 +100,49 @@ impl Spill {
         Ok(path)
     }
 
+    /// Saves `bytes` in a file named after `label` and a hash of the bytes, and returns its path; when the same bytes were saved there before, the file is reused and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// Fails when output is not saved anywhere, or the folder or file cannot be made or written.
+    pub fn save_once(&self, label: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        let dir = self.dir.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "there is no folder to save output in",
+            )
+        })?;
+        make_private_dir(dir)?;
+        let path = dir.join(format!("{label}-{:016x}-{}.log", fnv1a(bytes), bytes.len()));
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
+            return Ok(path);
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&path)?.write_all(bytes)?;
+        Ok(path)
+    }
+
+    /// Marks the folder as written to now, when it exists, so that [`Spill::prune`] keeps it while its conversation is in use again.
+    pub fn touch(&self) {
+        if let Some(dir) = &self.dir
+            && let Ok(folder) = open_folder(dir)
+        {
+            let _ = folder.set_modified(SystemTime::now());
+        }
+    }
+
+    /// Whether `path` is a file that a folder of saved output under the harness's cache folder held once, whether or not it still exists: its parent folder is under `oh-my-crab/output` there.
+    pub fn was_saved_output(path: &Path) -> bool {
+        output_root().is_some_and(|root| {
+            path.parent()
+                .and_then(Path::parent)
+                .is_some_and(|folder| folder == root)
+        })
+    }
+
     /// The real path of `path` when it is a file inside the folder, which `read` may open wherever the working directory is.
     pub fn holds(&self, path: &Path) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?.canonicalize().ok()?;
@@ -173,6 +216,22 @@ fn last_written(path: &Path) -> Option<SystemTime> {
     Some(newest.map_or(own, |newest| newest.max(own)))
 }
 
+/// Opens the folder `dir` so that its modification time can be set; on Windows that takes the backup-semantics flag and the right to write attributes, which a plain open of a folder lacks.
+///
+/// # Errors
+///
+/// Fails when the folder cannot be opened.
+fn open_folder(dir: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0200_0000).access_mode(0x0100);
+    }
+    options.open(dir)
+}
+
 /// Makes the folder `dir` and any missing parents, readable by the user alone on Unix, and narrows an existing folder to the user alone as well.
 ///
 /// # Errors
@@ -199,11 +258,18 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Tells the model the whole output is in `path` and how to read parts of it.
-pub(crate) fn read_hint(path: &Path) -> String {
+pub fn read_hint(path: &Path) -> String {
     let path = path.display();
     format!(
         "the whole output is in {path}; read parts of it with the `read` tool, e.g. path \"{path}:1-200\", or \"{path}:-200\" for the last 200 lines"
     )
+}
+
+/// A 64-bit FNV-1a hash of `bytes`, which names a saved file after what it holds; it is stable between runs.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The folder every conversation's saved output goes under: `oh-my-crab/output` in the user's cache folder.
@@ -269,18 +335,12 @@ mod tests {
     /// Sets when `path`, a file or folder, was last written to `days` days ago; on Windows a folder is opened with backup semantics and the right to change its times, the only way it opens at all.
     fn age(path: &Path, days: u64) {
         let then = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
-        let mut options = std::fs::OpenOptions::new();
-        if path.is_dir() {
-            options.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-                options.custom_flags(0x0200_0000).access_mode(0x0100);
-            }
+        let file = if path.is_dir() {
+            open_folder(path)
         } else {
-            options.write(true);
-        }
-        options.open(path).unwrap().set_modified(then).unwrap();
+            std::fs::OpenOptions::new().write(true).open(path)
+        };
+        file.unwrap().set_modified(then).unwrap();
     }
 
     /// Folders go when nothing in them was written for the age; a folder
@@ -323,5 +383,23 @@ mod tests {
         assert_eq!(spill.holds(&dir.join("other.txt")), None);
         assert_eq!(spill.holds(&dir.join("out/../other.txt")), None);
         assert_eq!(Spill::disabled().holds(&path), None);
+    }
+
+    /// A folder that was touched is not pruned however old its files are, and saving the same bytes twice names one file.
+    #[test]
+    fn touching_keeps_a_folder_and_save_once_reuses_files() {
+        let root = scratch("spill-touch");
+        let spill = Spill::new(root.join("resumed"));
+        let first = spill.save_once("page", b"same bytes").unwrap();
+        assert_eq!(spill.save_once("page", b"same bytes").unwrap(), first);
+        assert_ne!(spill.save_once("page", b"other bytes").unwrap(), first);
+        age(&first, 10);
+        for entry in std::fs::read_dir(root.join("resumed")).unwrap().flatten() {
+            age(&entry.path(), 10);
+        }
+        age(&root.join("resumed"), 10);
+        spill.touch();
+        prune_in(&root, Duration::from_secs(7 * 24 * 60 * 60), None);
+        assert!(first.exists());
     }
 }

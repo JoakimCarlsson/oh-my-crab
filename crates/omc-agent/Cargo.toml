@@ -32,4 +32,5 @@ libc = "0.2.191"
 
 [dev-dependencies]
 omc-script = { version = "0.1.11", path = "../omc-script" }
+omc-trace = { version = "0.1.11", path = "../omc-trace" }
 tokio = { version = "1.54.1", features = ["test-util"] }

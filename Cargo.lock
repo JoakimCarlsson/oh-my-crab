@@ -1559,6 +1559,7 @@ dependencies = [
  "omc-providers",
  "omc-script",
  "omc-tools",
+ "omc-trace",
  "omc-wire",
  "serde",
  "serde_json",

@@ -27,18 +27,18 @@ const NO_SERVICES: &str = "No language server is available in this conversation,
 const WRITING: [&str; 4] = ["rename", "code_actions", "format", "rename_file"];
 
 /// What the tool tells the model it does.
-const DESCRIPTION: &str = "Ask the language server of a file about code: where a symbol is defined or used, what it is, which symbols a file or the project has, what is wrong with the code; rename a symbol everywhere, apply the server's fixes and refactorings, format a file, move a file and update its imports, or see and restart the servers.\n\
+const DESCRIPTION: &str = "Ask the language server of a file about code: definitions, uses, types, outlines, diagnostics; rename, fix, format, move files.\n\
 Actions:\n\
-- definition, type_definition, implementation, references, hover: need path and symbol (the name as written in the file), best with the line it is on (use occurrence when it appears more than once on that line); or line and column instead of symbol. Without a line, the symbol's first whole-word occurrence in the file is used. A qualified symbol such as Type::method points at its last part. A symbol a few lines off is still found, with a note.\n\
-- symbols: with path, the outline of that file; with query, a search of the whole project for symbols whose names match (path then picks which language's server to ask).\n\
-- diagnostics: with path, the errors and warnings of that file (or of every file under a folder); without, of the whole project as the servers know it.\n\
-- rename: renames the symbol at path, line and symbol (as for references) to new_name in every file that uses it, then formats the changed files and reports their diagnostics and new snapshot tags.\n\
-- code_actions: lists the quick fixes and refactorings the server offers at path and line: the symbol on it (or line and column), the whole line, or lines line to end_line (end_column optional). kind narrows them, such as quickfix, refactor or source.organizeImports. Add apply with the number of one from the list to apply it to the files.\n\
-- format: formats the file at path as its language says, or only lines line to end_line.\n\
-- rename_file: moves the file at path to new_path and updates the imports and module declarations that name it.\n\
-- status: which language servers run for which languages and how each stands. reload: restarts the server named server, or the one of path's language, or all of them; use it when a server is stuck or answers for stale code.\n\
-rename, applying a code action, format and rename_file write files: the user is asked to approve them, and dry_run: true shows the changes without writing.\n\
-Results are compact: file:line:column with the line quoted. Prefer this over grep to find the real uses of a symbol, and over editing each file by hand to rename one or fix what the server can fix. When no server handles the file type, the call says so; fall back to grep, ast_grep or ast_edit.";
+- definition, type_definition, implementation, references, hover: path and symbol, best with its line (or line and column instead of symbol). Without a line the symbol's first whole-word occurrence is used; Type::method points at its last part; a symbol a few lines off is still found, with a note.\n\
+- symbols: the outline of path, or with query a project-wide search by name (path then picks the language's server).\n\
+- diagnostics: errors and warnings of path (a folder: every file under it); without path, the whole project.\n\
+- rename: the symbol at path, line and symbol to new_name in every file that uses it, then formats the changed files and reports their diagnostics and new snapshot tags.\n\
+- code_actions: quick fixes and refactorings offered at path and line (or line to end_line); kind narrows them, e.g. quickfix; apply with a number from the list applies that one.\n\
+- format: path, or only lines line to end_line.\n\
+- rename_file: moves path to new_path and updates the imports and module declarations that name it.\n\
+- status: servers running and how each stands. reload: restarts server, the one of path's language, or all.\n\
+rename, applied code actions, format and rename_file write files and need approval; dry_run: true shows the changes without writing.\n\
+Results are file:line:column with the line quoted. When no server handles the file type the call says so.";
 
 /// Asks language servers about code, and renames symbols with them.
 pub struct Lsp {

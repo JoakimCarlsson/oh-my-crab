@@ -161,6 +161,7 @@ async fn drive(model: &Router, dir: &std::path::Path, hooks: &Scripted) -> Vec<M
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: Some(hooks),
             routing: None,

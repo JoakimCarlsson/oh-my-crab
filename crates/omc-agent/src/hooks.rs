@@ -97,6 +97,64 @@ impl CompactTrigger {
     }
 }
 
+/// The kinds of step by which a context is reduced.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReductionKind {
+    /// Old tool outputs were left out.
+    Prune,
+    /// Heavy tool outputs and fenced blocks were cut out of all but the recent messages.
+    Shake,
+    /// The older messages were summarized.
+    Compact,
+}
+
+impl ReductionKind {
+    /// The kind's name: `prune`, `shake` or `compact`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Prune => "prune",
+            Self::Shake => "shake",
+            Self::Compact => "compact",
+        }
+    }
+}
+
+/// What a reduction was expected to save and to cost when it was weighed, in token-reads: what reading one token of the cached context for one reply costs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Forecast {
+    /// The reads of cached context the reduction was expected to save before the context grew back to its size, in token-reads.
+    pub saving: u64,
+    /// What rewriting the cache by it, and the summary request when there is one, were expected to cost, in token-reads.
+    pub cost: u64,
+    /// How many tokens the context was taken to grow by with each reply.
+    pub growth: u64,
+}
+
+/// One step by which the context of a conversation was made smaller, and what it did. Sizes are the whole request as the provider counts it, system prompt and tools included.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Reduction {
+    /// What kind of step it was.
+    pub kind: ReductionKind,
+    /// What called for it: `grew` (the context passed the ceiling and the reduction was worth its cost), `limit` (it passed the window's limit, so the cost did not matter), `overflow` (the provider refused a request as too long), `cold` (the next request found the prompt cache empty, so the rewrite cost nothing extra) or `manual` (the reader asked).
+    pub cause: &'static str,
+    /// About how many tokens the context held before the step.
+    pub tokens_before: u64,
+    /// About how many tokens it holds after the step.
+    pub tokens_after: u64,
+    /// The size the context had to pass for a reduction to be looked at, when it is known.
+    pub trigger: Option<u64>,
+    /// How many tool outputs the step left out.
+    pub elided: usize,
+    /// How many fenced blocks it cut out of prompts and replies.
+    pub excised: usize,
+    /// How many replies the history held since the step before it that reduced the context, when there was one.
+    pub replies_since_previous: Option<usize>,
+    /// About how many tokens the summary a compaction made takes, with the file lists after it; nothing for any other step.
+    pub summary_tokens: Option<u64>,
+    /// What the reduction was expected to save and cost; nothing for one the reader asked for.
+    pub forecast: Option<Forecast>,
+}
+
 /// What the checks before a compaction came to.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Compacting {
@@ -151,6 +209,12 @@ pub trait Hooks: Send + Sync {
 
     /// Tells the checks the conversation was compacted, as `trigger` started it, into `summary`; by default nothing is told.
     async fn after_compact(&self, _trigger: CompactTrigger, _summary: &str) {}
+
+    /// Tells the checks a step reduced the context, as `reduction` says; by default nothing is told.
+    fn reduced(&self, _reduction: &Reduction) {}
+
+    /// Tells the checks the context was weighed for a reduction and left alone because the reduction was not worth its cost; by default nothing is told.
+    fn declined(&self) {}
 
     /// Why the agent should go on instead of ending its turn with `answer`, or nothing to let it end; `again` says the turn already went on because of such a check since the model last called a tool.
     async fn stop(&self, answer: &str, again: bool) -> Option<String>;
@@ -373,6 +437,20 @@ impl Hooks for Chained {
     async fn after_compact(&self, trigger: CompactTrigger, summary: &str) {
         for link in &self.links {
             link.after_compact(trigger, summary).await;
+        }
+    }
+
+    /// Tells every set of the step.
+    fn reduced(&self, reduction: &Reduction) {
+        for link in &self.links {
+            link.reduced(reduction);
+        }
+    }
+
+    /// Tells every set the context was weighed and left alone.
+    fn declined(&self) {
+        for link in &self.links {
+            link.declined();
         }
     }
 

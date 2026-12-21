@@ -266,6 +266,27 @@ impl Priced {
         }
     }
 
+    /// Says whose conversation the request being traced belongs to: the subagent's id and kind for a request made for one, as the spans of a subagent's tool calls do, and, for a warm request, which conversation it keeps warm (`main`, `plan` or the subagent's id), why it is sent (`turn` while a turn runs, `idle` while the conversation waits for the reader) and which of the warm requests since that conversation's last real request it is.
+    fn mark_whose(attributes: &mut serde_json::Map<String, serde_json::Value>) {
+        let pinging = crate::warmer::pinging();
+        let subagent = pinging
+            .as_ref()
+            .and_then(|pinging| pinging.whose.subagent().cloned())
+            .or_else(omc_agent::acting_subagent);
+        if let Some(subagent) = subagent {
+            attributes.insert("crab.subagent.id".into(), subagent.id.into());
+            attributes.insert("crab.subagent.kind".into(), subagent.kind.into());
+        }
+        if let Some(pinging) = pinging {
+            attributes.insert(
+                "crab.warm.conversation".into(),
+                pinging.whose.label().into(),
+            );
+            attributes.insert("crab.warm.reason".into(), pinging.reason.into());
+            attributes.insert("crab.warm.ping".into(), pinging.ping.into());
+        }
+    }
+
     /// Writes one request, sent at `start` for `purpose`, to the conversation's trace as a `chat`
     /// span: its model and provider, the tokens and cost it was billed, how it ended, what the
     /// model wrote, thought and asked to run in `reply`, or the error it failed with.
@@ -283,6 +304,7 @@ impl Priced {
         attributes.insert("gen_ai.provider.name".into(), self.provider.def().id.into());
         attributes.insert("gen_ai.request.model".into(), self.id.clone().into());
         attributes.insert("crab.request.purpose".into(), purpose.into());
+        Self::mark_whose(&mut attributes);
         if let Some(tokens) = tokens {
             attributes.insert("gen_ai.usage.input_tokens".into(), tokens.input.into());
             attributes.insert("gen_ai.usage.output_tokens".into(), tokens.output.into());
@@ -395,6 +417,23 @@ impl ChatModel for Priced {
         self.charge(tokens, false);
         Ok(tokens)
     }
+
+    /// What the model charges, when that is known, and how long its cache entries live: the catalogue's prices for the model, else what the wrapped model says.
+    fn pricing(&self) -> Option<(Pricing, Retention)> {
+        self.pricing
+            .map(|pricing| (pricing, self.retention))
+            .or_else(|| self.inner.pricing())
+    }
+
+    /// Tells the wrapped model that the history was reduced.
+    fn reduced(&self) {
+        self.inner.reduced();
+    }
+
+    /// Whether the wrapped model's prompt cache is cold.
+    fn cache_cold(&self) -> bool {
+        self.inner.cache_cold()
+    }
 }
 
 /// Tests for adding up what a conversation cost.
@@ -422,6 +461,51 @@ mod tests {
             retention: Retention::Short,
             main,
         }
+    }
+
+    /// A request names no subagent and no warming outside both; a warm request names the conversation it keeps warm, why and which one it is, and the subagent's id and kind when it is a subagent's.
+    #[tokio::test]
+    async fn requests_say_whose_they_are() {
+        use crate::warmer::{PINGING, Pinging, REASON_IDLE, REASON_TURN, Whose};
+        let attributes = |pinging: Option<Pinging>| async move {
+            let mut attributes = serde_json::Map::new();
+            match pinging {
+                Some(pinging) => {
+                    PINGING
+                        .scope(pinging, async {
+                            Priced::mark_whose(&mut attributes);
+                        })
+                        .await;
+                }
+                None => Priced::mark_whose(&mut attributes),
+            }
+            attributes
+        };
+        assert!(attributes(None).await.is_empty());
+        let main = attributes(Some(Pinging {
+            whose: Whose::Main,
+            reason: REASON_IDLE,
+            ping: 2,
+        }))
+        .await;
+        assert_eq!(main["crab.warm.conversation"], "main");
+        assert_eq!(main["crab.warm.reason"], "idle");
+        assert_eq!(main["crab.warm.ping"], 2);
+        assert!(!main.contains_key("crab.subagent.id"));
+        let sub = attributes(Some(Pinging {
+            whose: Whose::Subagent(omc_agent::Subagent {
+                id: "3.1".into(),
+                kind: "scout".into(),
+                model: "m".into(),
+            }),
+            reason: REASON_TURN,
+            ping: 1,
+        }))
+        .await;
+        assert_eq!(sub["crab.warm.conversation"], "3.1");
+        assert_eq!(sub["crab.subagent.id"], "3.1");
+        assert_eq!(sub["crab.subagent.kind"], "scout");
+        assert_eq!(sub["crab.warm.reason"], "turn");
     }
 
     /// Requests add up for each model in the order the models were first asked, and a model without prices is counted in tokens only.

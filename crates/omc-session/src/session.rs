@@ -25,9 +25,9 @@ use crate::lifecycle::IDLE_AFTER;
 use crate::permissions::{self, FileKeeper, PermissionsFile};
 use crate::prompt::compose;
 use crate::settings::{
-    BACKGROUND_WAKE, CACHE, CHECKPOINTS, EFFORT, FUSION, MEMORY, MODE, MODEL, Mode, OFF, ON,
-    PLAN_AUTOSAVE, PLAN_MODEL, REVIEW, SNAPSHOTS, SUBAGENT_BUDGET, WARMING, parse_budget,
-    parse_retention,
+    BACKGROUND_WAKE, CACHE, CHECKPOINTS, CONTEXT_CEILING, EFFORT, FUSION, MEMORY, MODE, MODEL,
+    Mode, OFF, ON, PLAN_AUTOSAVE, PLAN_MODEL, REVIEW, SNAPSHOTS, SUBAGENT_BUDGET, WARMING,
+    parse_budget, parse_retention, pinned_refusal,
 };
 use crate::shared::Shared;
 use crate::snapshots::{End, Snapshots};
@@ -662,6 +662,8 @@ impl Session {
         self.shared
             .languages
             .set(self.languages_for(&directory, languages, trusted));
+        self.shared
+            .set_language_servers(self.has_language_servers(&directory, languages));
         self.shared.announce();
         self.shared.save_fact("commands", &commands_value);
         self.shared
@@ -685,6 +687,11 @@ impl Session {
             .as_ref()
             .and_then(|journal| journal.fact(crate::spend::SPENT_FACT));
         let spent = self.shared.ledger.restore(spent);
+        self.shared.warmer.restore(
+            self.journal
+                .as_ref()
+                .and_then(|journal| journal.fact(crate::warmer::SPENT_FACT)),
+        );
         if self.journal.is_some() {
             if let Some(title) = self.shared.title() {
                 self.say(Event::Titled(title));
@@ -839,6 +846,17 @@ impl Session {
         self.shared.say(Event::Trust(request));
     }
 
+    /// Whether the conversation in `directory` has a language server to ask about code: the program running it gave it one, the client answers questions about code when it `client_offers` its services, or, when it does not, a server of the harness's own is installed for a language the project is written in.
+    fn has_language_servers(&self, directory: &Path, client_offers: bool) -> bool {
+        if self.shared.given_languages.is_some() {
+            return true;
+        }
+        if client_offers {
+            return self.shared.client_languages.navigates();
+        }
+        crate::languages::project_has_server(directory)
+    }
+
     /// The language services for a conversation in `directory`: the ones the program running it gave it, the client's when `client_offers` them, or the harness's own servers, started early when the agent is `trusted` with everything.
     fn languages_for(
         &self,
@@ -940,6 +958,7 @@ impl Session {
             return self.say(waiting);
         }
         let mark = turn.map(|id| omc_agent::Mark { id, text, files });
+        self.shared.warmer.reader_spoke();
         self.start(Job::Prompt(told, images), mark);
     }
 
@@ -1420,6 +1439,7 @@ impl Session {
             files: names,
         });
         let (told, images) = compose(&prompt, files, self.shared.plays_audio());
+        self.shared.warmer.reader_spoke();
         self.start(Job::Prompt(told, images), mark);
         if self.running.is_none() {
             self.pause_goal("the turn toward it could not start");
@@ -1506,6 +1526,7 @@ impl Session {
     ///
     /// The history is let go here rather than when the conversation's shared state is dropped, since something the conversation started may still hold that state; the history's lock must not outlive the conversation, or opening it again in this process finds it open elsewhere.
     async fn end(&mut self, reason: &str) {
+        self.shared.close();
         self.calm();
         self.shared.debuggers.close().await;
         self.stop();
@@ -1577,6 +1598,9 @@ impl Session {
     ///
     /// A switch to another model is put to the `PreModelSwitch` hooks first, which may keep it from happening, and the client is told why with [`Event::Failed`]; once the model changed, the `PostModelSwitch` hooks start, and their context is told to the model with the next prompt.
     async fn set(&mut self, setting: &str, value: &str) {
+        if let Some(reason) = pinned_refusal(setting, omc_agent::ceiling_pinned()) {
+            return self.say(Event::Failed(reason));
+        }
         let resolved;
         let mut effort = None;
         let value = if setting == MODEL && self.open.is_some() {
@@ -1649,6 +1673,10 @@ impl Session {
             },
             SUBAGENT_BUDGET => parse_budget(value).is_some_and(|budget| {
                 self.shared.roster.set_budget(budget);
+                true
+            }),
+            CONTEXT_CEILING => omc_agent::parse_ceiling(value).is_some_and(|ceiling| {
+                self.shared.set_ceiling(ceiling);
                 true
             }),
             FUSION => crate::fusion::Level::parse(value).is_some_and(|level| {
@@ -1898,11 +1926,15 @@ const RESERVED_NAMES: [&str; 22] = [
 /// How long the output a conversation saved is kept after it was last written to.
 const SAVED_OUTPUT_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// Where the tools of the conversation `id`, or of a conversation that is not saved when there is none, save output too long to show, after clearing away the output of conversations nobody wrote to for [`SAVED_OUTPUT_AGE`].
+/// Where the tools of the conversation `id`, or of a conversation that is not saved when there is none, save output too long to show, after clearing away the output of conversations nobody wrote to for [`SAVED_OUTPUT_AGE`]; the folder of a conversation being opened is marked as written to now, so that what an earlier run saved stays for as long as the conversation is in use.
 fn spill_for(id: Option<&str>) -> Spill {
     Spill::prune(SAVED_OUTPUT_AGE, id);
     match id {
-        Some(id) => Spill::for_conversation(id),
+        Some(id) => {
+            let spill = Spill::for_conversation(id);
+            spill.touch();
+            spill
+        }
         None => Spill::default(),
     }
 }

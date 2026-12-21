@@ -10,7 +10,7 @@ use ast_grep_language::SupportLang;
 
 use super::super::ast::detect;
 use super::super::snapshot::outline_tag;
-use super::lines::{MAX_BYTES, MAX_LINES, clip};
+use super::lines::{CONTINUES, MAX_BYTES, MAX_LINES, clip};
 use super::selector;
 
 /// The fewest lines a file must have to be outlined; shorter files are read whole.
@@ -363,9 +363,7 @@ fn render(text: &str, folds: &[Fold], label: &str) -> String {
     let mut line_number = 1usize;
     while line_number <= lines.len() {
         if shown >= MAX_LINES || out.len() - start >= MAX_BYTES {
-            out.push_str(&format!(
-                "[more lines remain; continue with {label}:{line_number}]\n"
-            ));
+            out.push_str(&format!("{CONTINUES}{label}:{line_number}]\n"));
             break;
         }
         if let Some(fold) = folds.next_if(|fold| fold.first == line_number) {

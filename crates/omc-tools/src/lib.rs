@@ -24,7 +24,10 @@ mod testutil;
 
 pub use checkpoint::Checkpoint;
 pub use client::{CLIENT_WAIT, FileService, TerminalService};
-pub use deferral::{DEFAULT_DEFERRED, DEFERRED_VARIABLE, Deferral};
+pub use deferral::{
+    DEFAULT_DEFERRED, DEFERRED_VARIABLE, Deferral, MCP_PREFIX, MCP_SPEC_BUDGET, schema_bytes,
+    server_of, spec_tokens,
+};
 pub use error::ToolError;
 pub use host::{Host, PlanVerdict};
 pub use jobs::{
@@ -41,7 +44,7 @@ pub use notebook::{NOTEBOOK_LIMIT, Notebook};
 pub use program::find_program;
 pub use registry::Registry;
 pub use sandbox::Sandbox;
-pub use spill::Spill;
+pub use spill::{Spill, read_hint};
 pub use tool::{
     Caller, Concurrency, FileChange, Image, NoCaller, Subject, Tool, ToolOutput, marked_lines,
     parse_args, sanitize,
@@ -49,7 +52,8 @@ pub use tool::{
 pub use tools::{
     AUDIO_FORMATS, Ask, AstEdit, AstGrep, Audio, AudioFormat, Bash, CheckpointTool, ContextNotes,
     DependencyAudit, Edit, Eval, ExitPlanMode, GitHub, Glob, Grep, LOAD_TOOLS, LoadTools, Lsp,
-    MAX_AUDIO_BYTES, MemoryEdit, MemorySearch, NewContext, Read, Remember, Rewind, SetTitle, Show,
-    Skill, Todo, Wait, WebSearch, Write, attached_audio, attached_image, audio_media_type,
-    encoded_image, one_line_summary, snapshot_tag,
+    MAX_AUDIO_BYTES, MemoryEdit, MemorySearch, NewContext, READ_CONTINUES, READ_LINE_CUT,
+    READ_PAGE_CUT, Read, Remember, Rewind, SetTitle, Show, Skill, Todo, Wait, WebSearch, Write,
+    attached_audio, attached_image, audio_media_type, encoded_image, one_line_summary,
+    snapshot_tag, spec_text,
 };

@@ -17,14 +17,16 @@ use omc_providers::{ChatModel, Effort, Message};
 use omc_tools::dependencies::{Graph, Node, dependents, downstream, resolve};
 use omc_tools::schema::check_schema;
 use omc_tools::{
-    Concurrency, JobKind, Jobs, Launch, Registry, Stop, Tool, ToolError, ToolOutput, parse_args,
+    Concurrency, Deferral, JobKind, Jobs, Launch, Registry, Spill, Stop, Tool, ToolError,
+    ToolOutput, parse_args,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::meter::{self, Meter, Tally};
 use crate::nesting::{Nesting, Seat};
-use crate::picker::Models;
+use crate::picker::{Models, Subagent, Watch};
+use crate::report_cap::{BATCH_BYTES, cap_report, cap_within, item_budget};
 use crate::roster::{Enrolment, Fate, SubagentNotice, SubagentState};
 use crate::submit::{SUBMIT_RESULT, Slot, SubmitResult};
 use crate::worktree::{self, Handback, Isolation, Lease, Merge};
@@ -82,6 +84,9 @@ pub type PromptBuilder =
 
 /// Where the events of a run go.
 pub type EventSink = dyn Fn(AgentEvent) + Send + Sync;
+
+/// The model a subagent asks: the model, what it is called, how hard it thinks and the size of its context window in tokens when that is known.
+type Chosen = (Arc<dyn ChatModel>, String, Option<Effort>, Option<u64>);
 
 /// What the `task` tool needs to run subagents.
 pub struct TaskSettings {
@@ -447,6 +452,12 @@ fn kept_note(handle: &str) -> String {
 pub(crate) struct Run {
     /// The model it asks.
     model: Arc<dyn ChatModel>,
+    /// The size of its model's context window in tokens, when it is known.
+    window: Option<u64>,
+    /// The most tokens its context may reach before it is reduced, whatever the window; none for no ceiling.
+    ceiling: Option<u64>,
+    /// What wraps its model for each conversation it holds, when something does.
+    watch: Option<Arc<dyn Watch>>,
     /// The tools it has.
     registry: Registry,
     /// What is allowed without asking.
@@ -649,10 +660,31 @@ impl Run {
 
     /// Runs the subagent to the end of a turn, going on from its conversation so far, and returns what it said last, or the result it handed back when it was asked for one; one that ends without handing back a result is reminded up to [`SUBMIT_REMINDERS`] times.
     ///
+    /// The turn is run as the subagent's conversation, which [`crate::acting_subagent`] names to what is recorded of its requests, with its model wrapped by the conversation's [`crate::Watch`] when there is one; the wrapper is dropped when the turn ends, however it ends.
+    ///
     /// # Errors
     ///
     /// Returns [`ToolError::Failed`] when a model request fails, or when a subagent asked for a result ends twice without one that matches the schema.
     async fn go(&mut self) -> Result<String, ToolError> {
+        let who = Subagent {
+            id: self.id.clone(),
+            kind: self.lane.kind.clone(),
+            model: self.lane.model.clone(),
+        };
+        let watched = self
+            .watch
+            .as_ref()
+            .map(|watch| watch.watch(self.model.clone(), &who));
+        let model = watched.unwrap_or_else(|| self.model.clone());
+        meter::acting(who, self.converse(model.as_ref())).await
+    }
+
+    /// Runs the turn of [`Run::go`] asking `model`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Run::go`].
+    async fn converse(&mut self, model: &dyn ChatModel) -> Result<String, ToolError> {
         let kind = self.lane.kind.clone();
         let (events, lane) = (self.events.clone(), self.lane.clone());
         let report = move |event: AgentEvent| {
@@ -680,14 +712,15 @@ impl Run {
         let steering =
             (steer.budget.is_some() || steer.mailbox.is_some()).then_some(&steer as &dyn Steering);
         let context = Context {
-            model: self.model.as_ref(),
+            model,
             registry: &self.registry,
             approvals: &self.approvals,
             system: &self.system,
             effort: self.effort,
             refresh: None,
             notebook: None,
-            window: None,
+            window: self.window,
+            ceiling: self.ceiling,
             checkpoint: None,
             hooks: self.hooks.as_deref(),
             routing: None,
@@ -774,6 +807,7 @@ impl Run {
     pub(crate) async fn answer(&mut self, throttle: &crate::Throttle) -> Result<String, ToolError> {
         self.seat.fill(throttle.take().await);
         let outcome = self.go().await;
+        let outcome = outcome.map(|text| cap_report(self.registry.spill(), text));
         self.seat.vacate();
         self.resumed = true;
         outcome
@@ -996,12 +1030,20 @@ async fn skip(
     .await
 }
 
-/// Adds to the assignment of `run` the results of the subagents it depends on, at the positions `needs` of `outcomes`.
+/// Adds to the assignment of `run` the results of the subagents it depends on, at the positions `needs` of `outcomes`: each whole when it is at most [`BATCH_BYTES`] bytes, since `run` starts with an empty context, and otherwise cut as a single report is, with the file that holds the whole of it named.
 fn brief(run: &mut Run, needs: &[usize], outcomes: &[Option<(Lane, Result<String, ToolError>)>]) {
+    let spill = run.registry.spill();
     let parts: Vec<String> = needs
         .iter()
         .filter_map(|&position| match outcomes.get(position)? {
-            Some((lane, Ok(text))) => Some(format!("## {}\n{text}", lane.label)),
+            Some((lane, Ok(text))) if text.len() <= BATCH_BYTES => {
+                Some(format!("## {}\n{text}", lane.label))
+            }
+            Some((lane, Ok(text))) => Some(format!(
+                "## {}\n{}",
+                lane.label,
+                cap_report(spill, text.clone())
+            )),
             _ => None,
         })
         .collect();
@@ -1139,14 +1181,20 @@ impl Task {
     }
 
     /// The tools `agent` gets: those of the registry the tool was given, less what is withheld, and only those the definition lists when it lists any, each replaced by its read-only copy when the agent is read-only, which gives it `bash` in its read-only mode and leaves out what has no such copy; a tool that depends on what else the agent has, such as `script`, is fitted to them.
+    ///
+    /// The tools of tool servers are left off its tool list however light they are, since each subagent starts with a copy of the whole prefix: the agent gets them through `load_tools` when it has that tool. Every tool the definition names is on its tool list, loaded, hidden by default or not, and `load_tools` comes only with what is still hidden among the tools it has.
     pub(crate) fn tools_for(&self, agent: &AgentDefinition) -> Registry {
-        let listed = self.settings.registry.filtered(|tool| {
+        let mut listed = self.settings.registry.filtered(|tool| {
             !WITHHELD.contains(&tool.name())
                 && agent
                     .tools
                     .as_ref()
                     .is_none_or(|listed| listed.iter().any(|name| name == tool.name()))
         });
+        listed.defer(&Deferral::parse(Some("mcp__*")));
+        for name in agent.tools.iter().flatten() {
+            listed.offer_named(name);
+        }
         if agent.read_only() {
             listed.confined().fitted()
         } else {
@@ -1188,7 +1236,7 @@ impl Task {
             })
     }
 
-    /// The model a subagent of the kind `agent` asks, what it is called and how hard it thinks: the one `wanted` by the call names, else the one its definition names; `inherit` named by the call or the definition picks the one of the agent starting it, as does naming none where no other model can be picked.
+    /// The model a subagent of the kind `agent` asks, what it is called, how hard it thinks and how large its context window is when that is known: the one `wanted` by the call names, else the one its definition names; `inherit` named by the call or the definition picks the one of the agent starting it, as does naming none where no other model can be picked.
     ///
     /// # Errors
     ///
@@ -1197,7 +1245,7 @@ impl Task {
         &self,
         agent: &AgentDefinition,
         wanted: Option<&str>,
-    ) -> Result<(Arc<dyn ChatModel>, String, Option<Effort>), ToolError> {
+    ) -> Result<Chosen, ToolError> {
         let named = wanted
             .map(|name| (name, "the call"))
             .or_else(|| agent.model.as_deref().map(|name| (name, "its definition")))
@@ -1208,6 +1256,7 @@ impl Task {
                 self.settings.model.clone(),
                 self.settings.models.current.clone(),
                 self.settings.effort,
+                self.settings.models.window,
             )
         };
         let (name, by) = match named {
@@ -1228,7 +1277,7 @@ impl Task {
                 agent.name
             ))
         })?;
-        Ok((picked.model, picked.name, picked.effort))
+        Ok((picked.model, picked.name, picked.effort, picked.window))
     }
 
     /// The subagent for `item`, reporting under the call `call` at `place` in its list when it is one of several.
@@ -1251,7 +1300,8 @@ impl Task {
                 ToolError::InvalidArguments(format!("output_schema: {reason}"))
             })?;
         }
-        let (model, model_name, effort) = self.model_for(agent, item.model.as_deref()).await?;
+        let (model, model_name, effort, window) =
+            self.model_for(agent, item.model.as_deref()).await?;
         let mut registry = self.tools_for(agent);
         let structured = schema.map(|schema| {
             let slot = Slot::default();
@@ -1266,6 +1316,9 @@ impl Task {
             .map(|hooks| hooks.for_subagent(&id, &agent.name));
         Ok(Run {
             model,
+            window,
+            ceiling: self.settings.models.ceiling,
+            watch: self.settings.models.watch.clone(),
             registry,
             approvals: self.settings.approvals.clone(),
             events: self.settings.events.clone(),
@@ -1359,7 +1412,7 @@ impl Task {
             };
             run.registry.register(Task::new(TaskSettings {
                 model: run.model.clone(),
-                models: self.settings.models.named(&run.lane.model),
+                models: self.settings.models.named(&run.lane.model, run.window),
                 registry: Arc::new(pool),
                 approvals: self.settings.approvals.clone(),
                 events: filed,
@@ -1562,10 +1615,14 @@ impl Task {
         let nesting = self.settings.nesting.clone();
         let isolation = self.settings.isolation.clone();
         let launch = Launch::new(label, call, JobKind::Subagent).stopped_by(stop);
+        let spill = self.settings.registry.spill().clone();
         let handle = self.settings.jobs.spawn_with(launch, async move {
-            combine(run_ordered(runs, graph, events, nesting, isolation).await)
-                .map(|output| output.text)
-                .map_err(|error| error.to_string())
+            combine(
+                &spill,
+                run_ordered(runs, graph, events, nesting, isolation).await,
+            )
+            .map(|output| output.text)
+            .map_err(|error| error.to_string())
         });
         ToolOutput::new(format!(
             "Started {count} subagents in the background as {handle}; each starts once the items it depends on completed. Call `wait` once to get their combined result when all have ended."
@@ -1590,11 +1647,13 @@ impl Task {
                 let nesting = self.settings.nesting.clone();
                 let launch = Launch::new(lane.label.clone(), call.clone(), JobKind::Subagent)
                     .stopped_by(self.stopper(vec![run.id.clone()]));
+                let spill = self.settings.registry.spill().clone();
                 let handle = self.settings.jobs.spawn_with(launch, async move {
                     let ended = finish(run, events.clone(), nesting).await;
                     conclude(ended, isolation.as_deref(), events.as_ref())
                         .await
                         .1
+                        .map(|text| cap_report(&spill, text))
                         .map_err(|error| error.to_string())
                 });
                 (handle, lane)
@@ -1625,7 +1684,7 @@ fn models_note(models: &Models) -> String {
     if models.picker.is_none() {
         return "Every subagent asks your model; leave out `model`.".to_owned();
     }
-    let mut note = "Every call MUST name the `model` of its subagents, unless the kind names one (shown as `model:` below): an alias such as `haiku`, `sonnet` or `opus`, an `@slot` such as `@fast` or `@routine`, an exact model id, `provider/model` for another signed-in provider, or `inherit` for yours. Pick the cheapest model that can do the job: a fast, cheap one (`haiku`, `@fast`) for searching, reading, summarising and mechanical edits; a mid one (`sonnet`, `@routine`) for ordinary coding; your own (`inherit`) only for the hardest reasoning. A model that cannot be used fails the call with the reason.".to_owned();
+    let mut note = "Every call MUST name the `model` of its subagents, unless the kind names one (shown as `model:` below): an alias (`haiku`, `sonnet`, `opus`), an `@slot` (`@fast`, `@routine`), a model id, `provider/model`, or `inherit` for yours. Pick the cheapest that can do the job: fast (`haiku`, `@fast`) for searching, reading, summarising and mechanical edits; mid (`sonnet`, `@routine`) for ordinary coding; yours only for the hardest reasoning. A model that cannot be used fails the call with the reason.".to_owned();
     if !models.choices.is_empty() {
         note.push_str("\nModels:\n");
         let listed: Vec<String> = models
@@ -1683,19 +1742,23 @@ fn last_reply(history: &[Message]) -> String {
         .unwrap_or_default()
 }
 
-/// The combined result of several subagents, from each one's lane and outcome: every outcome under a heading, failing as a whole only when all of them failed.
-fn combine(outcomes: Vec<(Lane, Result<String, ToolError>)>) -> Result<ToolOutput, ToolError> {
+/// The combined result of several subagents, from each one's lane and outcome: every outcome under a heading, failing as a whole only when all of them failed. The outcomes share one budget: each is cut to its share (see [`item_budget`]) and the whole of it saved in `spill`.
+fn combine(
+    spill: &Spill,
+    outcomes: Vec<(Lane, Result<String, ToolError>)>,
+) -> Result<ToolOutput, ToolError> {
     let total = outcomes.len();
     let completed = outcomes
         .iter()
         .filter(|(_, outcome)| outcome.is_ok())
         .count();
+    let budget = item_budget(total);
     let parts: Vec<String> = outcomes
         .into_iter()
         .map(|(lane, outcome)| {
             let ok = outcome.is_ok();
             let text = outcome.unwrap_or_else(|error| error.to_string());
-            format!("{}\n{text}", lane.heading(ok))
+            format!("{}\n{}", lane.heading(ok), cap_within(spill, text, budget))
         })
         .collect();
     let report = format!(
@@ -1877,15 +1940,16 @@ impl Tool for Task {
                     settings.isolation.clone(),
                 ))
                 .await;
-            return combine(outcomes);
+            return combine(self.settings.registry.spill(), outcomes);
         }
         let mut outcomes = self.run_together(runs).await;
         if several {
-            return combine(outcomes);
+            return combine(self.settings.registry.spill(), outcomes);
         }
+        let spill = self.settings.registry.spill();
         outcomes.pop().map_or_else(
             || Err(ToolError::Failed("nothing to run".to_owned())),
-            |(_, outcome)| outcome.map(ToolOutput::new),
+            |(_, outcome)| outcome.map(|text| ToolOutput::new(cap_report(spill, text))),
         )
     }
 }
@@ -1956,6 +2020,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2272,6 +2337,7 @@ mod tests {
                         refresh: None,
                         notebook: None,
                         window: None,
+                        ceiling: None,
                         checkpoint: None,
                         hooks: None,
                         routing: None,
@@ -2492,5 +2558,88 @@ mod tests {
         .unwrap_err();
         assert!(unknown.to_string().contains("ghost"));
         assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// A tool that stands in for one of a tool server.
+    struct Served(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for Served {
+        /// Returns the name it was made with.
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        /// Describes the tool.
+        fn description(&self) -> &str {
+            "Does a thing."
+        }
+
+        /// Takes nothing.
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        /// Answers with its name.
+        async fn call(&self, _: Value) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::new(self.0.to_owned()))
+        }
+    }
+
+    /// However light the tool-server tools are, a subagent has them off its tool list and loads them with `load_tools`, when its kind has that tool; a kind that lists tools gets exactly those on its list, loaded even when they are hidden by default, and a `load_tools` only when something it may use is still hidden.
+    #[test]
+    fn subagents_load_server_tools_instead_of_listing_them() {
+        let mut base = Registry::builtin(scratch("task-server-tools")).unwrap();
+        base.register(Served("mcp__s__a"));
+        base.register(Served("mcp__s__b"));
+        base.defer(&Deferral::parse(None));
+        assert!(base.is_deferred("ast_grep") && base.is_deferred("lsp"));
+        let task = Task::new(TaskSettings {
+            models: crate::Models::default(),
+            nesting: crate::Nesting::default(),
+            model: Router::new(|_| say("done")),
+            registry: Arc::new(base),
+            approvals: deny_all(),
+            events: Arc::new(|_| {}),
+            agents: builtin_agents(),
+            effort: None,
+            prompt: Arc::new(|_, _, _, _| String::new()),
+            hooks: None,
+            isolation: None,
+            jobs: Arc::new(Jobs::new(|_| {})),
+        });
+        let kinds = builtin_agents();
+        let of = |name: &str| kinds.iter().find(|kind| kind.name == name).unwrap().clone();
+        let general = task.tools_for(&of("task"));
+        assert!(general.is_deferred("mcp__s__a") && general.is_deferred("mcp__s__b"));
+        assert!(general.is_deferred("ast_grep") && general.is_deferred("lsp"));
+        assert!(general.get(omc_tools::LOAD_TOOLS).is_some());
+        assert!(
+            general
+                .offered()
+                .all(|tool| !tool.name().starts_with("mcp__"))
+        );
+        for kind in ["scout", "reviewer"] {
+            let tools = task.tools_for(&of(kind));
+            assert!(tools.get("mcp__s__a").is_none(), "{kind}");
+            assert!(tools.get(omc_tools::LOAD_TOOLS).is_none(), "{kind}");
+        }
+        let scout = task.tools_for(&of("scout"));
+        assert!(scout.get("ast_grep").is_some() && !scout.is_deferred("ast_grep"));
+        let mut naming = of("task");
+        naming.tools = Some(vec!["read".into(), "mcp__s__a".into(), "lsp".into()]);
+        let tools = task.tools_for(&naming);
+        assert!(tools.get("mcp__s__a").is_some() && !tools.is_deferred("mcp__s__a"));
+        assert!(tools.get("lsp").is_some() && !tools.is_deferred("lsp"));
+        assert!(tools.get("mcp__s__b").is_none());
+        assert!(tools.get(omc_tools::LOAD_TOOLS).is_none());
+    }
+
+    /// The `task` description keeps what the system prompt does not say: what a subagent costs and that read-only agents gain nothing from isolation.
+    #[test]
+    fn the_task_description_keeps_the_cost_and_isolation_notes() {
+        let text = include_str!("prompts/task.md");
+        assert!(text.contains("Each subagent costs a full context of its own"));
+        assert!(text.contains("read-only agents gain nothing from it"));
     }
 }

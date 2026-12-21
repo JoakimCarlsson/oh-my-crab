@@ -21,15 +21,19 @@ use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 use tracing::Instrument;
 
 use crate::cache::ResultCache;
+use crate::ceiling;
 use crate::compaction;
 use crate::fallback::{Asked, Routing};
-use crate::hooks::{CompactTrigger, Compacting, Gate, Hooks, Permit, StopBound, with_note};
+use crate::gate;
+use crate::hooks::{
+    CompactTrigger, Compacting, Forecast, Gate, Hooks, Permit, Reduction, ReductionKind, StopBound,
+    with_note,
+};
+use crate::lookup_streak::LookupStreak;
 use crate::loop_guard::LoopGuard;
 use crate::open_calls::OpenCalls;
-use crate::pruning;
 use crate::recall::{self, RECALL};
 use crate::recovery::{self, MAX_CUT_CALLS, MAX_RECOVERIES, Retry};
-use crate::shake;
 use crate::steering::{self, Steering};
 use crate::todos::TodoTracker;
 use crate::{ApprovalRequest, Approvals, Scribe, Standing};
@@ -163,8 +167,10 @@ pub struct Context<'a> {
     pub notebook: Option<&'a Notebook>,
     /// The checkpoint whose rewind requests are carried out when a batch of tool calls has finished, by replacing the history since the checkpoint with the report. It is forgotten when the turn ends.
     pub checkpoint: Option<&'a Checkpoint>,
-    /// The size of the model's context window in tokens, when it is known; the agent is reminded to save its notes when a request fills most of it, and the older part of the history is summarized before a request that would fill nearly all of it.
+    /// The size of the model's context window in tokens, when it is known; the context is reduced before a request that would fill nearly all of it.
     pub window: Option<u64>,
+    /// The most tokens the context may reach before it is reduced, whatever the window, when there is a ceiling; the context is reduced when it passes the lower of this and the window's threshold, and down to half of that. It is what keeps requests, which read the whole context each time, from growing without bound on a large window. Subagents get theirs from [`crate::Models`].
+    pub ceiling: Option<u64>,
     /// The checks the user set up around tool calls and the end of the turn, when there are any.
     pub hooks: Option<&'a dyn Hooks>,
     /// The other models the turn may ask: one for summaries, and backups when its own keeps failing.
@@ -203,14 +209,14 @@ const NARRATION_NOTICE: &str = "<harness-notice>\nYou wrote text beside your too
 /// Added to the results of a batch that only updated the todo list when the reply that made it also wrote text, which may have been the answer.
 const ANSWERED_NOTICE: &str = "<harness-notice>\nThe text you wrote beside this todo update is already shown to the user. If it was your final answer, end the turn now with an empty reply; do not write it again. If work is left, carry on with it.\n</harness-notice>";
 
-/// The share of the context window, in percent, at which the agent is reminded to save its notes.
+/// The share of the context's trigger, in percent, at which the agent is reminded to save its notes, when a reduction could not be made.
 const REMINDER_PERCENT: u64 = 80;
 
-/// Added to a batch of tool results when the context window is nearly full.
+/// Added to a batch of tool results when the context is nearing the size at which it is reduced and the reduction could not be made: no summary could be written, or there was nothing to leave out or summarize.
 const CONTEXT_REMINDER: &str = "
 
 <context-window-reminder>
-The current context window is nearing its rollover threshold. Before important details fall out of the live tail, use context_notes to save a concise durable notebook: current task state, decisions, changed files, evidence, blockers, and exact next steps. Keep the notebook a compact index with one line per item, no copied logs or file bodies, and replace stale entries instead of appending so it stays well under the 16 KiB cap. Do not call new_context until the notebook is current.
+The current context window is nearing its rollover threshold and the conversation could not be reduced automatically. Before important details fall out of the live tail, use context_notes to save a concise durable notebook: current task state, decisions, changed files, evidence, blockers, and exact next steps. Keep the notebook a compact index with one line per item, no copied logs or file bodies, and replace stale entries instead of appending so it stays well under the 16 KiB cap. Do not call new_context until the notebook is current.
 </context-window-reminder>";
 
 /// Replaces the history since a checkpoint with `report`: the history is cut back to `length` messages, which end with the results of the `checkpoint` call, and a user message holding the report follows.
@@ -582,6 +588,9 @@ async fn drive(
     let mut stripped = false;
     let mut overflowed = false;
     let mut compaction_failed = false;
+    let mut idle_at: Option<u64> = None;
+    let mut stuck = false;
+    let mut cold_looked: Option<usize> = None;
     let mut retries = 0;
     let mut recoveries = 0;
     let mut cut_calls = 0;
@@ -589,6 +598,7 @@ async fn drive(
     let mut notice: Option<Cow<'static, str>> = None;
     let mut cut: Option<Reply> = None;
     let mut guard = LoopGuard::default();
+    let mut lookups = LookupStreak::default();
     let cache = ResultCache::default();
     let mut todos = TodoTracker::new(history);
     let mut stops = StopBound::default();
@@ -599,21 +609,54 @@ async fn drive(
             .as_ref()
             .map_or(context.registry, |live| &*live.registry);
         let system = live.as_ref().map_or(context.system, |live| &*live.system);
-        if let Some(pruning) = pruning::stale(history) {
-            prune_history(history, pruning, system, events, scribe);
-        }
-        if !compaction_failed
-            && over_threshold(context, history, system)
-            && make_room(context, history, system, false, events, scribe)
-                .await
-                .is_err()
-        {
-            compaction_failed = true;
+        let mut specs = tool_specs(registry);
+        let prefix = compaction::Prefix {
+            system,
+            tools: spec_tokens(&specs),
+        };
+        if !compaction_failed {
+            let tokens = compaction::context_tokens(history, &prefix);
+            let mut reduced = false;
+            let cold = tokens >= gate::COLD_FLOOR
+                && cold_looked != Some(history.len())
+                && asked.model().cache_cold();
+            if cold {
+                let made = make_room(context, history, &prefix, Cause::Cold, events, scribe).await;
+                cold_looked = Some(history.len());
+                match made {
+                    Ok(Outcome::Reduced | Outcome::FellBack) => {
+                        idle_at = None;
+                        stuck = false;
+                        reduced = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => compaction_failed = true,
+                }
+            }
+            if !reduced && !compaction_failed && over_threshold(context, history, &prefix) {
+                let margin = ceiling::retry_margin(trigger_of(context));
+                if ceiling::worth_trying(idle_at, tokens, margin) {
+                    match make_room(context, history, &prefix, Cause::Grew, events, scribe).await {
+                        Ok(Outcome::Reduced) => {
+                            idle_at = None;
+                            stuck = false;
+                        }
+                        Ok(Outcome::FellBack) => {
+                            idle_at = Some(compaction::context_tokens(history, &prefix));
+                            stuck = false;
+                        }
+                        Ok(outcome) => {
+                            idle_at = Some(tokens);
+                            stuck = outcome == Outcome::Nothing;
+                        }
+                        Err(_) => compaction_failed = true,
+                    }
+                }
+            }
         }
         if cut.is_none() && !following_up {
             steering::inject(steering, history, scribe);
         }
-        let mut specs = tool_specs(registry);
         if recall::offered(history) && registry.get(RECALL).is_none() {
             specs.push(recall::spec());
         }
@@ -635,9 +678,9 @@ async fn drive(
             Ok(reply) => reply,
             Err(error) if !overflowed && error.is_context_overflow() => {
                 overflowed = true;
-                match make_room(context, history, system, true, events, scribe).await {
-                    Ok(true) => continue,
-                    Ok(false) => return Err(error.into()),
+                match make_room(context, history, &prefix, Cause::Overflow, events, scribe).await {
+                    Ok(Outcome::Reduced | Outcome::FellBack) => continue,
+                    Ok(_) => return Err(error.into()),
                     Err(reason) => {
                         return Err(AgentError::Compaction(format!(
                             "{reason}, after the provider refused the request as too long: {error}"
@@ -697,10 +740,13 @@ async fn drive(
             return Err(AgentError::Empty);
         }
         first = false;
-        let nearly_full = reply
-            .tokens
-            .zip(context.window)
-            .is_some_and(|(tokens, window)| tokens.context() >= window / 100 * REMINDER_PERCENT);
+        let nearly_full = (compaction_failed || stuck)
+            && reply
+                .tokens
+                .zip(trigger_of(context))
+                .is_some_and(|(tokens, trigger)| {
+                    tokens.context() >= trigger / 100 * REMINDER_PERCENT
+                });
         let calls = reply.tool_calls.clone();
         let said = reply.text.clone();
         let truncated = reply.stop == Stop::Length;
@@ -789,6 +835,9 @@ async fn drive(
                 eprintln!("history not saved: {error}");
             }
         }
+        if let Some(tip) = lookups.observe(&calls) {
+            append_notice(&mut results, tip);
+        }
         if let Some(redirect) = guard.observe(&calls, &results, &changed) {
             append_notice(&mut results, &redirect);
         }
@@ -861,11 +910,25 @@ pub async fn compact(
     let events: &(dyn Fn(AgentEvent) + Send + Sync) = &|event| open.see(event);
     let live = context.refresh.map(|refresh| refresh());
     let system = live.as_ref().map_or(context.system, |live| &*live.system);
+    let registry = live
+        .as_ref()
+        .map_or(context.registry, |live| &*live.registry);
+    let prefix = compaction::Prefix {
+        system,
+        tools: spec_tokens(&tool_specs(registry)),
+    };
     let result = match compact_history(
         context,
         history,
-        system,
+        &prefix,
         (CompactTrigger::Manual, focus),
+        Step {
+            hooks: context.hooks,
+            kind: ReductionKind::Compact,
+            cause: "manual",
+            limit: trigger_of(context),
+            forecast: None,
+        },
         events,
         scribe,
     )
@@ -888,70 +951,242 @@ pub async fn compact(
     result
 }
 
-/// Whether the window is known and the context of `history`, sent with the system prompt `system`, has grown past the compaction threshold.
-fn over_threshold(context: &Context<'_>, history: &[Message], system: &str) -> bool {
-    context.window.is_some_and(|window| {
-        compaction::context_tokens(history, system) > compaction::threshold(window)
-    })
+/// The size the context of a turn with `context` may reach before it is looked at for a reduction: the window's threshold or the ceiling, whichever is lower; nothing when neither the window nor a ceiling is known.
+fn trigger_of(context: &Context<'_>) -> Option<u64> {
+    ceiling::trigger(context.window, context.ceiling)
 }
 
-/// Makes room in the context of `history`, sent with the system prompt `system`: leaves old tool outputs out first; then, when that is not enough to bring the context under the compaction threshold, shakes the heavy outputs and fenced blocks out of all but the recent messages; and summarizes the older part of the history when that is still not enough, or always when `overflowed`, since the provider has refused a request as too long and the estimate cannot be trusted.
+/// Whether the request of `history`, sent with `prefix`, has grown past the size at which it is looked at for a reduction.
+fn over_threshold(
+    context: &Context<'_>,
+    history: &[Message],
+    prefix: &compaction::Prefix<'_>,
+) -> bool {
+    trigger_of(context).is_some_and(|trigger| compaction::context_tokens(history, prefix) > trigger)
+}
+
+/// A writer that only counts the bytes written to it.
+struct Counting(usize);
+
+impl std::io::Write for Counting {
+    /// Counts `buffer` and says it was all written.
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0 += buffer.len();
+        Ok(buffer.len())
+    }
+
+    /// Does nothing, since nothing is kept.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// About how many tokens the tool specs `specs` take in a request, counted as [`compaction::estimate`] counts text.
+pub(crate) fn spec_tokens(specs: &[ToolSpec]) -> u64 {
+    let bytes: usize = specs
+        .iter()
+        .map(|spec| {
+            let mut schema = Counting(0);
+            let _ = serde_json::to_writer(&mut schema, &spec.schema);
+            spec.name.len() + spec.description.len() + schema.0
+        })
+        .sum();
+    (bytes as u64).div_ceil(4)
+}
+
+/// What called for a reduction to be weighed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Cause {
+    /// The context grew past the ceiling or the window's limit.
+    Grew,
+    /// The next request finds the prompt cache empty and the context is large enough for a reduction to be worth making first, since the whole context is written again whatever is done.
+    Cold,
+    /// The provider refused a request as too long, so the estimate of the context cannot be trusted.
+    Overflow,
+}
+
+/// What came of weighing a reduction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Outcome {
+    /// The context was made smaller.
+    Reduced,
+    /// A summary could not be made, and the leaving out planned beside it was made instead.
+    FellBack,
+    /// The reduction was not worth its cost, and was left.
+    Declined,
+    /// There was nothing to leave out or summarize, or a summary could not be made and nothing else could be done.
+    Nothing,
+}
+
+/// The model that writes the summaries of a turn with `context`: the one its routing names, else the turn's own.
+fn summarizer_of<'a>(context: &'a Context<'_>) -> &'a dyn ChatModel {
+    context
+        .routing
+        .and_then(|routing| routing.summarizer.as_ref())
+        .map_or(context.model, |picked| picked.model.as_ref())
+}
+
+/// Weighs the reduction of the context of `history`, sent with `prefix`, and makes it when it pays: see [`gate`] for how it is planned and weighed, all on the scale of the whole request as the provider counts it. A reduction is deep or it does not happen: the leaving out of old outputs and of reads that are out of date, with a shake when that is needed, when that alone brings the request to half of what it is and to no more than the size at which the context is looked at, and otherwise a summary in the same pass, so that the cache is rewritten once. It is made when the saving is at least [`gate::WORTH_FACTOR`] times the cost, and whatever it costs when the request is past the window's limit or the provider refused it as too long; a model whose window leaves no room between the size at which the context is looked at and the limit is therefore always reduced unweighed.
 ///
-/// Returns whether anything was left out or summarized.
+/// For [`Cause::Cold`] the rewrite costs nothing, since the next request writes the whole context again anyway. A cold leaving out is made from [`gate::COLD_FLOOR`] tokens when it takes out at least half; a cold summary needs [`gate::cold_compactible`] besides: a large context, a large shrink and a turn that is not in the middle of its tool calls. Either is made when what it saves is at least [`gate::WORTH_FACTOR`] times what the summary costs. A cold look that leaves the context alone is counted as a declined weighing, once for a request.
+///
+/// A summary that cannot be made gives way to the leaving out that was planned beside it, but only when that is weighed and worth it, or when the reduction is unconditional and cannot be done otherwise; a reduction that is not unconditional and whose summary failed reports nothing done, and the failure is shown to the reader through `events`.
+///
+/// Returns what came of it: [`Outcome::Reduced`] when something was left out or summarized, [`Outcome::FellBack`] when a summary failed and the leaving out was made instead.
 ///
 /// # Errors
 ///
-/// Returns why, for the reader, when a summary was needed and could not be made; what was left out stays left out.
-async fn make_room(
+/// Returns why, for the reader, when an unconditional reduction needed a summary, could not make it and there was nothing to leave out instead.
+pub(crate) async fn make_room(
     context: &Context<'_>,
     history: &mut Vec<Message>,
-    system: &str,
-    overflowed: bool,
+    prefix: &compaction::Prefix<'_>,
+    cause: Cause,
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
-) -> Result<bool, String> {
-    let pruned = match pruning::prune(history) {
-        Some(pruning) => {
-            prune_history(history, pruning, system, events, scribe);
-            true
-        }
-        None => false,
+) -> Result<Outcome, String> {
+    let limit = trigger_of(context);
+    let prices = gate::Prices::of(context.model, summarizer_of(context));
+    let cold = cause == Cause::Cold;
+    let Some(choice) = gate::choose(history, prefix, limit, &prices, cold) else {
+        return Ok(Outcome::Nothing);
     };
-    if pruned && !overflowed && !over_threshold(context, history, system) {
-        return Ok(true);
-    }
-    let shaken = match shake::shake(history, compaction::keep_recent(context.window)) {
-        Some(shaking) => {
-            prune_history(history, shaking, system, events, scribe);
-            true
-        }
-        None => false,
+    let past_limit = context
+        .window
+        .is_some_and(|window| choice.before > compaction::threshold(window));
+    let why = match (cause, past_limit) {
+        (Cause::Overflow, _) => "overflow",
+        (_, true) => "limit",
+        (Cause::Cold, _) => "cold",
+        _ => "grew",
     };
-    if shaken && !overflowed && !over_threshold(context, history, system) {
-        return Ok(true);
+    let unconditional = matches!(why, "overflow" | "limit");
+    let mid_turn = matches!(history.last(), Some(Message::ToolResults(_)));
+    let left = match why {
+        "grew" => !choice.outlook.worth_it(),
+        "cold" => {
+            let allowed = match choice.planned {
+                gate::Planned::Light(_) => gate::cold_reducible(choice.before, choice.after),
+                gate::Planned::Compact => {
+                    gate::cold_compactible(choice.before, choice.after, mid_turn)
+                }
+            };
+            !(allowed && choice.outlook.worth_it())
+        }
+        _ => false,
+    };
+    if left {
+        if let Some(hooks) = context.hooks {
+            hooks.declined();
+        }
+        return Ok(Outcome::Declined);
     }
-    let compacted = compact_history(
-        context,
-        history,
-        system,
-        (CompactTrigger::Auto, None),
-        events,
-        scribe,
-    )
-    .await?;
-    Ok(compacted || pruned || shaken)
+    let forecast = Forecast {
+        saving: choice.outlook.saving as u64,
+        cost: choice.outlook.cost as u64,
+        growth: choice.growth,
+    };
+    let step = |kind| Step {
+        hooks: context.hooks,
+        kind,
+        cause: why,
+        limit,
+        forecast: Some(forecast),
+    };
+    match choice.planned {
+        gate::Planned::Light(steps) => {
+            apply_light(context, history, steps, prefix, events, scribe, step);
+            Ok(Outcome::Reduced)
+        }
+        gate::Planned::Compact => {
+            let summarized = compact_history(
+                context,
+                history,
+                prefix,
+                (CompactTrigger::Auto, None),
+                step(ReductionKind::Compact),
+                events,
+                scribe,
+            )
+            .await;
+            if let Ok(true) = summarized {
+                return Ok(Outcome::Reduced);
+            }
+            let reason = summarized.err();
+            let weighed = !cold
+                && choice
+                    .fallback_outlook
+                    .is_some_and(|outlook| outlook.worth_it());
+            if !choice.fallback.is_empty() && (unconditional || weighed) {
+                apply_light(
+                    context,
+                    history,
+                    choice.fallback,
+                    prefix,
+                    events,
+                    scribe,
+                    step,
+                );
+                Ok(Outcome::FellBack)
+            } else if unconditional {
+                reason.map_or(Ok(Outcome::Nothing), Err)
+            } else if choice.fallback.is_empty() {
+                Ok(Outcome::Nothing)
+            } else {
+                if let Some(hooks) = context.hooks {
+                    hooks.declined();
+                }
+                Ok(Outcome::Declined)
+            }
+        }
+    }
 }
 
-/// Appends `pruning` to `history` and to `scribe`'s journal, with how full the context of `history`, sent with the system prompt `system`, is after it, and shows that through `events`.
+/// Appends the prunings of `steps`, each told to the hooks as the step `step` makes of its kind, to `history`.
+fn apply_light<'a>(
+    context: &Context<'_>,
+    history: &mut Vec<Message>,
+    steps: gate::Light,
+    prefix: &compaction::Prefix<'_>,
+    events: &(dyn Fn(AgentEvent) + Send + Sync),
+    scribe: Option<&Scribe>,
+    step: impl Fn(ReductionKind) -> Step<'a>,
+) {
+    for (kind, pruning) in steps {
+        prune_history(history, pruning, prefix, events, scribe, step(kind));
+        context.model.reduced();
+    }
+}
+
+/// How a step of a reduction is told to the hooks.
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    /// The hooks to tell, when there are any.
+    hooks: Option<&'a dyn Hooks>,
+    /// What kind of step it is.
+    kind: ReductionKind,
+    /// What called for it, as [`Reduction::cause`] lists them.
+    cause: &'static str,
+    /// The size the context had to pass for it to be looked at, when it is known.
+    limit: Option<u64>,
+    /// What it was expected to save and cost, when it was weighed.
+    forecast: Option<Forecast>,
+}
+
+/// Appends `pruning` to `history` and to `scribe`'s journal, with how full the request of `history`, sent with `prefix`, is after it, shows that through `events` and tells the hooks of `step` what it did.
 fn prune_history(
     history: &mut Vec<Message>,
     pruning: Pruning,
-    system: &str,
+    prefix: &compaction::Prefix<'_>,
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
+    step: Step<'_>,
 ) {
+    let tokens_before = compaction::context_tokens(history, prefix);
+    let replies = ceiling::replies_since_reduction(history);
+    let (elided, excised) = (pruning.elided.len(), pruning.excised.len());
     history.push(Message::Pruning(pruning));
-    let tokens_after = compaction::estimated(history, system);
+    let tokens_after = compaction::context_tokens(history, prefix);
     let at = history.len() - 1;
     if let Message::Pruning(pruning) = &mut history[at] {
         pruning.tokens_after = tokens_after;
@@ -961,11 +1196,25 @@ fn prune_history(
         input: tokens_after,
         ..Tokens::default()
     }));
+    if let Some(hooks) = step.hooks {
+        hooks.reduced(&Reduction {
+            kind: step.kind,
+            cause: step.cause,
+            tokens_before,
+            tokens_after,
+            trigger: step.limit,
+            elided,
+            excised,
+            replies_since_previous: replies,
+            summary_tokens: None,
+            forecast: step.forecast,
+        });
+    }
 }
 
-/// Summarizes the older part of `history`, whose context is sent with the system prompt `system`, and appends the compaction to it and to `scribe`'s journal; `asked` says what started it and what the summary should give particular attention to.
+/// Summarizes the older part of `history`, whose request is sent with `prefix`, and appends the compaction to it and to `scribe`'s journal; `asked` says what started it and what the summary should give particular attention to, and `step` is what the hooks are told of it (see [`Reduction`]).
 ///
-/// The hooks of `context` are asked first, once there is something to summarize: they may block the compaction or add instructions for the summary. The compaction is shown through `events` as a call of the `compact` tool, followed by how full the context is after it. Returns whether the history was compacted: it is not when nothing is old enough to summarize.
+/// The hooks of `context` are asked first, once there is something to summarize: they may block the compaction or add instructions for the summary. The compaction is shown through `events` as a call of the `compact` tool, followed by how full the context is after it, and the hooks are told it reduced the context. Returns whether the history was compacted: it is not when nothing is old enough to summarize.
 ///
 /// # Errors
 ///
@@ -973,15 +1222,16 @@ fn prune_history(
 async fn compact_history(
     context: &Context<'_>,
     history: &mut Vec<Message>,
-    system: &str,
+    prefix: &compaction::Prefix<'_>,
     asked: (CompactTrigger, Option<&str>),
+    step: Step<'_>,
     events: &(dyn Fn(AgentEvent) + Send + Sync),
     scribe: Option<&Scribe>,
 ) -> Result<bool, String> {
     let (trigger, focus) = asked;
-    let tokens = compaction::context_tokens(history, system);
-    let Some(plan) = compaction::plan(history, compaction::keep_recent(context.window), tokens)
-    else {
+    let tokens = compaction::context_tokens(history, prefix);
+    let replies = ceiling::replies_since_reduction(history);
+    let Some(plan) = compaction::plan(history, compaction::keep_recent(step.limit), tokens) else {
         return Ok(false);
     };
     let focus = match context.hooks {
@@ -1012,16 +1262,30 @@ async fn compact_history(
     {
         Ok(done) => {
             let summary = done.summary.clone();
+            let summary_tokens = compaction::summary_tokens(&done);
             history.push(Message::Compaction(done));
-            let tokens_after = compaction::estimated(history, system);
+            let tokens_after = compaction::context_tokens(history, prefix);
             if let Message::Compaction(done) = &mut history[at] {
                 done.tokens_after = tokens_after;
             }
             record(scribe, &history[at]);
             if let Some(hooks) = context.hooks {
                 hooks.after_compact(trigger, &summary).await;
+                hooks.reduced(&Reduction {
+                    kind: ReductionKind::Compact,
+                    cause: step.cause,
+                    tokens_before: tokens,
+                    tokens_after,
+                    trigger: step.limit,
+                    elided: 0,
+                    excised: 0,
+                    replies_since_previous: replies,
+                    summary_tokens: Some(summary_tokens),
+                    forecast: step.forecast,
+                });
             }
             events(compaction::finished(at, summary, false));
+            context.model.reduced();
             events(AgentEvent::Used(Tokens {
                 input: tokens_after,
                 ..Tokens::default()
@@ -1305,13 +1569,19 @@ async fn admit<'r>(
 ///
 /// # Errors
 ///
-/// Returns the result text, for the model, when the arguments are not a JSON object or a string holding one, or break the tool's schema in a way that cannot be put right.
+/// Returns the result text, for the model, when the arguments are not a JSON object or a string holding one, or break the tool's schema in a way that cannot be put right; for a tool left off the tool list until looked up it ends with the tool's description and parameters as `load_tools` hands them over, so that the next call needs no lookup.
 fn prepare(registry: &Registry, call: &ToolCall) -> Result<Value, String> {
     let arguments = recovery::readable(call)?;
     registry
         .prepared(&call.name, arguments)
         .map(|(_, arguments)| arguments)
-        .map_err(|error| error.to_string())
+        .map_err(|error| match registry.hidden_spec(&call.name) {
+            Some(spec) => format!(
+                "{error}\n\n`{}` is hidden and was called without loading it; its description and parameters, as `load_tools` gives them, are:\n{spec}",
+                call.name
+            ),
+            None => error.to_string(),
+        })
 }
 
 /// What one batch of calls runs with, shared with the [`Nested`] callers of the tools in it that run other tools.
@@ -1872,6 +2142,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -1929,6 +2200,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -1969,6 +2241,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2049,6 +2322,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2117,6 +2391,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2191,6 +2466,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2234,6 +2510,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2266,6 +2543,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2307,6 +2585,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2352,6 +2631,7 @@ mod tests {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -2409,6 +2689,7 @@ mod tests {
             refresh: None,
             notebook: None,
             window: None,
+            ceiling: None,
             checkpoint: None,
             hooks: None,
             routing: None,
@@ -2457,5 +2738,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*answer.seen.lock().unwrap(), vec![1, 4]);
+    }
+
+    /// A call of a hidden tool whose arguments fail the schema is answered with the tool's description and parameters as `load_tools` gives them; the same failure of a listed tool is not, and a call that fits runs the same either way.
+    #[test]
+    fn a_failed_call_of_a_hidden_tool_carries_its_specification() {
+        let mut registry = Registry::builtin(crate::testkit::scratch("agent-hidden-spec")).unwrap();
+        let call = ToolCall {
+            id: "c".into(),
+            name: "grep".into(),
+            arguments: json!({ "limit": "lots" }),
+        };
+        let listed = prepare(&registry, &call).unwrap_err();
+        assert!(!listed.contains("<tool name"), "{listed}");
+        registry.defer_named("grep");
+        let hidden = prepare(&registry, &call).unwrap_err();
+        assert!(hidden.starts_with(&listed), "{hidden}");
+        assert!(hidden.contains("<tool name=\"grep\">") && hidden.contains("\"pattern\""));
+        let fitting = ToolCall {
+            arguments: json!({ "pattern": "x" }),
+            ..call
+        };
+        assert_eq!(prepare(&registry, &fitting).unwrap()["pattern"], "x");
     }
 }

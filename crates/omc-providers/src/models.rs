@@ -505,7 +505,7 @@ pub fn cache_ttl(provider: Provider, _model: &str, retention: Retention) -> Opti
 
 /// Whether a request to `model` of `provider` at `effort` can be sent again without asking for output, to keep its cache entries alive, and still read exactly the entries it wrote.
 ///
-/// Only Claude on Anthropic's own host takes such requests. A Claude model that thinks within a token budget cannot: the budget has to stay below the output limit, so a request with no output changes the thinking settings, which the cache is keyed on.
+/// Only Claude on Anthropic's own host takes such requests. A Claude model that thinks within a token budget cannot, and a request to it at an effort always does: the generations from 3.7 to 4.5, Sonnet, Opus and Haiku alike. The API wants `max_tokens` above `budget_tokens`, which is at least 4,096 at the lowest effort, so no such request can ask for no output; replayed with `max_tokens` one above the budget it would think, billed at the output price, for up to the whole budget, which costs more than the read it is meant to buy; and replayed with another budget it reads nothing, since a changed budget invalidates the cached messages. Claude models that think adaptively, from generation 4.6 on, and any model asked not to think, can be warmed.
 pub fn warmable(provider: Provider, model: &str, effort: Option<Effort>) -> bool {
     provider.wire() == Wire::AnthropicMessages
         && anthropic_messages::thinking_params(model, effort)

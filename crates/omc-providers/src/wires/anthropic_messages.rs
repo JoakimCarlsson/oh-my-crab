@@ -657,20 +657,51 @@ fn breakpoint(retention: Retention) -> Value {
     }
 }
 
-/// Marks the last content block of the last message as the cache breakpoint `marker`.
-fn mark_last_message(messages: &mut [Value], marker: &Value) {
-    let Some(last) = messages.last_mut() else {
+/// Marks the last content block of the message at `index` as the cache breakpoint `marker`, turning a message of plain text into one text block first.
+fn mark_message(messages: &mut [Value], index: usize, marker: &Value) {
+    let Some(message) = messages.get_mut(index) else {
         return;
     };
-    if let Some(text) = last["content"].as_str().map(str::to_string) {
-        last["content"] = json!([{ "type": "text", "text": text }]);
+    if let Some(text) = message["content"].as_str().map(str::to_string) {
+        message["content"] = json!([{ "type": "text", "text": text }]);
     }
-    if let Some(block) = last["content"]
+    if let Some(block) = message["content"]
         .as_array_mut()
         .and_then(|blocks| blocks.last_mut())
     {
         block["cache_control"] = marker.clone();
     }
+}
+
+/// The index of the message that ended the request before this one, as far as the messages alone tell.
+///
+/// The rule: an agent's reply to a request is appended as one assistant message, and everything newer than it is user-role, the results of its tool calls, a message injected to steer it, a prompt that was queued. So the request before this one ended with the last message before the final run of assistant messages, when that run is followed by at least one user message, and that message is the one returned. The messages after the run, however many, are what this request added. None when there is no assistant message followed by a user message, as in a conversation of the reader's first prompt alone.
+///
+/// The rule is right whenever the request before was answered and its answer kept. It marks an earlier message than the request ended with when that request failed or was cut off and the next one is sent with a message injected after the results of the step it was in; the last breakpoint's twenty-block lookback still covers a step that short, and a longer one is rewritten once. No rule over the messages alone tells those cases apart.
+///
+/// The provider looks back only about twenty content blocks from a breakpoint for an entry an earlier request wrote, so a step that appends more than that, as many parallel tool calls and their results do, would miss the entry of the last request and write the whole conversation again. A breakpoint on this message is a lookup of exactly the entry the last request wrote, whatever the step added, and it stays in place from one request to the next, since each request's last message is the next one's.
+fn step_start(messages: &[Value]) -> Option<usize> {
+    let role = |index: usize| messages[index]["role"].as_str();
+    let mut end = messages.len();
+    while end > 0 && role(end - 1) == Some("user") {
+        end -= 1;
+    }
+    let tail = end;
+    while end > 0 && role(end - 1) == Some("assistant") {
+        end -= 1;
+    }
+    (end > 0 && end < tail && role(end - 1) == Some("user")).then(|| end - 1)
+}
+
+/// Marks the cache breakpoints `marker` of the conversation: its last content block, and the last block of the message that ended the request before, as [`step_start`] tells, so that a step of any length finds the entry the last request wrote. Together with the system prompt's, which are at most two, that makes at most the four breakpoints the provider allows.
+fn mark_messages(messages: &mut [Value], marker: &Value) {
+    let Some(last) = messages.len().checked_sub(1) else {
+        return;
+    };
+    if let Some(earlier) = step_start(messages) {
+        mark_message(messages, earlier, marker);
+    }
+    mark_message(messages, last, marker);
 }
 
 /// The text of the first user message, which seeds the billing fingerprint.
@@ -686,7 +717,7 @@ fn first_user_text(messages: &[Message]) -> &str {
 
 /// Builds the request body sent in `form` to `host`, with the billing placeholder still in place for the Claude Code identity.
 ///
-/// Every breakpoint gets the same lifetime, since the API refuses a longer-lived entry after a shorter-lived one. Bedrock and Vertex get the body their `anthropic_version` names, Bedrock with its betas in it.
+/// Every breakpoint gets the same lifetime, since the API refuses a longer-lived entry after a shorter-lived one. There are at most four: the identity and the system prompt, when the host takes the identity, or the system prompt alone, and two on the messages, as [`mark_messages`] places them. Bedrock and Vertex get the body their `anthropic_version` names, Bedrock with its betas in it.
 pub(crate) fn build_body(
     model: &str,
     request: &Request<'_>,
@@ -700,7 +731,7 @@ pub(crate) fn build_body(
     let marker = form.cache.map(breakpoint);
     let mut messages = messages_json(request.messages, oauth, replays_thinking(&parsed, params));
     if let Some(marker) = &marker {
-        mark_last_message(&mut messages, marker);
+        mark_messages(&mut messages, marker);
     }
     let mut system = Vec::new();
     if oauth {
@@ -1586,11 +1617,11 @@ mod tests {
             )
         };
         let short = body(Form::streamed(Some(Retention::Short)));
-        assert_eq!(breakpoints(&short), vec![json!({ "type": "ephemeral" }); 3]);
+        assert_eq!(breakpoints(&short), vec![json!({ "type": "ephemeral" }); 4]);
         let long = body(Form::streamed(Some(Retention::Long)));
         assert_eq!(
             breakpoints(&long),
-            vec![json!({ "type": "ephemeral", "ttl": "1h" }); 3]
+            vec![json!({ "type": "ephemeral", "ttl": "1h" }); 4]
         );
         let uncached = body(Form::streamed(None));
         assert!(breakpoints(&uncached).is_empty());
@@ -1607,6 +1638,242 @@ mod tests {
         same["max_tokens"] = short["max_tokens"].clone();
         same["stream"] = json!(true);
         assert_eq!(same, short);
+    }
+
+    /// A conversation of one user message, then `calls` tool calls answered at once and `calls` results, as the body of a request to Claude Opus 5.5 sent to `host`.
+    fn stepped(calls: usize, host: &Host) -> Value {
+        let ids = (0..calls).map(|n| format!("t{n}"));
+        let tool_calls = ids
+            .clone()
+            .map(|id| ToolCall {
+                id,
+                name: "read".into(),
+                arguments: json!({ "path": "a" }),
+            })
+            .collect();
+        let results = ids
+            .map(|call_id| ToolResult {
+                call_id,
+                name: "read".into(),
+                text: "ok".into(),
+                is_error: false,
+                images: Vec::new(),
+            })
+            .collect();
+        let messages = [
+            Message::User("go".into()),
+            Message::Assistant(Reply {
+                text: "on it".into(),
+                tool_calls,
+                ..Reply::default()
+            }),
+            Message::ToolResults(results),
+        ];
+        let request = Request {
+            system: "be brief",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+        };
+        let params = thinking_params("claude-opus-5-5", None);
+        build_body(
+            "claude-opus-5-5",
+            &request,
+            &credentials("sk-ant-oat01-x"),
+            &params,
+            Form::streamed(Some(Retention::Short)),
+            host,
+        )
+    }
+
+    /// The `(message, block)` positions of the message blocks of `body` that carry a breakpoint.
+    fn marked(body: &Value) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        for (message, content) in body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            for (block, item) in content["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                if item.get("cache_control").is_some() {
+                    found.push((message, block));
+                }
+            }
+        }
+        found
+    }
+
+    /// A conversation with no step yet has one message breakpoint, on its last block.
+    #[test]
+    fn a_short_conversation_has_one_message_breakpoint() {
+        let messages = [Message::User("hi".into())];
+        let request = Request {
+            system: "be brief",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+        };
+        let params = thinking_params("claude-opus-5-5", None);
+        let body = build_body(
+            "claude-opus-5-5",
+            &request,
+            &credentials(""),
+            &params,
+            Form::streamed(Some(Retention::Short)),
+            &api_key(),
+        );
+        assert_eq!(marked(&body), vec![(0, 0)]);
+        assert_eq!(breakpoints(&body).len(), 2);
+    }
+
+    /// A step of thirty parallel tool calls adds sixty-one blocks, more than the provider looks back over: the second breakpoint stays on the last block of the message the request before ended with, whatever the step added, and the last one is on the last result.
+    #[test]
+    fn a_long_step_keeps_a_breakpoint_where_the_last_request_ended() {
+        let body = stepped(30, &api_key());
+        assert_eq!(marked(&body), vec![(0, 0), (2, 29)]);
+        let blocks = body["messages"][1]["content"].as_array().unwrap().len();
+        assert!(blocks + body["messages"][2]["content"].as_array().unwrap().len() > 20);
+    }
+
+    /// With the identity of a subscription the system prompt takes two breakpoints and the messages two, which is all the provider allows; with an API key it takes one, and the same two go on the messages.
+    #[test]
+    fn breakpoints_stay_within_the_four_allowed() {
+        let oauth = stepped(30, &subscription());
+        assert_eq!(breakpoints(&oauth).len(), 4);
+        assert_eq!(marked(&oauth).len(), 2);
+        let key = stepped(30, &api_key());
+        assert_eq!(breakpoints(&key).len(), 3);
+        assert_eq!(marked(&key).len(), 2);
+    }
+
+    /// The body of a request to Claude Opus 5.5 over `messages`, sent with an API key and the short cache lifetime.
+    fn body_over(messages: &[Message]) -> Value {
+        let request = Request {
+            system: "be brief",
+            messages,
+            tools: &[],
+            effort: None,
+        };
+        build_body(
+            "claude-opus-5-5",
+            &request,
+            &credentials(""),
+            &thinking_params("claude-opus-5-5", None),
+            Form::streamed(Some(Retention::Short)),
+            &api_key(),
+        )
+    }
+
+    /// An assistant reply that calls `read` as `id`.
+    fn calling(id: &str) -> Message {
+        Message::Assistant(Reply {
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "read".into(),
+                arguments: json!({ "path": "a" }),
+            }],
+            ..Reply::default()
+        })
+    }
+
+    /// The result of the call `id`.
+    fn answering(id: &str) -> Message {
+        Message::ToolResults(vec![ToolResult {
+            call_id: id.into(),
+            name: "read".into(),
+            text: "ok".into(),
+            is_error: false,
+            images: Vec::new(),
+        }])
+    }
+
+    /// A message the reader injects after the tool results of a step, as steering does, does not move the earlier breakpoint: it stays on the message the request before ended with, which comes before the assistant message the injected one follows, and the last one is on the injected message. On the first step that message is the opening prompt, where the request before ended.
+    #[test]
+    fn a_steering_message_after_the_results_leaves_the_earlier_breakpoint() {
+        let first = [
+            Message::User("go".into()),
+            calling("t0"),
+            answering("t0"),
+            Message::User("also this".into()),
+        ];
+        assert_eq!(marked(&body_over(&first)), vec![(0, 0), (3, 0)]);
+        let later = [
+            Message::User("go".into()),
+            calling("t0"),
+            answering("t0"),
+            calling("t1"),
+            answering("t1"),
+            Message::User("also this".into()),
+        ];
+        assert_eq!(marked(&body_over(&later)), vec![(2, 0), (5, 0)]);
+    }
+
+    /// A conversation of user messages alone has no earlier step to mark, so it has one breakpoint.
+    #[test]
+    fn no_earlier_step_means_one_breakpoint() {
+        let users = [Message::User("a".into()), Message::User("b".into())];
+        assert_eq!(marked(&body_over(&users)), vec![(1, 0)]);
+        let prompt = [Message::User("go".into())];
+        assert_eq!(marked(&body_over(&prompt)), vec![(0, 0)]);
+    }
+
+    /// The earlier breakpoint of one request is the last of the one before it, so it stays put as the conversation grows.
+    #[test]
+    fn the_earlier_breakpoint_is_the_last_of_the_request_before() {
+        let first = stepped(3, &api_key());
+        let last_of_first = *marked(&first).last().unwrap();
+        let mut messages = vec![
+            Message::User("go".into()),
+            Message::Assistant(Reply {
+                text: "on it".into(),
+                tool_calls: (0..3)
+                    .map(|n| ToolCall {
+                        id: format!("t{n}"),
+                        name: "read".into(),
+                        arguments: json!({ "path": "a" }),
+                    })
+                    .collect(),
+                ..Reply::default()
+            }),
+            Message::ToolResults(
+                (0..3)
+                    .map(|n| ToolResult {
+                        call_id: format!("t{n}"),
+                        name: "read".into(),
+                        text: "ok".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                    })
+                    .collect(),
+            ),
+        ];
+        messages.push(Message::Assistant(Reply {
+            text: "more".into(),
+            ..Reply::default()
+        }));
+        messages.push(Message::User("next".into()));
+        let request = Request {
+            system: "be brief",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+        };
+        let params = thinking_params("claude-opus-5-5", None);
+        let second = build_body(
+            "claude-opus-5-5",
+            &request,
+            &credentials(""),
+            &params,
+            Form::streamed(Some(Retention::Short)),
+            &api_key(),
+        );
+        assert_eq!(marked(&second), vec![last_of_first, (4, 0)]);
     }
 
     /// Usage the API leaves out counts as zero.

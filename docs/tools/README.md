@@ -56,6 +56,10 @@ names the key it stands under the same way, such as `models.json:918 in zai:`.
 A match on the line a function starts on, outside any function or key, or in
 any other file is shown as `path:line:text`.
 
+With `before` or `after` (each at most 100), a `grep` result also shows that many
+lines of context around each match, as `path-line-text`, with `--` between
+groups that are not adjacent; the `limit` counts matches only.
+
 ## Code intelligence
 
 | Tool  | What it does                                                                                                   | Asks                                 | Plan                           | Detail                                                  |
@@ -151,15 +155,25 @@ names it wants, it returns their whole descriptions and parameter schemas.
 The model then calls them by name like any other tool. Their calls are checked
 against the schema, put to the permission rules, asked about, shown to the
 hooks and scheduled exactly as calls of listed tools are; a call made without
-loading the tool first runs too, as long as its arguments fit. The system
+loading the tool first runs too, as long as its arguments fit; when they do
+not, the error ends with the tool's description and parameters as `load_tools`
+would show them, so the retry needs no lookup. The system
 prompt's tool list names hidden tools too, each marked as needing `load_tools`
 first.
+
+A loaded tool's description and schema are an old tool output like any other:
+when the conversation is pruned or compacted they go, and the note that
+replaces them names the tools and says to call `load_tools` with the same names
+again; a compaction's summary ends with a line naming the tools that had been
+loaded.
 
 Hiding never changes the tool list in the middle of a conversation, so it
 keeps the [prompt cache](../long-conversations.md#prompt-cache): the hidden
 tools, and `load_tools` with its list, are fixed when the tool list is made,
 on the first turn, and loading a tool only adds a tool result to the
-conversation. `load_tools` exists only when some tool is hidden.
+conversation. A tool server that connects later is not added to that list, and
+what the first turn hid stays hidden whatever the tools weigh later.
+`load_tools` exists only when some tool is hidden.
 
 By default these are hidden:
 
@@ -171,8 +185,14 @@ By default these are hidden:
 | `debug`         | Driving a debugger is rare, and its description is long    |
 | `eval`          | A kept Python or JavaScript kernel is rare; `bash` runs one-off scripts |
 | `github`        | `read` covers pull requests, issues and files; actions and searches are rare |
+| `lsp`           | A language server answers better than `grep`, but only where one is installed for the project; the tool is hidden unless the client or the program running the conversation has one, or a server of crab's own is installed for a language the project's files say it is written in; the system prompt tells the model to load it first when it is hidden |
 | `mcp_resources` | Tool-server resources are seldom needed                    |
 | `memory_edit`   | Correcting a memory is rare                                |
+
+`task`, `script`, `wait` and `recall` stay on the tool list however long they
+are: delegation, scripts and background runs are how work is organised, and
+`recall` is how a reduced conversation is read back. Their descriptions say
+what the arguments do and leave out what the system prompt already says.
 
 `OMC_DEFERRED_TOOLS` changes the set: a comma-separated list of tool names and
 of name prefixes ending in `*`, with `default` standing for the set above.
@@ -181,11 +201,13 @@ of name prefixes ending in `*`, with `default` standing for the set above.
 empty value, `none`, `off`) hides nothing. `load_tools`, `exit_plan_mode` and
 `submit_result` are never hidden. See [configuration](../configuration.md).
 
-Subagents hide the same tools among the ones they get, with a `load_tools` of
-their own when any is left. A script's description gives the signatures of
-listed tools only and names the hidden ones, which a script can call once the
-model has loaded them. `crab tools` lists hidden tools with the rest, and
-`load_tools` when some are hidden.
+Subagents hide the same tools among the ones they get, except those their
+kind's definition names, with a `load_tools` of their own when any is left. A
+script's description gives the signatures of listed tools only and names the
+hidden ones, a tool server's as one `mcp__<server>__*` with their number; a
+script can call them like the rest as `tools.<name>(args)` without loading
+them first, since loading only shows their parameters. `crab tools` lists
+hidden tools with the rest, and `load_tools` when some are hidden.
 
 ## Tool-server tools
 
@@ -193,6 +215,45 @@ Tools of the [tool servers](../extending/mcp.md), the ones the client passes
 in `Open` and the ones set up in files, are added beside these as
 `mcp__<server>__<tool>`. Every call asks, the scope being that one tool, and
 plan mode refuses them.
+
+### Hidden by weight
+
+A tool server's tools come with long descriptions and schemas, which every
+request of the conversation carries again. When the descriptions and schemas
+of all the tool-server tools together weigh more than 8,000 tokens (the name
+and description counted as four bytes to a token, the JSON schema as three,
+since JSON takes more tokens), whole servers are hidden, the heaviest first and
+by name among equals, until what is left on the tool list fits; lighter
+servers stay loaded. Nothing is hidden for weight when the total is within the
+budget, or when `OMC_DEFERRED_TOOLS` is set.
+
+Hidden tool-server tools are listed in `load_tools` under the name of their
+server, one line each with the first sentence of the description, cut at 100
+characters:
+
+```text
+Tool server `browser`, 28 tools; `mcp__browser__*` loads them all:
+- `mcp__browser__click`: Click an element, given by `ref` or `selector`, or a point.
+```
+
+The system prompt's tool list has one line per server rather than one per
+tool, marked as needing `load_tools` first. The model loads a whole server in
+one call with a name ending in `*`, `load_tools` with
+`{"names": ["mcp__browser__*"]}`, or single tools by their names; any name
+ending in `*` loads every hidden tool that starts with it.
+
+Setting `OMC_DEFERRED_TOOLS` to anything, `default` included, turns the weight
+rule off, in both directions: `OMC_DEFERRED_TOOLS=default` keeps every
+tool-server tool on the tool list however heavy, and
+`OMC_DEFERRED_TOOLS=default,mcp__*` hides them however light.
+
+Subagents never have tool-server tools on their tool list, whatever the
+weight: each starts with its own copy of the whole prefix, and most never use
+them. A subagent whose kind has `load_tools` (every kind that lists no tools)
+loads them like the main agent. A kind that lists tools gets exactly those on
+its tool list, loaded, even a tool hidden by default or one of a tool server,
+and `load_tools` only when something it may use is still hidden; so `scout`,
+which lists `ast_grep`, has `ast_grep` loaded.
 
 When a server offers resources, `mcp_resources` comes with them: without a
 `uri` it lists the resources and templates of every server, or of `server`;

@@ -210,6 +210,7 @@ The settings crab offers today:
 | `plan_autosave` | `plan_autosave` | `on`, `off`                               | always                                     |
 | `snapshots`     | `snapshots`     | `on`, `off`                               | always                                     |
 | `background_wake` | `background_wake` | `on`, `off`                           | always                                     |
+| `context_ceiling` | `context_ceiling` | `off`, or a number of tokens such as `200000` | `OMC_CONTEXT_CEILING` is not set        |
 | `fusion`        | `fusion`        | `off`, `standard`, `high`, `max`          | always                                     |
 | `review`        | `review`        | `on`, `off`                               | always                                     |
 | `checkpoints`   | `checkpoints`   | `on`, `off`                               | always                                     |

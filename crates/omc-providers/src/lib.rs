@@ -18,8 +18,8 @@ mod xxh64;
 pub use catalog::{catalog_snapshot, refresh as refresh_catalog};
 pub use chat::{
     Attachments, Audio, ChatModel, Compaction, DeltaSink, Effort, Elided, Elision, Excised, Image,
-    Message, Part, Pruning, RemoteModel, Reply, Request, Sink, Stop, Tokens, ToolCall, ToolResult,
-    ToolSpec,
+    ImagesDropped, Message, Part, Pruning, RemoteModel, Reply, Request, Sink, Stop, Tokens,
+    ToolCall, ToolResult, ToolSpec,
 };
 pub use custom::{Custom, custom_providers_path, find_models, remove_server, save_server, servers};
 pub use error::{ProviderError, REFUSAL};

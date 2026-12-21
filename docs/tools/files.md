@@ -49,6 +49,39 @@ file, as the model could have copied it. A tag of an earlier state of the file
 the model saw is still stale, and a file the model was never given a tag for,
 or one that changed since, still needs the right tag.
 
+A section whose tag is not the file's current one, an outline tag included, is
+refused and nothing is written. The error says whether the file changed since
+the tag was shown or the tag was never given for that file (for an outline tag,
+that it is either), and carries the file's current whole-file tag and its
+current text, numbered as `read` numbers it and clipped as `read` clips it, for
+the lines each operation targets with three lines of context either side:
+windows that touch are merged. That tag counts as given for those lines only:
+a retry that cites it is accepted when every operation lies inside them, and
+otherwise refused with the advice to `read` the file first; a `read` of the
+file, or any later result that gives its tag, lifts the limit. When the lines
+would pass 120, some are shown, no tag is given or noted, and the message says
+to `read` the file. Operations that overlap are refused with the advice to
+merge them into one operation, or for two `substitute`s on one line to use one
+`replace`.
+
+A successful `edit` answers with each file's new tag and a preview of what
+changed: every changed region with one line of context either side, numbered as
+`read` numbers it, at most 24 lines per file. What does not fit is left out
+with a line such as `[... 17 more changed lines; read f.txt:34-51]`, so the
+next edit can chain on the tag without a `read` unless it touches those lines.
+A `grep` result is cut at 20,000 bytes, between a match and its context never
+within, with a note saying how many of the matches found were shown; the tags
+it lists are those of the files shown, and the data a script gets lists the
+matches shown with `found` and `shown` counts.
+
+`write` gives the new tag in its result, so an `edit` can follow without a
+`read`. When it overwrites a text file of at least 20 lines and the new content
+is at most twice as long and keeps at least 70% of it, counted as the lines
+equal at the same position from the start plus from the end, the result also
+says which lines of the old file differ, or after which line the new lines were
+inserted when the old text is unchanged, and to `edit` next time; the write is
+never refused for this.
+
 ### Changing part of a line
 
 `{"op": "substitute", "line": 12, "find": "\"output\":128000", "text": "\"output\":129024"}`

@@ -586,6 +586,7 @@ async fn aborting_a_turn_aborts_a_whole_batch() {
                 refresh: None,
                 notebook: None,
                 window: None,
+                ceiling: None,
                 checkpoint: None,
                 hooks: None,
                 routing: None,
@@ -602,4 +603,412 @@ async fn aborting_a_turn_aborts_a_whole_batch() {
     handle.abort();
     let _ = handle.await;
     assert_eq!(dropped.load(Ordering::SeqCst), 3);
+}
+
+/// A model that reads one more big file with each request of a subagent, answers once it has read three, writes `summary` for a summary request, and keeps every request's messages.
+#[derive(Default)]
+struct Reading {
+    /// The messages of every request, summary requests included.
+    seen: Mutex<Vec<Vec<Message>>>,
+    /// How many requests that were not for a summary were answered.
+    turns: AtomicUsize,
+}
+
+#[async_trait]
+impl ChatModel for Reading {
+    /// Records the request and answers it.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        _sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        let summary = request.system.contains("checkpoint summaries");
+        self.seen.lock().unwrap().push(request.messages.to_vec());
+        if summary {
+            return Ok(say("summary"));
+        }
+        let turn = self.turns.fetch_add(1, Ordering::SeqCst);
+        Ok(if turn < 12 {
+            call(
+                &format!("r{turn}"),
+                "read",
+                read_args(&format!("big{turn}.txt")),
+            )
+        } else {
+            say("done")
+        })
+    }
+}
+
+/// Whether any request of `seen` carried a summary or an output left out.
+fn reduced(seen: &[Vec<Message>]) -> bool {
+    seen.iter().flatten().any(|message| match message {
+        Message::User(text) => text.contains("<summary>"),
+        Message::ToolResults(results) => results
+            .iter()
+            .any(|result| result.text.starts_with("[Output elided")),
+        _ => false,
+    })
+}
+
+/// A subagent reduces its context at the ceiling its starter was given, though its model's window is far larger, and goes on without a ceiling when there is none.
+#[tokio::test]
+async fn subagents_inherit_the_ceiling() {
+    for (ceiling, expected) in [(Some(100_000), true), (None, false)] {
+        let model = Arc::new(Reading::default());
+        let dir = scratch(&format!("task-ceiling-{expected}"));
+        for index in 0..12 {
+            std::fs::write(
+                dir.join(format!("big{index}.txt")),
+                "a line of text for the file\n".repeat(1_500),
+            )
+            .unwrap();
+        }
+        let events: Arc<EventSink> = Arc::new(|_| {});
+        let task = Task::new(TaskSettings {
+            models: crate::Models {
+                window: Some(1_000_000),
+                ceiling,
+                ..crate::Models::default()
+            },
+            nesting: crate::Nesting::default(),
+            model: model.clone(),
+            registry: Arc::new(Registry::builtin(&dir).unwrap()),
+            approvals: deny_all(),
+            events,
+            agents: builtin_agents(),
+            effort: None,
+            prompt: Arc::new(|agent, _, _, _| format!("SUB:{}", agent.name)),
+            hooks: None,
+            jobs: Arc::new(Jobs::new(|_| {})),
+            isolation: None,
+        });
+        let out = task
+            .call_as("t1", json!({"task": "read the files"}))
+            .await
+            .unwrap();
+        assert!(out.text.contains("done"), "{}", out.text);
+        let seen = model.seen.lock().unwrap();
+        assert_eq!(reduced(&seen), expected, "ceiling {ceiling:?}");
+    }
+}
+
+/// What [`Spying`] saw of the conversation it wrapped.
+#[derive(Default)]
+struct Spied {
+    /// The subagent each request was made for, as [`crate::acting_subagent`] named it.
+    whose: Mutex<Vec<Option<crate::Subagent>>>,
+    /// How many times the model was told the history was reduced.
+    reductions: AtomicUsize,
+    /// How many wrappers were dropped.
+    dropped: AtomicUsize,
+}
+
+/// A wrapper that notes who each request is for and every reduction, and counts its own drop.
+struct Spying {
+    /// The model asked.
+    inner: Arc<dyn ChatModel>,
+    /// What it saw.
+    spied: Arc<Spied>,
+}
+
+#[async_trait]
+impl ChatModel for Spying {
+    /// Notes whose request it is and passes it on.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        self.spied
+            .whose
+            .lock()
+            .unwrap()
+            .push(crate::acting_subagent());
+        self.inner.complete(request, sink).await
+    }
+
+    /// Notes the reduction.
+    fn reduced(&self) {
+        self.spied.reductions.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Spying {
+    /// Counts the drop.
+    fn drop(&mut self) {
+        self.spied.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Wraps each subagent's model in a [`Spying`].
+struct Spy(Arc<Spied>);
+
+impl crate::Watch for Spy {
+    /// `model` in a spy.
+    fn watch(&self, model: Arc<dyn ChatModel>, _: &crate::Subagent) -> Arc<dyn ChatModel> {
+        Arc::new(Spying {
+            inner: model,
+            spied: self.0.clone(),
+        })
+    }
+}
+
+/// A subagent's model is wrapped for its conversation by what the conversation's models name, requests made for it say whose they are, a reduction of its history is told to the wrapper, and the wrapper is dropped when its turn ends.
+#[tokio::test]
+async fn a_subagent_conversation_is_watched() {
+    let spied = Arc::new(Spied::default());
+    let dir = scratch("task-watch");
+    for index in 0..12 {
+        std::fs::write(
+            dir.join(format!("big{index}.txt")),
+            "a line of text for the file\n".repeat(1_500),
+        )
+        .unwrap();
+    }
+    let events: Arc<EventSink> = Arc::new(|_| {});
+    let task = Task::new(TaskSettings {
+        models: crate::Models {
+            window: Some(1_000_000),
+            ceiling: Some(100_000),
+            watch: Some(Arc::new(Spy(spied.clone()))),
+            ..crate::Models::default()
+        },
+        nesting: crate::Nesting::default(),
+        model: Arc::new(Reading::default()),
+        registry: Arc::new(Registry::builtin(&dir).unwrap()),
+        approvals: deny_all(),
+        events,
+        agents: builtin_agents(),
+        effort: None,
+        prompt: Arc::new(|agent, _, _, _| format!("SUB:{}", agent.name)),
+        hooks: None,
+        jobs: Arc::new(Jobs::new(|_| {})),
+        isolation: None,
+    });
+    let out = task
+        .call_as("t1", json!({"task": "read the files"}))
+        .await
+        .unwrap();
+    assert!(out.text.contains("done"), "{}", out.text);
+    let whose = spied.whose.lock().unwrap();
+    assert!(whose.len() >= 4);
+    assert!(whose.iter().all(|who| {
+        who.as_ref()
+            .is_some_and(|who| who.kind == "task" && !who.id.is_empty())
+    }));
+    assert!(spied.reductions.load(Ordering::SeqCst) > 0);
+    assert_eq!(spied.dropped.load(Ordering::SeqCst), 1);
+    assert!(crate::acting_subagent().is_none());
+}
+
+/// A subagent's report longer than 16,000 bytes comes back cut to its start and end, with a note naming the file that holds the whole of it, in a single call and in a batch; a structured result is never cut.
+#[tokio::test]
+async fn long_reports_are_cut_and_saved_whole() {
+    let report: String = (1..=4_000).map(|n| format!("finding {n}\n")).collect();
+    let said_long = report.clone();
+    let model = Router::new(move |_| say(&said_long));
+    let (task, _log) = simple("task-long-report", model);
+    let out = task.call_as("t1", json!({"task": "alpha"})).await.unwrap();
+    assert!(out.text.len() < 17_500, "{}", out.text.len());
+    assert!(out.text.starts_with("finding 1\nfinding 2\n"));
+    assert!(out.text.contains("(Subagent kept as "));
+    assert!(out.text.contains("\n[report cut: "));
+    assert!(out.text.contains(" left out; the whole output is in "));
+    let batch = task
+        .call_as(
+            "t2",
+            json!({"tasks": [{"task": "alpha"}, {"task": "beta"}]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.text.matches("[report cut: ").count(), 2);
+    assert!(batch.text.len() < 50_000, "{}", batch.text.len());
+}
+
+/// A batch shares one budget of 48,000 bytes between its reports, while a subagent that depends on a report is given it whole when it is at most 48,000 bytes.
+#[tokio::test]
+async fn batches_share_a_budget_and_dependents_get_whole_reports() {
+    let report: String = (1..=2_500).map(|n| format!("finding {n}\n")).collect();
+    let assignments: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (said_long, kept) = (report.clone(), assignments.clone());
+    let model = Router::new(move |seen| {
+        kept.lock().unwrap().push(told(seen).to_owned());
+        if told(seen).contains("job a") && !told(seen).contains("depends") {
+            say(&said_long)
+        } else {
+            say("done")
+        }
+    });
+    let (task, _log) = simple("task-depends", model);
+    let out = task
+        .call_as(
+            "t1",
+            json!({"tasks": [
+                {"task": "job a", "id": "a"},
+                {"task": "job b", "id": "b", "depends_on": ["a"]}
+            ]}),
+        )
+        .await
+        .unwrap();
+    let given = assignments.lock().unwrap().clone();
+    let dependent = given.iter().find(|text| text.contains("job b")).unwrap();
+    assert!(dependent.contains("finding 1\nfinding 2\n"));
+    assert!(dependent.contains("finding 1250\n"));
+    assert!(dependent.contains("finding 2500\n"));
+    assert!(!dependent.contains("[report cut"));
+    assert_eq!(out.text.matches("[report cut: ").count(), 1);
+    assert!(out.text.len() < 50_000);
+}
+
+/// A wrapper that, for each request, charges `0.25` dollars to the meter captured from the request's own task, from a task spawned for the purpose, as a warm request does.
+struct Charging(Arc<dyn ChatModel>);
+
+#[async_trait]
+impl ChatModel for Charging {
+    /// Charges from a spawned task through the captured meter, then passes the request on.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        let billing = crate::Billing::capture().expect("inside a subagent's run");
+        tokio::spawn(async move {
+            billing
+                .scope(async {
+                    crate::charge(&omc_providers::Tokens::default(), Some(0.25));
+                })
+                .await;
+        })
+        .await
+        .unwrap();
+        self.0.complete(request, sink).await
+    }
+}
+
+/// Wraps each subagent's model in a [`Charging`].
+struct Charges;
+
+impl crate::Watch for Charges {
+    /// `model` in a charging wrapper.
+    fn watch(&self, model: Arc<dyn ChatModel>, _: &crate::Subagent) -> Arc<dyn ChatModel> {
+        Arc::new(Charging(model))
+    }
+}
+
+/// What a spawned task charges through a meter captured in the subagent's run counts toward that subagent's cost, and no meter is captured outside a run.
+#[tokio::test]
+async fn a_captured_meter_charges_from_another_task() {
+    assert!(crate::Billing::capture().is_none());
+    let dir = scratch("task-billing");
+    let events: Arc<EventSink> = Arc::new(|_| {});
+    let task = Task::new(TaskSettings {
+        models: crate::Models {
+            watch: Some(Arc::new(Charges)),
+            ..crate::Models::default()
+        },
+        nesting: crate::Nesting::default(),
+        model: Arc::new(Reading::default()),
+        registry: Arc::new(Registry::builtin(&dir).unwrap()),
+        approvals: deny_all(),
+        events,
+        agents: builtin_agents(),
+        effort: None,
+        prompt: Arc::new(|agent, _, _, _| format!("SUB:{}", agent.name)),
+        hooks: None,
+        jobs: Arc::new(Jobs::new(|_| {})),
+        isolation: None,
+    });
+    std::fs::write(dir.join("big0.txt"), "x\n").unwrap();
+    std::fs::write(dir.join("big1.txt"), "x\n").unwrap();
+    std::fs::write(dir.join("big2.txt"), "x\n").unwrap();
+    let out = task
+        .call_as("t1", json!({"task": "read the files"}))
+        .await
+        .unwrap();
+    assert!(out.text.contains("(Subagent cost: $"), "{}", out.text);
+    assert!(!out.text.contains("(Subagent cost: $0.00"), "{}", out.text);
+}
+
+/// A model that reads one more of 40 big files with each request of a subagent, then answers, and writes a short summary when asked for one.
+struct Grinding {
+    /// How many requests that were not for a summary were answered.
+    turns: AtomicUsize,
+}
+
+#[async_trait]
+impl ChatModel for Grinding {
+    /// Reads the next file, or answers once all of them were read.
+    async fn complete(
+        &self,
+        request: Request<'_>,
+        _sink: &mut dyn Sink,
+    ) -> Result<Reply, ProviderError> {
+        if request.system.contains("checkpoint summaries") {
+            return Ok(say("summary"));
+        }
+        let turn = self.turns.fetch_add(1, Ordering::SeqCst);
+        Ok(if turn < 40 {
+            call(
+                &format!("r{turn}"),
+                "read",
+                read_args(&format!("big{turn}.txt")),
+            )
+        } else {
+            say("done")
+        })
+    }
+}
+
+/// A subagent at the lowest ceiling, with a large prompt and its tool list, weighs its reductions as the main agent does: nothing is done at the ceiling itself, every reduction made is worth at least twice its cost, and the looks that found one not worth it are counted.
+#[tokio::test]
+async fn a_subagent_at_the_stress_ceiling_reduces_only_when_it_pays() {
+    let dir = scratch("task-stress-ceiling");
+    for index in 0..40 {
+        std::fs::write(
+            dir.join(format!("big{index}.txt")),
+            "a line of text for the file\n".repeat(1_000),
+        )
+        .unwrap();
+    }
+    let reductions = Arc::new(crate::compaction_tests::Reductions::default());
+    let events: Arc<EventSink> = Arc::new(|_| {});
+    let task = Task::new(TaskSettings {
+        models: crate::Models {
+            window: Some(1_000_000),
+            ceiling: Some(50_000),
+            ..crate::Models::default()
+        },
+        nesting: crate::Nesting::default(),
+        model: Arc::new(Grinding {
+            turns: AtomicUsize::new(0),
+        }),
+        registry: Arc::new(Registry::builtin(&dir).unwrap()),
+        approvals: deny_all(),
+        events,
+        agents: builtin_agents(),
+        effort: None,
+        prompt: Arc::new(|_, _, _, _| "s".repeat(48_000)),
+        hooks: Some(reductions.clone()),
+        jobs: Arc::new(Jobs::new(|_| {})),
+        isolation: None,
+    });
+    let out = task
+        .call_as("t1", json!({"task": "read the files"}))
+        .await
+        .unwrap();
+    assert!(out.text.contains("done"), "{}", out.text);
+    let told = reductions.told.lock().unwrap().clone();
+    assert!(!told.is_empty());
+    for reduction in &told {
+        let forecast = reduction.forecast.expect("weighed");
+        assert!(forecast.saving >= 2 * forecast.cost, "{reduction:?}");
+    }
+    assert!(told[0].tokens_before > 50_000, "{:?}", told[0]);
+    assert!(
+        reductions
+            .declined
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    );
 }

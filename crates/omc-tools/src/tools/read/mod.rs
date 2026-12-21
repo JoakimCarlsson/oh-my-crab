@@ -14,10 +14,15 @@ mod lines;
 mod listing;
 mod media;
 
+pub(crate) use lines::{MAX_BYTES, MAX_LINE_CHARS, MAX_LINES, clip};
+pub(crate) use listing::hides_entries;
+
 pub use audio::{
     AUDIO_FORMATS, Audio, AudioFormat, MAX_AUDIO_BYTES, attached_audio, audio_media_type,
 };
+pub use lines::{CONTINUES as READ_CONTINUES, LINE_CUT as READ_LINE_CUT};
 pub use media::{attached_image, encoded_image};
+pub use web::PAGE_CUT as READ_PAGE_CUT;
 mod outline;
 mod selector;
 mod shrink;
@@ -173,7 +178,7 @@ impl Tool for Read {
          tag; pass that tag and those line numbers to edit.\n\
          - Pick lines with a suffix on the path: file:50 or file:50- (from line 50), \
          file:50-200 (inclusive), file:50+150 (150 lines from 50), file:-60 (last 60), \
-         file:5-16,960-973 (several ranges). Reads stop at 2000 lines or 50 KB with a note \
+         file:5-16,960-973 (several ranges). Reads stop at 2000 lines or 50 KB (600 lines or 20 KB for web pages and GitHub) with a note \
          saying how to continue.\n\
          - Code files of 200 lines or more (Rust, Go, TypeScript, JavaScript, Python, C, C++, \
          Java, Lua) read without a selector come back as an outline: signatures, types, \

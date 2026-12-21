@@ -51,6 +51,22 @@ tells the model which mode it is in. In the sandbox a program can still reach
 the network, and through it services that change things; the sandbox only
 keeps the file system as it is.
 
+## Result size
+
+What a subagent says last is all the caller sees, and it stays in the caller's
+conversation, so the prompts of the built-in kinds ask for a compact report of
+about 1,500 words: what changed, how it was checked and what is open for a
+worker, `path:line` for every claim for a scout, findings by severity for a
+reviewer. A result over 16,000 bytes, of a single call, from `wait` and from a
+long-lived subagent, comes back as its first 12,000 and its last 4,000 bytes
+with a note naming the lines left out and the file where the whole text is
+saved, which the caller reads with `read`. A batch shares one budget of 48,000
+bytes: each report gets its share, at least 3,000 bytes, cut the same way. A
+subagent that `depends_on` another is given that report whole when it is at
+most 48,000 bytes, since it starts with an empty context. When nothing can be
+saved, reports are shown whole up to 48,000 bytes. A structured result is never
+cut.
+
 ## Follow-ups
 
 A subagent that finished is kept in memory with its whole conversation, and

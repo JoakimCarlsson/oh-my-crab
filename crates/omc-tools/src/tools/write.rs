@@ -10,6 +10,9 @@ use crate::language::{Languages, Written, settle};
 use crate::tool::{marked_lines, parse_args};
 use crate::{Sandbox, Subject, Tool, ToolError, ToolOutput};
 
+/// Fewest lines an existing file has for an overwrite that keeps most of it to be pointed at `edit`.
+const HINT_MIN_LINES: usize = 20;
+
 /// Creates a file or replaces its whole content.
 pub struct Write {
     /// The directory paths are confined to.
@@ -55,7 +58,8 @@ impl Tool for Write {
     /// Describes the tool to the model.
     fn description(&self) -> &'static str {
         "Create a file, or overwrite it completely, with the given content. Missing parent \
-         directories are created. Prefer edit for changing part of an existing file. The user \
+         directories are created. Prefer edit for changing part of an existing file. The result gives the new \
+         snapshot tag, so edit can follow without a read. The user \
          is asked to approve each write.\n\
          Overwriting a generated file (a generator's banner near the top, generated names like \
          *.pb.go, or a lockfile) is refused: change its source or generator instead, and set \
@@ -115,7 +119,7 @@ impl Tool for Write {
             formatted: false,
         };
         let sandbox = self.sandbox.clone();
-        let mut text = tokio::task::spawn_blocking(move || {
+        let (mut text, span) = tokio::task::spawn_blocking(move || {
             check(&sandbox, &path, &args)?;
             prepare(&sandbox, &path, &args)
         })
@@ -128,14 +132,18 @@ impl Tool for Write {
             std::slice::from_mut(&mut file),
         )
         .await;
-        self.sandbox
-            .note_shown(&file.path, &tag(file.text.as_bytes()));
+        let shown = tag(file.text.as_bytes());
+        self.sandbox.note_shown(&file.path, &shown);
         if file.formatted {
             text.push_str(&format!(
-                "; formatted by the language server to {} bytes, tag {}",
-                file.text.len(),
-                tag(file.text.as_bytes())
+                "; formatted by the language server to {} bytes, tag {shown}",
+                file.text.len()
             ));
+        } else {
+            text.push_str(&format!(", tag {shown}"));
+        }
+        if let Some(hint) = span.filter(|_| !file.formatted) {
+            text.push_str(&hint.sentence());
         }
         if !diagnostics.is_empty() {
             text.push_str("\n\n");
@@ -172,13 +180,18 @@ fn check(sandbox: &Sandbox, path: &std::path::Path, args: &Args) -> Result<(), T
 
 /// Prepares the write of `args.content` to `path`, creating missing parent
 /// directories on the disk unless the client writes the file, and returns the
-/// report of the write.
+/// report of the write, with how the content differs from the old file when it
+/// keeps most of a file read from the disk.
 ///
 /// # Errors
 ///
 /// Returns [`ToolError::Failed`] when `path` is a directory and
 /// [`ToolError::Io`] when the folders cannot be made.
-fn prepare(sandbox: &Sandbox, path: &std::path::Path, args: &Args) -> Result<String, ToolError> {
+fn prepare(
+    sandbox: &Sandbox,
+    path: &std::path::Path,
+    args: &Args,
+) -> Result<(String, Option<Hint>), ToolError> {
     if path.is_dir() {
         return Err(ToolError::Failed(format!(
             "{} is a directory, not a file",
@@ -186,17 +199,76 @@ fn prepare(sandbox: &Sandbox, path: &std::path::Path, args: &Args) -> Result<Str
         )));
     }
     let existed = path.exists();
+    let span = if existed && !sandbox.serves_files() {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|old| rewrite_hint(&old, &args.content))
+    } else {
+        None
+    };
     if !sandbox.serves_files()
         && let Some(parent) = path.parent()
     {
         std::fs::create_dir_all(parent)?;
     }
     let verb = if existed { "Overwrote" } else { "Created" };
-    Ok(format!(
-        "{verb} {} ({} bytes)",
-        args.path,
-        args.content.len()
+    Ok((
+        format!("{verb} {} ({} bytes)", args.path, args.content.len()),
+        span,
     ))
+}
+
+/// How a write that keeps most of an existing file differs from it.
+#[derive(Debug, PartialEq, Eq)]
+enum Hint {
+    /// The lines of the old file from the first to the last, 1-indexed, differ.
+    Differ(usize, usize),
+    /// The old text is unchanged and new lines were inserted after this line of it; 0 is the top.
+    Insert(usize),
+}
+
+/// Phrasing the hint.
+impl Hint {
+    /// The sentence that tells the model to use `edit` next time.
+    fn sentence(&self) -> String {
+        match self {
+            Self::Differ(first, last) => format!(
+                ". Only lines {first}-{last} of the old file differ; next time `edit` those lines instead of rewriting the file."
+            ),
+            Self::Insert(line) => format!(
+                ". The old text is unchanged; next time insert the new lines after line {line} with `edit` instead of rewriting the file."
+            ),
+        }
+    }
+}
+
+/// How `new` differs from `old`, when `old` has at least [`HINT_MIN_LINES`] lines, `new` is at most twice as long and the lines they share at the same position from the start and from the end make up at least 70% of `old`; none when it is smaller, mostly rewritten, grown more, or unchanged.
+fn rewrite_hint(old: &str, new: &str) -> Option<Hint> {
+    let total = old.lines().count();
+    let new_total = new.lines().count();
+    if total < HINT_MIN_LINES || new_total > total * 2 {
+        return None;
+    }
+    let head = old
+        .lines()
+        .zip(new.lines())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = old
+        .lines()
+        .rev()
+        .zip(new.lines().rev())
+        .take(total.min(new_total) - head)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if (head + tail) * 10 < total * 7 {
+        return None;
+    }
+    match head + tail {
+        kept if kept == total && new_total == total => None,
+        kept if kept == total => Some(Hint::Insert(head)),
+        _ => Some(Hint::Differ(head + 1, total - tail)),
+    }
 }
 
 #[cfg(test)]
@@ -295,7 +367,10 @@ mod tests {
             .call(json!({ "path": "m.rs", "content": "fn x() {}\n" }))
             .await
             .unwrap();
-        assert_eq!(out.text, "Overwrote m.rs (10 bytes)");
+        assert_eq!(
+            out.text,
+            format!("Overwrote m.rs (10 bytes), tag {}", tag(b"fn x() {}\n"))
+        );
     }
 
     /// Overwriting a generated file is refused unless allowed; creating a file
@@ -356,5 +431,131 @@ mod tests {
     /// A `write` tool rooted at `dir` with no language service.
     fn tool_without_languages(dir: &std::path::Path) -> (Write, std::path::PathBuf) {
         (Write::new(Sandbox::new(dir).unwrap()), dir.to_path_buf())
+    }
+
+    /// The result of a write gives the new tag, which an `edit` then accepts without a read.
+    #[tokio::test]
+    async fn the_result_gives_the_tag() {
+        let (tool, dir) = tool("write-tag");
+        let created = tool
+            .call(json!({ "path": "t.txt", "content": "one\n" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            created.text,
+            format!("Created t.txt (4 bytes), tag {}", tag(b"one\n"))
+        );
+        let overwritten = tool
+            .call(json!({ "path": "t.txt", "content": "two\n" }))
+            .await
+            .unwrap();
+        assert_eq!(
+            overwritten.text,
+            format!("Overwrote t.txt (4 bytes), tag {}", tag(b"two\n"))
+        );
+        let edit = crate::tools::Edit::new(Sandbox::new(&dir).unwrap());
+        let out = edit
+            .call(json!({ "files": [{ "path": "t.txt", "tag": tag(b"two\n"), "ops": [{ "op": "replace", "line": 1, "text": "three" }] }] }))
+            .await;
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    /// A rewrite that keeps most of a long file points at the lines that changed; small files, rewrites and new files get no hint.
+    #[tokio::test]
+    async fn a_rewrite_of_most_of_the_same_file_is_pointed_at_edit() {
+        let (tool, _dir) = tool("write-hint");
+        let lines = |changed: &[usize]| -> String {
+            (1..=30)
+                .map(|n| {
+                    if changed.contains(&n) {
+                        format!("new{n}\n")
+                    } else {
+                        format!("l{n}\n")
+                    }
+                })
+                .collect()
+        };
+        tool.call(json!({ "path": "a.txt", "content": lines(&[]) }))
+            .await
+            .unwrap();
+        let out = tool
+            .call(json!({ "path": "a.txt", "content": lines(&[10, 12]) }))
+            .await
+            .unwrap();
+        assert!(
+            out.text.ends_with(
+                ". Only lines 10-12 of the old file differ; next time `edit` those lines instead of rewriting the file."
+            ),
+            "{}",
+            out.text
+        );
+        let all: Vec<usize> = (1..=30).collect();
+        let out = tool
+            .call(json!({ "path": "a.txt", "content": lines(&all) }))
+            .await
+            .unwrap();
+        assert!(!out.text.contains("Only lines"), "{}", out.text);
+        tool.call(json!({ "path": "b.txt", "content": "a\nb\n" }))
+            .await
+            .unwrap();
+        let out = tool
+            .call(json!({ "path": "b.txt", "content": "a\nc\n" }))
+            .await
+            .unwrap();
+        assert!(!out.text.contains("Only lines"), "{}", out.text);
+    }
+
+    /// The hint names the old lines that differ, or the line after which new lines were inserted when the old text is unchanged; it is not given for small files, mostly rewritten ones, files that more than double, or identical text.
+    #[test]
+    fn measures_the_change() {
+        let old: String = (1..=20).map(|n| format!("{n}\n")).collect();
+        let new = old.replace("\n10\n", "\nten\n");
+        assert_eq!(rewrite_hint(&old, &new), Some(Hint::Differ(10, 10)));
+        assert_eq!(rewrite_hint(&old, &old), None);
+        assert_eq!(rewrite_hint(&old, "x\n"), None);
+        assert_eq!(rewrite_hint("a\nb\n", "a\nc\n"), None);
+        let middle = old.replace("\n10\n", "\n10\nextra\n");
+        assert_eq!(rewrite_hint(&old, &middle), Some(Hint::Insert(10)));
+        let top = format!("first\n{old}");
+        assert_eq!(rewrite_hint(&old, &top), Some(Hint::Insert(0)));
+        let append = format!("{old}last\n");
+        assert_eq!(rewrite_hint(&old, &append), Some(Hint::Insert(20)));
+        let doubled = format!("{old}{old}x\n");
+        assert_eq!(rewrite_hint(&old, &doubled), None);
+    }
+
+    /// The result words the hint for each kind of change.
+    #[tokio::test]
+    async fn the_hint_is_worded_for_the_kind_of_change() {
+        let (tool, _dir) = tool("write-hint-words");
+        let old: String = (1..=20).map(|n| format!("{n}\n")).collect();
+        tool.call(json!({ "path": "a.txt", "content": old }))
+            .await
+            .unwrap();
+        let appended = tool
+            .call(json!({ "path": "a.txt", "content": format!("{old}last\n") }))
+            .await
+            .unwrap();
+        assert!(
+            appended.text.ends_with(
+                ". The old text is unchanged; next time insert the new lines after line 20 with `edit` instead of rewriting the file."
+            ),
+            "{}",
+            appended.text
+        );
+        tool.call(json!({ "path": "a.txt", "content": old }))
+            .await
+            .unwrap();
+        let changed = tool
+            .call(json!({ "path": "a.txt", "content": old.replace("\n5\n", "\nfive\n") }))
+            .await
+            .unwrap();
+        assert!(
+            changed.text.ends_with(
+                ". Only lines 5-5 of the old file differ; next time `edit` those lines instead of rewriting the file."
+            ),
+            "{}",
+            changed.text
+        );
     }
 }

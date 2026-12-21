@@ -272,3 +272,34 @@ impl crate::TerminalService for FakeTerminals {
         })
     }
 }
+
+/// A tool that stands in for one of a tool server, with a fixed name and a description of any length.
+pub struct Served {
+    /// The name the model calls it by.
+    pub name: &'static str,
+    /// Its description.
+    pub description: String,
+}
+
+#[async_trait::async_trait]
+impl crate::Tool for Served {
+    /// Returns the name it was made with.
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Returns the description it was made with.
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// Returns a schema with one string argument.
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}})
+    }
+
+    /// Answers with its name.
+    async fn call(&self, _: serde_json::Value) -> Result<crate::ToolOutput, crate::ToolError> {
+        Ok(crate::ToolOutput::new(self.name.to_owned()))
+    }
+}

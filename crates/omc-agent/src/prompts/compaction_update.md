@@ -1,21 +1,22 @@
-The conversation above is what happened after the summary in <previous-summary>. Write the summary again so that it covers both:
+The conversation above is what happened after the summary in <previous-summary>. Write one new summary that REPLACES the previous one and covers both. Do not append to it: merge and condense, so that the new summary stays within about 3,000 tokens (12,000 characters) however many times it has been rewritten.
 
-- Keep everything in the previous summary that still matters; drop only what is no longer relevant.
+- Keep what still matters from the previous summary and drop what no longer does: finished work becomes one line, resolved errors and settled decisions shrink or go.
 - Add the new progress, decisions and context.
-- Move work that is now finished from "In progress" to "Done", and bring "Next steps" up to date.
+- Move finished work from "In progress" to "Done", and bring "Next steps" up to date.
 - Keep file paths, function names, commands and error messages exactly as they appear.
+- The files read and the files changed are listed for the agent separately; do not list the files that were only read.
 
 Use exactly these sections:
 
-## Goal
-The goals from the previous summary, and any new ones.
+## Goal and constraints
+The goals, requirements, constraints and preferences, old and new, or "(none)".
 
-## Constraints and preferences
-- The previous ones, and any new ones, or "(none)".
+## Decisions
+- **Decision**: why it was made.
 
 ## Progress
 ### Done
-- [x] What was done before and what was done since.
+- [x] What was done, condensed.
 
 ### In progress
 - [ ] Work under way now.
@@ -23,13 +24,14 @@ The goals from the previous summary, and any new ones.
 ### Blocked
 - What blocks progress now, or "(none)".
 
-## Key decisions
-- **Decision**: why it was made, earlier decisions included.
+## Files changed
+- `exact/path`: what was changed in it, or "(none)".
+
+## Open errors
+- Errors, failing tests and warnings still unresolved, exactly as they appear, or "(none)".
+
+## Unanswered question
+The user's last question or request that has not been answered or done yet, word for word, or "(none)".
 
 ## Next steps
 1. What should happen next, in order.
-
-## Critical context
-- Facts, data, examples and references needed to carry on, or "(none)".
-
-Be brief in every section.

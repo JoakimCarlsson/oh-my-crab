@@ -40,12 +40,16 @@ struct State {
     effort: Option<Effort>,
     /// Whether the agent has the checkpoint and rewind tools.
     checkpoints: bool,
+    /// The most tokens the context may reach before it is reduced, whatever the model's window; none for no ceiling.
+    ceiling: Option<u64>,
     /// Whether the files are kept before and after each turn.
     snapshots: bool,
     /// How long the provider is asked to keep the prompt cache entries requests write.
     retention: Retention,
     /// Whether the prompt cache is kept warm while the agent waits.
     warming: bool,
+    /// Whether the conversation was closed, which nothing is kept warm for any more.
+    closed: bool,
     /// Whether the agent has its memory, when the conversation has memories to reach.
     memory: bool,
     /// The memories of the conversation's project and of the user, when memory is not turned off for the process.
@@ -92,6 +96,8 @@ pub(crate) struct Shared {
     pub(crate) queue: Queue,
     /// The text of the reply being written, which the saved history does not hold until the reply is whole; kept so that a turn stopped midway keeps what it had said.
     pub(crate) streamed: Arc<Mutex<String>>,
+    /// Whether the conversation has a language server to ask about code.
+    language_servers: std::sync::atomic::AtomicBool,
     /// Whether the client said, when it opened the conversation, that it shows exhibits, so that the agent is given the `show` tool.
     exhibits: std::sync::atomic::AtomicBool,
     /// The conversation's name and the history it is saved in.
@@ -106,6 +112,8 @@ pub(crate) struct Shared {
     tree: Mutex<Option<Arc<str>>>,
     /// What keeps the prompt cache warm.
     pub(crate) warmer: Arc<Warmer>,
+    /// What the warm requests of every conversation of the process may cost in an hour, shared by all of them.
+    warm_budget: Mutex<Arc<crate::warmer::Budget>>,
     /// The goal the agent works toward across turns, when the reader set one.
     pub(crate) goals: crate::goal::Goals,
     /// Whether a second model reviews plans and goal completions, and where the plan stands in its round of review.
@@ -175,6 +183,7 @@ impl Shared {
             given_languages: given,
             queue: Queue::default(),
             streamed: Arc::default(),
+            language_servers: std::sync::atomic::AtomicBool::new(false),
             exhibits: std::sync::atomic::AtomicBool::new(false),
             out,
             approvals: Arc::new(Approvals::new(questions.clone(), false)),
@@ -203,14 +212,17 @@ impl Shared {
                 effort: None,
                 checkpoints: false,
                 snapshots: true,
+                ceiling: Some(omc_agent::DEFAULT_CEILING),
                 retention: Retention::Short,
                 warming: true,
+                closed: false,
                 memory: true,
                 memories: None,
             }),
             prefix: Mutex::new(None),
             tree: Mutex::new(None),
             warmer: Arc::new(Warmer::default()),
+            warm_budget: Mutex::new(crate::warmer::process_budget()),
             trace,
             goals: crate::goal::Goals::default(),
             reviews: crate::review::Reviews::default(),
@@ -388,6 +400,18 @@ impl Shared {
         let _ = self.out.send(event);
     }
 
+    /// Records whether the conversation being opened has a language server to ask about code: the program running it gave one, the client answers such questions, or a server of the harness's own is installed for a language the project is written in.
+    pub(crate) fn set_language_servers(&self, present: bool) {
+        self.language_servers
+            .store(present, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether the conversation has a language server to ask about code, which is when `lsp` stays on the tool list.
+    pub(crate) fn has_language_servers(&self) -> bool {
+        self.language_servers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Records whether the client of the conversation being opened shows exhibits.
     pub(crate) fn set_exhibits(&self, exhibits: bool) {
         self.exhibits
@@ -398,20 +422,22 @@ impl Shared {
     pub(crate) fn exhibits(&self) -> bool {
         self.exhibits.load(std::sync::atomic::Ordering::Relaxed)
     }
-
+    /// Records that the conversation is open with `provider`, `models` and `model`, in the mode `mode`; the system prompt, tools and workspace outline of a conversation opened before are forgotten, its cache is no longer kept warm, what warming cost it and how its idle periods went are forgotten with it, and background runs may wake the conversation again until a saved choice says otherwise.
     /// Records that the conversation is open with `provider`, `models` and `model`, in the mode `mode`; the system prompt, tools and workspace outline of a conversation opened before are forgotten and its cache is no longer kept warm, and background runs may wake the conversation again until a saved choice says otherwise.
     pub(crate) fn open(&self, provider: Provider, models: Vec<String>, model: String, mode: Mode) {
         *self.prefix.lock().unwrap_or_else(|held| held.into_inner()) = None;
         *self.tree.lock().unwrap_or_else(|held| held.into_inner()) = None;
-        self.warmer.stop();
+        self.warmer.reset();
         self.state(|state| {
             state.opened = true;
+            state.closed = false;
             state.provider = Some(provider);
             state.models = models;
             state.model = model;
             state.plan_model = None;
             state.mode = mode;
             state.resume = mode;
+            state.ceiling = Some(omc_agent::DEFAULT_CEILING);
         });
         self.plans.set_approved(None);
         self.plans.set_autosave(false);
@@ -438,6 +464,7 @@ impl Shared {
                 review: self.reviews.enabled(),
                 fusion: self.fusion(),
                 subagent_budget: self.roster.budget(),
+                ceiling: (!omc_agent::ceiling_pinned()).then_some(state.ceiling),
                 snapshots: state.snapshots,
                 background_wake: self.jobs.waking(),
                 retention: omc_providers::cache_ttl(provider, &state.model, Retention::Long)
@@ -634,6 +661,21 @@ impl Shared {
         self.checkpoint.clear();
     }
 
+    /// The most tokens the context may reach before it is reduced, as the conversation's setting says; none for no ceiling. The environment may override it: see [`Shared::context_ceiling`].
+    pub(crate) fn ceiling_setting(&self) -> Option<u64> {
+        self.state(|state| state.ceiling)
+    }
+
+    /// The most tokens the context of the turns that start now, and of their subagents, may reach before it is reduced: what `OMC_CONTEXT_CEILING` says when it is set, else the conversation's setting; none for no ceiling.
+    pub(crate) fn context_ceiling(&self) -> Option<u64> {
+        omc_agent::ceiling_in_effect(self.ceiling_setting())
+    }
+
+    /// Sets the context ceiling of the turns that start from now on; none for no ceiling.
+    pub(crate) fn set_ceiling(&self, ceiling: Option<u64>) {
+        self.state(|state| state.ceiling = ceiling);
+    }
+
     /// Whether the files are kept before and after each turn.
     pub(crate) fn snapshots(&self) -> bool {
         self.state(|state| state.snapshots)
@@ -676,6 +718,40 @@ impl Shared {
     /// Asks the provider to keep the prompt cache entries of the requests from now on as long as `retention` says.
     pub(crate) fn set_retention(&self, retention: Retention) {
         self.state(|state| state.retention = retention);
+    }
+
+    /// Ends the conversation for good: nothing is kept warm for it from now on, and what was is no longer.
+    pub(crate) fn close(&self) {
+        self.state(|state| state.closed = true);
+        self.warmer.stop();
+    }
+
+    /// What the warm requests of every conversation of the process share, which caps what they cost in an hour.
+    pub(crate) fn warm_budget(&self) -> Arc<crate::warmer::Budget> {
+        self.warm_budget
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Has the conversation's warm requests counted against `budget` instead of the process's, so that a test sees the cap without the others'.
+    #[cfg(test)]
+    pub(crate) fn set_warm_budget(&self, budget: Arc<crate::warmer::Budget>) {
+        *self
+            .warm_budget
+            .lock()
+            .unwrap_or_else(|held| held.into_inner()) = budget;
+    }
+
+    /// Whether the conversation was closed, as [`Shared::close`] tells, and not opened again since.
+    pub(crate) fn closed(&self) -> bool {
+        self.state(|state| state.closed)
+    }
+
+    /// Marks the conversation closed without stopping its warmer, as a conversation closed while something else still holds its state may be found.
+    #[cfg(test)]
+    pub(crate) fn mark_closed(&self) {
+        self.state(|state| state.closed = true);
     }
 
     /// Whether the prompt cache is kept warm while the agent waits.
@@ -1034,6 +1110,9 @@ mod tests {
         assert!(!shared.exhibits());
         shared.set_exhibits(true);
         assert!(shared.exhibits());
+        assert!(!shared.has_language_servers());
+        shared.set_language_servers(true);
+        assert!(shared.has_language_servers());
         let exhibit = Exhibit {
             id: "call-1".to_owned(),
             title: "Flow".to_owned(),

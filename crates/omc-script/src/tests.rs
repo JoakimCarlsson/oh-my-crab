@@ -444,3 +444,55 @@ async fn outside_the_loop_there_are_no_tools() {
         .unwrap();
     assert_eq!(output.text, "0");
 }
+
+/// A tool that stands in for one of a tool server.
+struct Served(&'static str);
+
+#[async_trait]
+impl Tool for Served {
+    /// Returns the name it was made with.
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    /// Describes the tool.
+    fn description(&self) -> &str {
+        "Does a thing."
+    }
+
+    /// Takes nothing.
+    fn schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Answers with its name.
+    async fn call(&self, _: Value) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::new(self.0.to_owned()))
+    }
+}
+
+/// Hidden tools are named in the description, a tool server's as one pattern with their number, with the truth that a script may call them without loading them; they are exposed to scripts like the listed ones.
+#[test]
+fn hidden_tools_are_grouped_and_callable_without_loading() {
+    let mut tools = Registry::builtin(scratch("hidden-listing")).unwrap();
+    for name in ["mcp__a__one", "mcp__a__two", "mcp__b__one"] {
+        tools.register(Served(name));
+        tools.defer_named(name);
+    }
+    tools.defer_named("eval");
+    let script = Script::with_tools(Spill::disabled(), &tools);
+    let description = script.description();
+    assert!(
+        description
+            .contains("Hidden from your tool list: `eval`, `mcp__a__*` (2), `mcp__b__*` (1)."),
+        "{description}"
+    );
+    assert!(description.contains("as `tools.<name>(args)`, without loading them first"));
+    assert!(!description.contains("mcp__a__one"));
+    for name in ["eval", "mcp__a__one", "mcp__a__two", "mcp__b__one"] {
+        assert!(
+            script.exposed().iter().any(|exposed| exposed == name),
+            "{name}"
+        );
+    }
+}

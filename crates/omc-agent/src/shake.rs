@@ -10,16 +10,13 @@ use crate::compaction::{
 use crate::plans;
 use crate::pruning::{KEPT_TOOLS, seen};
 
-/// The fewest tokens a shake must save to be worth breaking the provider's prompt cache for.
-const MIN_SAVINGS: u64 = 4_000;
-
 /// The fewest tokens a tool output must take to be left out.
 const MIN_OUTPUT_TOKENS: u64 = 100;
 
 /// The fewest tokens a fenced block must take to be cut out.
 const MIN_BLOCK_TOKENS: u64 = 400;
 
-/// The shake that makes room in `history`, keeping about `keep` tokens of the most recent messages as they are: every tool output of at least [`MIN_OUTPUT_TOKENS`] tokens older than those that the model has seen and that is not from one of [`KEPT_TOOLS`], and every fenced block of at least [`MIN_BLOCK_TOKENS`] tokens in an older prompt or reply, except the first message of a fresh context window opened for an approved plan, which holds the plan. Nothing when that saves less than [`MIN_SAVINGS`] tokens.
+/// The shake that makes room in `history`, keeping about `keep` tokens of the most recent messages as they are: every tool output of at least [`MIN_OUTPUT_TOKENS`] tokens older than those that the model has seen and that is not from one of [`KEPT_TOOLS`], and every fenced block of at least [`MIN_BLOCK_TOKENS`] tokens in an older prompt or reply, except the first message of a fresh context window opened for an approved plan, which holds the plan. Nothing when that saves nothing.
 pub(crate) fn shake(history: &[Message], keep: u64) -> Option<Pruning> {
     let live = live(history);
     let hidden = hidden(history);
@@ -63,10 +60,10 @@ pub(crate) fn shake(history: &[Message], keep: u64) -> Option<Pruning> {
             _ => {}
         }
     }
-    (saved >= MIN_SAVINGS && (!elided.is_empty() || !excised.is_empty())).then_some(Pruning {
+    (saved > 0 && (!elided.is_empty() || !excised.is_empty())).then_some(Pruning {
         elided,
         excised,
-        tokens_after: 0,
+        ..Pruning::default()
     })
 }
 
