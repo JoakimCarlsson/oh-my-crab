@@ -128,7 +128,7 @@ impl Spill {
     /// Marks the folder as written to now, when it exists, so that [`Spill::prune`] keeps it while its conversation is in use again.
     pub fn touch(&self) {
         if let Some(dir) = &self.dir
-            && let Ok(folder) = File::open(dir)
+            && let Ok(folder) = open_folder(dir)
         {
             let _ = folder.set_modified(SystemTime::now());
         }
@@ -214,6 +214,22 @@ fn last_written(path: &Path) -> Option<SystemTime> {
         .filter_map(|entry| entry.metadata().and_then(|m| m.modified()).ok())
         .max();
     Some(newest.map_or(own, |newest| newest.max(own)))
+}
+
+/// Opens the folder `dir` so that its modification time can be set; on Windows that takes the backup-semantics flag and the right to write attributes, which a plain open of a folder lacks.
+///
+/// # Errors
+///
+/// Fails when the folder cannot be opened.
+fn open_folder(dir: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0200_0000).access_mode(0x0100);
+    }
+    options.open(dir)
 }
 
 /// Makes the folder `dir` and any missing parents, readable by the user alone on Unix, and narrows an existing folder to the user alone as well.
@@ -319,18 +335,12 @@ mod tests {
     /// Sets when `path`, a file or folder, was last written to `days` days ago; on Windows a folder is opened with backup semantics and the right to change its times, the only way it opens at all.
     fn age(path: &Path, days: u64) {
         let then = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
-        let mut options = std::fs::OpenOptions::new();
-        if path.is_dir() {
-            options.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt as _;
-                options.custom_flags(0x0200_0000).access_mode(0x0100);
-            }
+        let file = if path.is_dir() {
+            open_folder(path)
         } else {
-            options.write(true);
-        }
-        options.open(path).unwrap().set_modified(then).unwrap();
+            std::fs::OpenOptions::new().write(true).open(path)
+        };
+        file.unwrap().set_modified(then).unwrap();
     }
 
     /// Folders go when nothing in them was written for the age; a folder
