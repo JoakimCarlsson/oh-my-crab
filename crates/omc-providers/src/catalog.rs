@@ -5,12 +5,13 @@
 //! see `catalog/LICENSE`). A fresher copy in the same format, kept in crab's
 //! cache folder as `models.json`, takes the place of the snapshot's entries for
 //! every provider it describes. [`refresh`] downloads that copy at most once a
-//! day, unless `OMC_MODELS_REFRESH` turns it off; nothing ever waits on it, and
+//! day, unless `OMC_MODELS_REFRESH` turns it off, and the catalog in use is read
+//! again from it; nothing ever waits on it, and
 //! crab works offline with the snapshot alone.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -163,19 +164,31 @@ pub(crate) struct Snapshot {
     pub providers: BTreeMap<String, BTreeMap<String, Entry>>,
 }
 
+/// The catalog in use, read on first use and again after [`refresh`] downloads a fresher copy.
+static CATALOG: RwLock<Option<Arc<Snapshot>>> = RwLock::new(None);
+
 /// The catalog in use: the bundled snapshot with the cached copy's providers put in place of its own.
-fn loaded() -> &'static Snapshot {
-    static CATALOG: OnceLock<Snapshot> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let mut catalog: Snapshot = serde_json::from_str(BUNDLED).unwrap_or_default();
-        if let Some(cached) = cache_path()
-            .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
-        {
-            catalog.providers.extend(cached.providers);
-        }
-        catalog
-    })
+fn loaded() -> Arc<Snapshot> {
+    if let Some(catalog) = CATALOG.read().ok().and_then(|held| held.clone()) {
+        return catalog;
+    }
+    let catalog = Arc::new(read_catalog());
+    if let Ok(mut held) = CATALOG.write() {
+        *held = Some(catalog.clone());
+    }
+    catalog
+}
+
+/// The bundled snapshot with the providers of the cached copy, when there is one, put in place of its own.
+fn read_catalog() -> Snapshot {
+    let mut catalog: Snapshot = serde_json::from_str(BUNDLED).unwrap_or_default();
+    if let Some(cached) = cache_path()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
+    {
+        catalog.providers.extend(cached.providers);
+    }
+    catalog
 }
 
 /// The file the downloaded copy of the catalog is kept in: `models.json` in crab's cache folder.
@@ -248,18 +261,18 @@ pub(crate) fn find(provider: Provider, model: &str) -> Option<Entry> {
     let catalog = loaded();
     sources_of(provider.def().id)
         .iter()
-        .find_map(|source| find_in(catalog, source, model))
+        .find_map(|source| find_in(&catalog, source, model))
 }
 
 /// The catalog's entry for the Claude model at the heart of `id` as Anthropic itself serves it, whichever host's form `id` is written in.
 pub(crate) fn claude(id: &str) -> Option<Entry> {
     let catalog = loaded();
-    find_in(catalog, "anthropic", id).or_else(|| find_in(catalog, "anthropic", claude_id(id)))
+    find_in(&catalog, "anthropic", id).or_else(|| find_in(&catalog, "anthropic", claude_id(id)))
 }
 
 /// The catalog's entry for `id` as OpenAI itself serves it, which is how Codex serves the same models.
 pub(crate) fn openai(id: &str) -> Option<Entry> {
-    find_in(loaded(), "openai", id)
+    find_in(&loaded(), "openai", id)
 }
 
 /// The ids the catalog lists for the provider `source`, in the catalog's order.
@@ -471,7 +484,7 @@ fn stale(path: &std::path::Path) -> bool {
         .is_none_or(|age| age > REFRESH_AFTER)
 }
 
-/// Downloads the catalog into crab's cache folder when the copy there is missing or more than a day old, for the processes started after this one.
+/// Downloads the catalog into crab's cache folder when the copy there is missing or more than a day old, and has this process read the catalog again from it.
 ///
 /// Nothing happens when `OMC_MODELS_REFRESH` is off or there is no cache
 /// folder. The catalog is read from `OMC_MODELS_URL` when set, else from
@@ -497,7 +510,11 @@ pub async fn refresh() {
     if snapshot.providers.is_empty() {
         return;
     }
-    let _ = write_atomically(&path, render(&snapshot).as_bytes());
+    if write_atomically(&path, render(&snapshot).as_bytes()).is_ok()
+        && let Ok(mut held) = CATALOG.write()
+    {
+        *held = None;
+    }
 }
 
 /// The body of a successful GET of `url`.

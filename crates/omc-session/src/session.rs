@@ -452,6 +452,7 @@ impl Session {
             additional_directories,
             system_prompt,
         } = opening;
+        refresh_catalog();
         let provider = provider.as_str();
         self.shared.set_home(home);
         let Some(provider) = Provider::from_id(provider) else {
@@ -669,6 +670,15 @@ impl Session {
         self.shared
             .save_fact("directory", &serde_json::json!(directory));
         self.say(Event::Commands(commands));
+        if self.history.is_empty()
+            && let Some((provider, model)) = self.shared.model()
+        {
+            self.say(Event::Used(omc_wire::Usage {
+                used: 0,
+                size: omc_providers::context_window(provider, &model),
+                written: 0,
+            }));
+        }
         let saved = self
             .journal
             .as_ref()
@@ -2079,6 +2089,28 @@ pub fn history(id: &str, folder: Option<PathBuf>) -> Result<omc_wire::Conversati
         branches: crate::translate::branches(&saved.branches),
         spent,
     })
+}
+
+/// Brings the model catalog up to date when its cached copy is more than a day old, on a thread of its own so that no conversation waits on the download and closing one does not cut it short; the conversations opened after it ends see the models it found. Does nothing while an earlier call's refresh still runs, and in tests.
+fn refresh_catalog() {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if cfg!(test) || RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("catalog-refresh".to_owned())
+        .spawn(|| {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(omc_providers::refresh_catalog());
+            }
+            RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Why a conversation cannot be opened with the folders `folders` added and the instructions `prompt` given by the client: a folder that is not an absolute path or not a folder that exists, or instructions with nothing in them.
