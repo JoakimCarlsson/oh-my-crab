@@ -11,7 +11,7 @@ homepage.workspace = true
 async-trait = "0.1.92"
 dirs = "7.0.0"
 futures-util = "0.3.34"
-globset = "0.4.21"
+globset = "0.4.22"
 omc-agent = { version = "0.1.11", path = "../omc-agent" }
 omc-context = { version = "0.1.11", path = "../omc-context" }
 omc-extensions = { version = "0.1.11", path = "../omc-extensions" }
@@ -19,10 +19,10 @@ omc-mcp = { version = "0.1.11", path = "../omc-mcp" }
 omc-memory = { version = "0.1.11", path = "../omc-memory" }
 omc-providers = { version = "0.1.11", path = "../omc-providers" }
 omc-wire = { version = "0.1.11", path = "../omc-wire" }
-regex = "1.13.1"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = [
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = [
   "rt",
   "macros",
   "process",
@@ -31,7 +31,7 @@ tokio = { version = "1.54.1", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util", "rt-multi-thread"] }
+tokio = { version = "1.55.0", features = ["test-util", "rt-multi-thread"] }

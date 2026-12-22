@@ -282,7 +282,7 @@ fn session<'js>(
         .into_promise()
         .ok_or_else(|| "the script did not start as an async function".to_owned())?;
     loop {
-        while ctx.execute_pending_job() {}
+        while ctx.drain_jobs().is_err() {}
         if let Some(stop) = clock.stop() {
             return Err(clock.message(stop));
         }

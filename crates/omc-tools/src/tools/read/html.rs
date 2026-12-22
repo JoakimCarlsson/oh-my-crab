@@ -5,8 +5,9 @@
 //! Nothing on the page runs: scripts are dropped unread, and only the markup
 //! the server sent is converted.
 
-use html5ever::tendril::StrTendril;
-use markup5ever_rcdom::{Handle, NodeData};
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::{ParseOpts, parse_document};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
 use super::media;
 
@@ -82,12 +83,7 @@ pub(super) fn to_markdown(html: &str, base: Option<&reqwest::Url>, full: bool) -
     let converter = htmd::HtmlToMarkdown::builder()
         .skip_tags(SKIPPED_TAGS.to_vec())
         .build();
-    let Ok(tree) = converter.html_to_tree(html) else {
-        return Converted {
-            text: String::new(),
-            narrowed: false,
-        };
-    };
+    let tree = parse(html);
     let title = find(&tree, &|node| tag(node) == Some("title"))
         .map(|node| collapse(&text_of(&node)))
         .filter(|title| !title.is_empty());
@@ -105,11 +101,17 @@ pub(super) fn to_markdown(html: &str, base: Option<&reqwest::Url>, full: bool) -
                 root = content;
             }
         } else {
-            root = converter.html_to_tree(html).unwrap_or(tree);
+            root = parse(html);
             absolutize(&root, base);
         }
     }
-    let body = compact_tables(&media::tidy(&converter.tree_to_markdown(&root)));
+    let Ok(markdown) = converter.convert(&root) else {
+        return Converted {
+            text: String::new(),
+            narrowed: false,
+        };
+    };
+    let body = compact_tables(&media::tidy(&markdown));
     let text = match title {
         Some(title) => format!("Title: {title}\n\n{body}"),
         None => body,
@@ -414,12 +416,12 @@ fn absolutize(node: &Handle, base: Option<&reqwest::Url>) {
 }
 
 /// Parses `html` into a tree without converting it, for callers that pick
-/// things out of a page themselves.
-pub(crate) fn parse(html: &str) -> Option<Handle> {
-    htmd::HtmlToMarkdown::builder()
-        .build()
-        .html_to_tree(html)
-        .ok()
+/// things out of a page themselves. Malformed markup is repaired as a browser
+/// would, so every input gives a tree.
+pub(crate) fn parse(html: &str) -> Handle {
+    parse_document(RcDom::default(), ParseOpts::default())
+        .one(html)
+        .document
 }
 
 #[cfg(test)]

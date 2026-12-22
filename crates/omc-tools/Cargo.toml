@@ -12,8 +12,8 @@ omc-audit = { version = "0.1.11", path = "../omc-audit" }
 omc-context = { version = "0.1.11", path = "../omc-context" }
 omc-wire = { version = "0.1.11", path = "../omc-wire" }
 omc-memory = { version = "0.1.11", path = "../omc-memory" }
-ast-grep-core = "0.51.1"
-ast-grep-language = { version = "0.51.1", default-features = false, features = [
+ast-grep-core = "0.51.4"
+ast-grep-language = { version = "0.51.4", default-features = false, features = [
   "tree-sitter-c",
   "tree-sitter-cpp",
   "tree-sitter-css",
@@ -29,14 +29,14 @@ ast-grep-language = { version = "0.51.1", default-features = false, features = [
 ] }
 async-trait = "0.1.92"
 bit-set = "0.11.1"
-globset = "0.4.21"
-grep-regex = "0.1.14"
-grep-searcher = "0.1.17"
-ignore = "0.4.34"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+globset = "0.4.22"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+ignore = "0.4.35"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.55.0", features = [
   "rt",
   "macros",
   "fs",
@@ -48,9 +48,9 @@ tokio = { version = "1.54.1", features = [
 unicode-width = "0.2.3"
 base64 = "0.23.1"
 dirs = "7.0.0"
-htmd = "0.5.6"
-html5ever = "0.38.0"
-markup5ever_rcdom = "0.38.0"
+htmd = { version = "0.8.1", default-features = false, features = ["rcdom"] }
+html5ever = "0.40.1"
+markup5ever_rcdom = "0.40.1"
 pdf-extract = "0.12.1"
 reqwest = { version = "0.13.5", default-features = false, features = [
   "rustls",
@@ -62,20 +62,20 @@ image = { version = "0.25.10", default-features = false, features = [
   "gif",
   "webp",
 ] }
-rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
-tar = { version = "0.4.46", default-features = false }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
+tar = { version = "0.4.47", default-features = false }
 flate2 = "1.1.11"
-zip = { version = "9.4.1", default-features = false, features = [
+zip = { version = "9.10.0", default-features = false, features = [
   "deflate-flate2-zlib-rs",
 ] }
-regex = "1.13.1"
-toml = "1.2.1"
+regex = "1.13.2"
+toml = "1.2.3"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.55.0", features = [
   "net",
   "rt-multi-thread",
   "test-util",

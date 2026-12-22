@@ -24,9 +24,9 @@ omc-providers = { version = "0.1.11", path = "../omc-providers" }
 omc-script = { version = "0.1.11", path = "../omc-script" }
 omc-tools = { version = "0.1.11", path = "../omc-tools" }
 omc-wire = { version = "0.1.11", path = "../omc-wire" }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.55.0", features = [
   "rt",
   "macros",
   "sync",
@@ -34,8 +34,8 @@ tokio = { version = "1.54.1", features = [
   "io-std",
   "time",
 ] }
-serde = { version = "1.0.229", features = ["derive"] }
-tracing = "0.1.44"
+serde = { version = "1.0.230", features = ["derive"] }
+tracing = "0.1.45"
 omc-trace = { version = "0.1.11", path = "../omc-trace" }
 
 [features]
@@ -43,4 +43,4 @@ default = ["lsp"]
 lsp = ["dep:omc-lsp"]
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.55.0", features = ["test-util"] }

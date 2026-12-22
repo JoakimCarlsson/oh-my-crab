@@ -508,9 +508,7 @@ pub(super) fn plain(text: &str) -> String {
     if !text.contains(['<', '&']) {
         return html::collapse(text);
     }
-    html::parse(text)
-        .map(|tree| html::collapse(&html::text_of(&tree)))
-        .unwrap_or_else(|| html::collapse(text))
+    html::collapse(&html::text_of(&html::parse(text)))
 }
 
 #[cfg(test)]

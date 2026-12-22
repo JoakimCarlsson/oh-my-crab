@@ -68,7 +68,7 @@ fn read(_: &Backend, body: &[u8]) -> Result<Found, String> {
 /// Returns the reason when the page is a challenge rather than results, or is
 /// not a results page at all.
 fn parse(page: &str) -> Result<Found, String> {
-    let tree = html::parse(page).ok_or("the results page did not parse")?;
+    let tree = html::parse(page);
     let challenged = html::find(&tree, &|node| {
         html::attr(node, "id").as_deref() == Some("challenge-form")
             || html::has_class(node, "anomaly-modal__modal")
