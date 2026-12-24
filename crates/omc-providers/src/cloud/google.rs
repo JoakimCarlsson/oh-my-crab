@@ -1,6 +1,7 @@
 //! Google Cloud credentials, project and region, found where Google's own tools look for them.
 //!
-//! The token comes from the Application Default Credentials file:
+//! The token is `CLOUDSDK_AUTH_ACCESS_TOKEN` when that is set, as for gcloud, and
+//! else comes from the Application Default Credentials file:
 //! `GOOGLE_APPLICATION_CREDENTIALS`, else `application_default_credentials.json`
 //! in gcloud's config folder (`CLOUDSDK_CONFIG`, else `~/.config/gcloud`, or
 //! `%APPDATA%\gcloud` on Windows). Without one, `gcloud auth print-access-token`
@@ -13,6 +14,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::google_token::{self, CredentialFile, Token};
+
+/// The variable that gives a token itself, which gcloud reads too.
+const TOKEN_ENV: &str = "CLOUDSDK_AUTH_ACCESS_TOKEN";
 
 /// The region used when nothing names one.
 const DEFAULT_REGION: &str = "global";
@@ -115,7 +119,7 @@ fn gcloud_installed() -> bool {
 ///
 /// Fails with what to set when either cannot.
 pub(crate) fn check() -> Result<(), String> {
-    if credential_file()?.is_none() && !gcloud_installed() {
+    if env(TOKEN_ENV).is_none() && credential_file()?.is_none() && !gcloud_installed() {
         return Err(
             "run `gcloud auth application-default login`, or set GOOGLE_APPLICATION_CREDENTIALS to a service account key"
                 .to_owned(),
@@ -127,12 +131,15 @@ pub(crate) fn check() -> Result<(), String> {
 /// The token in use and when it stops being used.
 static TOKEN: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
-/// A token for Vertex AI, reused until a minute before it expires.
+/// A token for Vertex AI: the one the environment gives, else one reused until a minute before it expires.
 ///
 /// # Errors
 ///
 /// Fails when no credentials can be found or the token cannot be had.
 pub(crate) async fn access_token() -> Result<String, String> {
+    if let Some(token) = env(TOKEN_ENV) {
+        return Ok(token);
+    }
     if let Some((token, until)) = TOKEN
         .lock()
         .unwrap_or_else(|held| held.into_inner())

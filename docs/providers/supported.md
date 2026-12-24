@@ -121,7 +121,9 @@ written with the five-minute lifetime and not kept warm.
 `vertex` is Claude on Google Vertex AI, through `streamRawPredict`, which
 takes the Anthropic Messages body with `anthropic_version: vertex-2023-10-16`
 and the model in the address, and streams the same events as Anthropic's own
-API. The token comes from Google's Application Default Credentials: the file
+API. The token is `CLOUDSDK_AUTH_ACCESS_TOKEN` when that is set, which is sent
+as it is and suits a proxy that holds the real credentials. Otherwise it comes
+from Google's Application Default Credentials: the file
 `GOOGLE_APPLICATION_CREDENTIALS` names, else
 `application_default_credentials.json` in gcloud's config folder, as
 `gcloud auth application-default login` leaves it. A service account key signs
