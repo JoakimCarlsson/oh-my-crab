@@ -4,7 +4,7 @@ use omc_auth::{Auth, Spec};
 
 use crate::provider::{Def, Wire};
 
-/// The definition of the Claude provider.
+/// The definition of the Claude provider; `OMC_CLAUDE_URL` points its requests at another host, such as a proxy that holds the login.
 pub(super) static DEF: Def = Def {
     id: "claude",
     label: "Claude",
@@ -12,7 +12,7 @@ pub(super) static DEF: Def = Def {
     default_model: Some("claude-haiku-5-5"),
     auth: Auth::OAuth(&SPEC),
     base_url: "https://api.anthropic.com",
-    base_url_env: None,
+    base_url_env: Some("OMC_CLAUDE_URL"),
     headers: &[],
     replay_reasoning: false,
 };

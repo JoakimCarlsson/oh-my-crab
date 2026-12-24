@@ -17,12 +17,6 @@ use crate::{
     ToolSpec, sse,
 };
 
-/// Responses endpoint of the Codex backend.
-const URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-
-/// Model list endpoint of the Codex backend.
-const MODELS_URL: &str = "https://chatgpt.com/backend-api/codex/models";
-
 /// Codex compatibility version used for model discovery and request headers.
 const CLIENT_VERSION: &str = "0.200.0";
 
@@ -421,7 +415,7 @@ impl Host {
     /// The address responses are asked of.
     pub(crate) fn responses_url(&self) -> String {
         match self {
-            Host::Codex => URL.to_owned(),
+            Host::Codex => format!("{}/responses", Provider::Codex.def().base_url()),
             Host::Api { base_url, .. } => format!("{base_url}/responses"),
             Host::Azure {
                 base_url,
@@ -433,7 +427,10 @@ impl Host {
     /// The address models are listed at.
     pub(crate) fn models_url(&self) -> String {
         match self {
-            Host::Codex => format!("{MODELS_URL}?client_version={CLIENT_VERSION}"),
+            Host::Codex => format!(
+                "{}/models?client_version={CLIENT_VERSION}",
+                Provider::Codex.def().base_url()
+            ),
             Host::Api { base_url, .. } => format!("{base_url}/models"),
             Host::Azure {
                 base_url,

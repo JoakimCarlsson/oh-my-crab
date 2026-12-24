@@ -4,7 +4,7 @@ use omc_auth::{Auth, Spec};
 
 use crate::provider::{Def, Wire};
 
-/// The definition of the Codex provider.
+/// The definition of the Codex provider; `OMC_CODEX_URL` points its requests at another host, such as a proxy that holds the login.
 pub(super) static DEF: Def = Def {
     id: "codex",
     label: "Codex",
@@ -12,7 +12,7 @@ pub(super) static DEF: Def = Def {
     default_model: None,
     auth: Auth::OAuth(&SPEC),
     base_url: "https://chatgpt.com/backend-api/codex",
-    base_url_env: None,
+    base_url_env: Some("OMC_CODEX_URL"),
     headers: &[],
     replay_reasoning: false,
 };

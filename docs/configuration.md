@@ -86,12 +86,14 @@ An empty `OMC_CONFIG_DIR`, `OMC_PROVIDERS_FILE`, `OMC_HOOKS_FILE`, `OMC_TRUST_FI
 
 A key in the environment wins over one a client saved. Where two key
 variables are listed, the first that is set wins. `claude`, `codex` and
-`copilot` sign in to an account and read no variable. A custom provider reads
+`copilot` sign in to an account and read no key from a variable. A custom provider reads
 its key from the variables its `api_key_env` names. `bedrock` and `vertex`
 find their cloud's credentials as below.
 
 | Provider     | Key                                   | Address variable     | Default address                                           |
 | ------------ | ------------------------------------- | -------------------- | --------------------------------------------------------- |
+| `claude`     | a Claude account                      | `OMC_CLAUDE_URL`     | `https://api.anthropic.com`                               |
+| `codex`      | a ChatGPT account                     | `OMC_CODEX_URL`      | `https://chatgpt.com/backend-api/codex`                   |
 | `anthropic`  | `ANTHROPIC_API_KEY`                   | `OMC_ANTHROPIC_URL`  | `https://api.anthropic.com`                               |
 | `bedrock`    | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials | `OMC_BEDROCK_URL` | `https://bedrock-runtime.<region>.amazonaws.com`  |
 | `vertex`     | Google Cloud credentials              | `OMC_VERTEX_URL`     | `https://<region>-aiplatform.googleapis.com`, or `https://aiplatform.googleapis.com` for `global` |
