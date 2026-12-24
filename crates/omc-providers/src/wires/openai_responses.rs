@@ -405,7 +405,7 @@ impl Host {
             Provider::Codex => Ok(Host::Codex),
             Provider::Azure => azure_host(env_value),
             _ => Ok(Host::Api {
-                base_url: chat_completions::base_url(provider, credentials),
+                base_url: provider.def().base_url_with(credentials),
                 headers: provider.def().headers,
                 server: matches!(provider, Provider::Custom(_)),
             }),

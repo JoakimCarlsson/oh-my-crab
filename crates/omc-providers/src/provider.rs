@@ -44,7 +44,7 @@ pub struct Def {
     pub auth: Auth,
     /// Address of the provider's API, used by wires that serve many hosts.
     pub base_url: &'static str,
-    /// Environment variable that overrides `base_url` when set.
+    /// Environment variable that overrides `base_url`, and the address kept with a login, when set.
     pub base_url_env: Option<&'static str>,
     /// Headers sent on every request to the provider.
     pub headers: &'static [(&'static str, &'static str)],
@@ -55,12 +55,24 @@ pub struct Def {
 }
 
 impl Def {
-    /// Returns the API address to use: the override from the environment when set, else `base_url`, without a trailing slash.
+    /// Returns the API address to use without a login: the override from the environment when set, else `base_url`, without a trailing slash.
     pub fn base_url(&self) -> String {
+        self.address(None)
+    }
+
+    /// Returns the API address to use with `credentials`: the override from the environment when set, else the address kept with the login, else `base_url`, without a trailing slash.
+    pub fn base_url_with(&self, credentials: &Credentials) -> String {
+        self.address(credentials.base_url.as_deref())
+    }
+
+    /// Returns the override from the environment when set, else `kept`, else `base_url`, without a trailing slash.
+    fn address(&self, kept: Option<&str>) -> String {
         self.base_url_env
             .and_then(|name| std::env::var(name).ok())
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| self.base_url.to_string())
+            .as_deref()
+            .or(kept)
+            .unwrap_or(self.base_url)
             .trim_end_matches('/')
             .to_string()
     }
@@ -163,6 +175,35 @@ mod tests {
         let read: Provider = serde_json::from_str("\"kimi-code\"").unwrap();
         assert_eq!(read, Provider::KimiCode);
         assert!(serde_json::from_str::<Provider>("\"nope\"").is_err());
+    }
+
+    /// Every built-in provider has a variable of its own for its address, which wins over the address kept with a login; without it the login's address is used.
+    #[test]
+    fn every_address_can_be_overridden() {
+        let mut seen = std::collections::HashSet::new();
+        for provider in Provider::ALL {
+            let def = provider.def();
+            let name = def.base_url_env;
+            assert!(name.is_some_and(|name| seen.insert(name)), "{}", def.id);
+        }
+        let def = |base_url_env| Def {
+            base_url: "https://own.example",
+            base_url_env,
+            id: "test",
+            label: "Test",
+            wire: Wire::ChatCompletions,
+            default_model: None,
+            auth: Auth::None,
+            headers: &[],
+            replay_reasoning: false,
+        };
+        let mut login = Credentials::static_key("k".into());
+        assert_eq!(def(None).base_url_with(&login), "https://own.example");
+        login.base_url = Some("https://account.example/".into());
+        assert_eq!(def(None).base_url_with(&login), "https://account.example");
+        let set = def(Some("CARGO_MANIFEST_DIR"));
+        assert_eq!(set.base_url_with(&login), env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(set.base_url(), env!("CARGO_MANIFEST_DIR"));
     }
 
     /// The built-in providers come first in their own order, and the new hosts are among them with their keys and addresses.

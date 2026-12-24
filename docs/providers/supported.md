@@ -8,11 +8,11 @@ These providers are built into the `omc` binary. To add one, see
 
 | Id           | Wire              | Sign-in                               | Address                                                                        |
 | ------------ | ----------------- | ------------------------------------- | ------------------------------------------------------------------------------ |
-| `claude`     | AnthropicMessages | OAuth in the browser                  | `https://api.anthropic.com`                                                    |
-| `codex`      | OpenAiResponses   | OAuth in the browser                  | `https://chatgpt.com/backend-api/codex`                                        |
+| `claude`     | AnthropicMessages | OAuth in the browser                  | `https://api.anthropic.com`, or `OMC_CLAUDE_URL`                               |
+| `codex`      | OpenAiResponses   | OAuth in the browser                  | `https://chatgpt.com/backend-api/codex`, or `OMC_CODEX_URL`                    |
 | `ollama`     | ChatCompletions   | none                                  | `http://localhost:11434/v1`, or `OMC_OLLAMA_URL`                               |
 | `openrouter` | ChatCompletions   | `OPENROUTER_API_KEY`                  | `https://openrouter.ai/api/v1`, or `OMC_OPENROUTER_URL`                        |
-| `copilot`    | ChatCompletions   | device code                           | `https://api.githubcopilot.com`, or the account's own                          |
+| `copilot`    | ChatCompletions   | device code                           | `https://api.githubcopilot.com` or the account's own, or `OMC_COPILOT_URL`     |
 | `kimi-code`  | ChatCompletions   | Kimi account (device code), or `KIMI_CODE_API_KEY` / `KIMI_API_KEY` | `https://api.kimi.ai/coding/v1`, or `OMC_KIMI_CODE_URL`                        |
 | `moonshot`   | ChatCompletions   | `MOONSHOT_API_KEY`                    | `https://api.moonshot.ai/v1`, or `OMC_MOONSHOT_URL`                            |
 | `zai-coding` | ChatCompletions   | `ZAI_API_KEY`                         | `https://api.z.ai/api/coding/paas/v4`, or `OMC_ZAI_CODING_URL`                 |
@@ -35,6 +35,10 @@ These providers are built into the `omc` binary. To add one, see
 | `vertex`     | Vertex            | Google Cloud credentials              | `https://<region>-aiplatform.googleapis.com`, or `OMC_VERTEX_URL`               |
 | `azure`      | OpenAiResponses   | `AZURE_OPENAI_API_KEY`                | `https://<resource>.openai.azure.com/openai/v1`; see [Azure OpenAI](#azure-openai) |
 
+An address variable that is set wins however the provider is signed in to, also
+over the address Copilot or a Kimi account assigns at sign-in. It can point a
+provider at a proxy that holds the login or key.
+
 Each API-key provider opens with a default model when none is picked:
 `kimi-for-coding` for `kimi-code`, `kimi-k2.7-code` for `moonshot`, `glm-5.3`
 for both Z.ai ids, `MiniMax-M3`, `deepseek-v4-pro`, `grok-4.7`,
@@ -55,8 +59,9 @@ Kimi Code is the Kimi For Coding subscription. It is signed in to either way:
   `OMC_KIMI_CODE_URL=https://api.kimi.com/coding/v1`.
 - With a Kimi account, by signing in with a one-time code at `auth.kimi.com`.
   The login refreshes its token by itself and goes to
-  `https://api.kimi.com/coding/v1`. Kimi lets only its own clients sign in
-  with an account, so this login names itself as Kimi's command-line client:
+  `https://api.kimi.com/coding/v1`, unless `OMC_KIMI_CODE_URL` is set. Kimi
+  lets only its own clients sign in with an account, so this login names itself
+  as Kimi's command-line client:
   its client id, `User-Agent: KimiCLI/<version>` and its `X-Msh-*` device
   headers, kept with the login. Kimi's terms call changing a client's
   identity a violation that can suspend the account's membership; use the

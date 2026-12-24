@@ -4,7 +4,7 @@ use omc_auth::{Auth, Device};
 
 use crate::provider::{Def, Wire};
 
-/// The definition of the Copilot provider.
+/// The definition of the Copilot provider; `OMC_COPILOT_URL` points its requests at another host, in place of the one GitHub names for the account.
 pub(super) static DEF: Def = Def {
     id: "copilot",
     label: "GitHub Copilot",
@@ -12,7 +12,7 @@ pub(super) static DEF: Def = Def {
     default_model: None,
     auth: Auth::DeviceCode(&DEVICE),
     base_url: "https://api.githubcopilot.com",
-    base_url_env: None,
+    base_url_env: Some("OMC_COPILOT_URL"),
     headers: &[
         ("User-Agent", "copilot/1.0.82"),
         ("Editor-Version", "copilot/1.0.82"),

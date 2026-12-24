@@ -6,8 +6,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{Blocks, parse_arguments};
 use crate::{
-    Message, Part, Provider, ProviderError, Reply, Request, Sink, Stop, Tokens, ToolCall, ToolSpec,
-    sse,
+    Message, Part, ProviderError, Reply, Request, Sink, Stop, Tokens, ToolCall, ToolSpec, sse,
 };
 
 /// Where a request goes and who it is sent as.
@@ -21,14 +20,6 @@ pub(crate) struct Target<'a> {
     pub headers: &'a [(&'a str, &'a str)],
     /// Whether earlier reasoning goes back as `reasoning_content`, as [`crate::Def::replay_reasoning`] says.
     pub replay_reasoning: bool,
-}
-
-/// Returns the API address for `provider`: the one assigned to the account when there is one, else the provider's own.
-pub(crate) fn base_url(provider: Provider, credentials: &Credentials) -> String {
-    credentials
-        .base_url
-        .clone()
-        .unwrap_or_else(|| provider.def().base_url())
 }
 
 /// Adds the provider's headers, those kept with the login in their place where they share a name, and the bearer token to `request`.

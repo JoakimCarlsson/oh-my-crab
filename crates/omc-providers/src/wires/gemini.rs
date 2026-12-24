@@ -76,16 +76,12 @@ pub(crate) struct Target<'a> {
     pub base_url: &'a str,
 }
 
-/// Returns the API address for `provider`: the one kept with the login when there is one, else the provider's own.
+/// Returns the API address for `provider`, as [`crate::Def::base_url_with`] picks it.
 ///
 /// An address ending in `/openai`, as the OpenAI-compatible endpoint's does, loses that ending, so an override written for that endpoint keeps working.
 pub(crate) fn base_url(provider: Provider, credentials: &Credentials) -> String {
-    let base = credentials
-        .base_url
-        .clone()
-        .unwrap_or_else(|| provider.def().base_url());
-    let base = base.trim_end_matches('/');
-    base.strip_suffix("/openai").unwrap_or(base).to_owned()
+    let base = provider.def().base_url_with(credentials);
+    base.strip_suffix("/openai").unwrap_or(&base).to_owned()
 }
 
 /// Adds the headers kept with the login and the API key to `request`.

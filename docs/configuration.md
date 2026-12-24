@@ -80,7 +80,8 @@ starts `crab`. A switch that is off when set to `0` is also off with `false`,
 An empty `OMC_CONFIG_DIR`, `OMC_PROVIDERS_FILE`, `OMC_HOOKS_FILE`, `OMC_TRUST_FILE`,
 `OMC_PERMISSIONS_FILE`, `OMC_MEMORY_DIR`, `OMC_DEBUGGERS_FILE`, `OMC_MCP_FILE`,
 `OMC_EXTENSIONS_FILE` or `OMC_MCP_AUTH_FILE` counts as unset. An empty or blank
-`OMC_<ID>_URL` does too, and a trailing `/` is dropped.
+`OMC_<ID>_URL` does too, and a trailing `/` is dropped. One that is set wins over
+the address a provider assigned to the account at sign-in.
 
 ### Provider keys and addresses
 
@@ -94,6 +95,7 @@ find their cloud's credentials as below.
 | ------------ | ------------------------------------- | -------------------- | --------------------------------------------------------- |
 | `claude`     | a Claude account                      | `OMC_CLAUDE_URL`     | `https://api.anthropic.com`                               |
 | `codex`      | a ChatGPT account                     | `OMC_CODEX_URL`      | `https://chatgpt.com/backend-api/codex`                   |
+| `copilot`    | a GitHub account                      | `OMC_COPILOT_URL`    | `https://api.githubcopilot.com`, or the account's own     |
 | `anthropic`  | `ANTHROPIC_API_KEY`                   | `OMC_ANTHROPIC_URL`  | `https://api.anthropic.com`                               |
 | `bedrock`    | `AWS_BEARER_TOKEN_BEDROCK`, or AWS credentials | `OMC_BEDROCK_URL` | `https://bedrock-runtime.<region>.amazonaws.com`  |
 | `vertex`     | Google Cloud credentials              | `OMC_VERTEX_URL`     | `https://<region>-aiplatform.googleapis.com`, or `https://aiplatform.googleapis.com` for `global` |

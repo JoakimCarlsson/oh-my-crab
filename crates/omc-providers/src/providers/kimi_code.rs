@@ -23,7 +23,7 @@ const USER_AGENT: &str = concat!("oh-my-crab/", env!("CARGO_PKG_VERSION"));
 /// The version of Kimi's command-line client the account login names.
 const CLIENT_VERSION: &str = "1.52.0";
 
-/// Where an account login's requests go.
+/// Where an account login's requests go, unless `OMC_KIMI_CODE_URL` is set.
 const ACCOUNT_API: &str = "https://api.kimi.com/coding/v1";
 
 /// Kimi's device login, at its account server.
@@ -38,7 +38,7 @@ static DEVICE: Device = Device {
     identity: Some(client_identity),
 };
 
-/// The definition of the Kimi Code provider; `OMC_KIMI_CODE_URL` points requests made with an API key at another host,
+/// The definition of the Kimi Code provider; `OMC_KIMI_CODE_URL` points its requests at another host,
 /// such as `https://api.kimi.com/coding/v1` for subscriptions from the China site.
 pub(super) static DEF: Def = Def {
     id: "kimi-code",

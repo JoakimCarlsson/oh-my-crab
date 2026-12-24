@@ -640,7 +640,7 @@ impl RemoteModel {
                     .await
             }
             Wire::ChatCompletions => {
-                let base_url = chat_completions::base_url(self.provider, credentials);
+                let base_url = self.provider.def().base_url_with(credentials);
                 let target = chat_completions::Target {
                     credentials,
                     base_url: &base_url,

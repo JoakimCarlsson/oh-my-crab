@@ -72,7 +72,7 @@ pub async fn list_models(
             })
         }
         Wire::ChatCompletions => {
-            let base_url = chat_completions::base_url(provider, credentials);
+            let base_url = provider.def().base_url_with(credentials);
             let listed = chat_completions::list_models(chat_completions::Target {
                 credentials,
                 base_url: &base_url,

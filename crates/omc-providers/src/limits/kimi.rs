@@ -11,7 +11,7 @@ use super::{
 use crate::error::ProviderError;
 use crate::provider::Provider;
 
-/// Reads the usage of the Kimi Code subscription `credentials` belong to, at the address they were made for: that of the account login, else the provider's.
+/// Reads the usage of the Kimi Code subscription `credentials` belong to, at the address its models are used at.
 ///
 /// # Errors
 ///
@@ -23,10 +23,7 @@ pub(super) async fn fetch(
     if credentials.access.is_empty() {
         return Ok(None);
     }
-    let base = credentials
-        .base_url
-        .clone()
-        .unwrap_or_else(|| provider.def().base_url());
+    let base = provider.def().base_url_with(credentials);
     let mut headers: Vec<(String, String)> = provider
         .def()
         .headers
@@ -38,7 +35,7 @@ pub(super) async fn fetch(
         "Authorization".to_owned(),
         format!("Bearer {}", credentials.access),
     ));
-    let payload = get_json(&format!("{}/usages", base.trim_end_matches('/')), headers).await?;
+    let payload = get_json(&format!("{base}/usages"), headers).await?;
     Ok(Some(Parsed {
         plan: None,
         limits: parse(&payload, now_ms()),
