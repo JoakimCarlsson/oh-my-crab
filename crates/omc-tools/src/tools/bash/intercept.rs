@@ -1309,7 +1309,7 @@ fn searched(
                 (false, 'E') => dialect = Dialect::Extended,
                 (false, 'F') => dialect = Dialect::Fixed,
                 (true, 'S') => case = Case::Smart,
-                (_, 'A' | 'B' | 'C') => {
+                (_, 'A'..='C') => {
                     let rest = &word[1 + at + 1..];
                     let count = context_lines(if rest.is_empty() { words.next()? } else { rest })?;
                     match letter {

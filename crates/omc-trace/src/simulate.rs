@@ -261,8 +261,8 @@ impl PriceSamples {
             .models
             .iter()
             .map(|(model, s)| {
-                let read = (s.read_tokens > 0).then(|| s.read_cost / s.read_tokens as f64);
-                let write = (s.write_tokens > 0).then(|| s.write_cost / s.write_tokens as f64);
+                let read = (s.read_tokens > 0).then_some(s.read_cost / s.read_tokens as f64);
+                let write = (s.write_tokens > 0).then_some(s.write_cost / s.write_tokens as f64);
                 let (read, write, source) = match (read, write) {
                     (Some(r), Some(w)) => (r, w, "spans"),
                     (Some(r), None) => (r, r * FALLBACK_RATIO, "read"),
