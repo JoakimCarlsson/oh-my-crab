@@ -40,8 +40,8 @@ pub use plugins::plugin_folders;
 pub use scope::{CONFIG_DIR_VARIABLE, Locations, PROJECT_FOLDER, crab_folder};
 pub use skills::Skill;
 pub use system::{
-    PromptInput, SKILLS_BUDGET, SYSTEM_TEMPLATE, bash_intercepting, build_prompt,
-    build_subagent_prompt, instruction_bytes, skill_list,
+    PromptInput, SKILLS_BUDGET, SYSTEM_TEMPLATE, build_prompt, build_subagent_prompt,
+    instruction_bytes, skill_list,
 };
 pub use template::render;
 pub use tree::workspace_tree;

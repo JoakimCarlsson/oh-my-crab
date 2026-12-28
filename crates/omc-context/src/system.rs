@@ -146,7 +146,7 @@ pub fn build_subagent_prompt(input: PromptInput<'_>, role: &str) -> String {
 const INTERCEPT_ENV: &str = "OMC_BASH_INTERCEPT";
 
 /// Whether the `bash` tool turns away shell reads, searches, listings and writes of files that the file tools do: true unless [`INTERCEPT_ENV`] switches it off, which is the one switch a running crab has.
-pub fn bash_intercepting() -> bool {
+fn bash_intercepting() -> bool {
     intercepting_for(std::env::var(INTERCEPT_ENV).ok().as_deref())
 }
 
@@ -589,11 +589,11 @@ mod tests {
         assert!(prompt.contains("Plan mode active"));
         assert!(!prompt.contains("`set_title`"));
         assert!(!prompt.contains("# Delegation"));
-        assert!(!prompt.contains("`bash`: real binaries"));
+        assert!(!prompt.contains("`bash`"));
         assert!(prompt.contains("- `exit_plan_mode`"));
     }
 
-    /// The prompt tells the model to batch its calls, and, with `bash`, which shell file work is refused and what to send instead; without `bash` it says nothing of the shell.
+    /// The prompt tells the model to batch its calls, and, with `bash`, that it refuses file work; without `bash` it says nothing of the shell's refusals, and tools the agent lacks are not explained.
     #[test]
     fn prompt_teaches_batching_and_the_shell_refusals() {
         let locations = Locations {
@@ -619,18 +619,15 @@ mod tests {
                 tree: "",
             })
         };
-        let full = build(&["read", "grep", "edit", "write", "bash", "todo"]);
-        assert!(full.contains("replies, not calls, are the cost"));
-        assert!(full.contains("Send `todo` in the same response as a real tool call"));
-        assert!(full.contains("`bash` refuses every way of writing or changing a file"));
-        assert!(full.contains("New file or full rewrite → `write`; change → `edit`."));
-        assert!(full.contains("`bash` refuses `cat`, `less`, `head`, `tail`, `sed -n 'A,Bp'`"));
-        assert!(full.contains("`bash` refuses plain `grep`/`rg` over files."));
-        assert!(full.contains("like that of `write`, gives a snapshot tag"));
+        let full = build(&["read", "grep", "edit", "write", "bash", "script"]);
+        assert!(full.contains("make all the independent calls you can foresee in one reply"));
+        assert!(full.contains("`bash` refuses to write files"));
+        assert!(full.contains("`edit` needs the file's latest snapshot tag"));
+        assert!(full.contains("use a `script`"));
         let bare = build(&["read", "grep"]);
-        assert!(bare.contains("replies, not calls, are the cost"));
-        assert!(!bare.contains("# 2. Todos"));
+        assert!(bare.contains("make all the independent calls you can foresee in one reply"));
         assert!(!bare.contains("`bash` refuses"));
+        assert!(!bare.contains("snapshot tag") && !bare.contains("`script`"));
     }
 
     /// With interception switched off the prompt says nothing of what `bash` refuses; with it on it does, and only when `bash` is there.
@@ -641,10 +638,9 @@ mod tests {
             .to_vec();
         let on = render(SYSTEM_TEMPLATE, &flags_ref(&flags_with(&tools, true)));
         let off = render(SYSTEM_TEMPLATE, &flags_ref(&flags_with(&tools, false)));
-        assert!(on.contains("`bash` refuses every way of writing"));
-        assert!(on.contains("`bash` refuses plain `grep`/`rg`"));
+        assert!(on.contains("`bash` refuses to write files"));
         assert!(!off.contains("`bash` refuses"), "{off}");
-        assert!(off.contains("`bash`: real binaries"));
+        assert!(off.contains("through the file tools rather than the shell."));
         let none: Vec<String> = ["read", "edit"].map(String::from).to_vec();
         let bare = render(SYSTEM_TEMPLATE, &flags_ref(&flags_with(&none, true)));
         assert!(!bare.contains("`bash` refuses"));
