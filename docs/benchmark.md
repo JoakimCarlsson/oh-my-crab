@@ -188,6 +188,26 @@ What the passes show:
   which is not there while the agent runs. A text search of the logs found
   no trial that opened a published solution or saw a hidden test.
 
+## Results of 2026-12-28, later: a check notice, tried and removed
+
+The same 89 tasks with Sonnet 5.6, fusion `off`, one pass, against the
+Sonnet pass above. The build tested had a notice, sent once when a turn that
+changed code was about to end with nothing run since or with an answer that
+said part of the work was not checked. It also had two fixes for failed calls
+seen in everyday use: `edit` explains an empty `ops` list, and `read` takes a
+line number doubled in front of a range, such as `a.rs:150:174`.
+
+| What ran                   | Solved        | Cost   | Mean min |
+| -------------------------- | ------------- | ------ | -------- |
+| Sonnet 5.6, earlier build  | 82 / 89 (92%) | $12.65 | 2.8      |
+| Sonnet 5.6, with the notice | 83 / 89 (93%) | $14.14 | 3.5      |
+
+One task more is within the noise of a pass, so this shows no gain. Cost rose
+12%; the logs do not show whether the notice was the cause. The notice was
+removed and the two fixes kept; the build without the notice was not
+measured. The pass ran in two jobs (`check-sonnet`, `check-sonnet-2`) after
+the first was stopped at 12 tasks.
+
 ## Results of 2026-12-18
 
 All 87 tasks of `bench/tasks.txt` and `bench/tasks-more.txt`, two attempts
