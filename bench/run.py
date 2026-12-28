@@ -2,10 +2,10 @@
 
 Usage: python3 bench/run.py NAME [--fusion LEVEL] [--policy FILE] [--model PROVIDER/MODEL]
                                  [--handover SECONDS] [--after JOB ...] [--skip JOB ...]
-                                 [--tasks N] [--list FILE] [-n TRIALS_AT_ONCE] [-k ATTEMPTS]
+                                 [--tasks N] [--list FILE ...] [-n TRIALS_AT_ONCE] [-k ATTEMPTS]
 
 The job is named NAME and kept under `build/bench/jobs`; a name `JOB+SUFFIX` continues the job
-`JOB`. The tasks are those of `bench/tasks.txt`, or of the file `--list` names; with `--after`,
+`JOB`. The tasks are those of `bench/tasks.txt`, or of the files `--list` names; with `--after`,
 only the tasks none of the named earlier jobs solved, which is how a ladder of models is run:
 the small one on everything, the next only where it failed. With `--skip`, the tasks the named
 jobs already ran to a result are left out, which is how broken trials are run again
@@ -140,11 +140,13 @@ def main() -> int:
     parser.add_argument("--after", nargs="*", default=[])
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument("--tasks", type=int, default=0, help="run only the first N tasks left")
-    parser.add_argument("--list", default=str(TASKS_FILE), help="the task list file")
+    parser.add_argument("--list", nargs="+", default=[str(TASKS_FILE)], help="the task list files, of one dataset")
     parser.add_argument("-n", "--concurrent", type=int, default=3)
     parser.add_argument("-k", "--attempts", type=int, default=1)
     options = parser.parse_args()
-    dataset, tasks = task_list(Path(options.list))
+    lists = [task_list(Path(name)) for name in options.list]
+    dataset = lists[0][0]
+    tasks = [task for _, listed in lists for task in listed]
     tasks = remaining(tasks, options.after, options.skip)
     if options.tasks:
         tasks = tasks[: options.tasks]

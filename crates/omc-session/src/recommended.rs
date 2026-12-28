@@ -219,7 +219,7 @@ mod tests {
             recommendations
                 .recommend("review", "claude", &all)
                 .as_deref(),
-            Some("claude/claude-opus-5-5")
+            Some("claude/claude-opus-5-6")
         );
         assert_eq!(
             recommendations

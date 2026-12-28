@@ -93,7 +93,9 @@ impl Tool for Skill {
                         .components()
                         .any(|part| matches!(part, Component::ParentDir | Component::Prefix(_)))
                 {
-                    return Err(ToolError::OutsidePath(path));
+                    return Err(ToolError::OutsidePath(format!(
+                        "path {path} leaves the skill's folder: give a path relative to it"
+                    )));
                 }
                 std::fs::read_to_string(skill.base.join(relative))?
             }

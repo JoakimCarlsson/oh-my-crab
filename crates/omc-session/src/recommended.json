@@ -11,9 +11,11 @@
         "claude/claude-haiku-5-5"
       ],
       "review": [
+        "claude/claude-opus-5-6",
         "claude/claude-opus-5-5"
       ],
       "routine": [
+        "claude/claude-sonnet-5-6",
         "claude/claude-sonnet-5-5"
       ]
     },
@@ -38,9 +40,11 @@
       ],
       "review": [
         "copilot/gpt-6.1-sol",
+        "copilot/claude-opus-5.6",
         "copilot/claude-opus-5.5"
       ],
       "routine": [
+        "copilot/claude-sonnet-5.6",
         "copilot/claude-sonnet-5.5",
         "copilot/gpt-6.1-terra"
       ]
@@ -55,10 +59,22 @@
         "cost": 1
       },
       {
+        "model": "claude/claude-sonnet-5-6",
+        "tier": "mid",
+        "family": "anthropic",
+        "cost": 3
+      },
+      {
         "model": "claude/claude-sonnet-5-5",
         "tier": "mid",
         "family": "anthropic",
         "cost": 3
+      },
+      {
+        "model": "claude/claude-opus-5-6",
+        "tier": "frontier",
+        "family": "anthropic",
+        "cost": 5
       },
       {
         "model": "claude/claude-opus-5-5",
@@ -119,6 +135,12 @@
         "cost": 1
       },
       {
+        "model": "copilot/claude-sonnet-5.6",
+        "tier": "mid",
+        "family": "anthropic",
+        "cost": 3
+      },
+      {
         "model": "copilot/claude-sonnet-5.5",
         "tier": "mid",
         "family": "anthropic",
@@ -129,6 +151,12 @@
         "tier": "mid",
         "family": "openai",
         "cost": 3
+      },
+      {
+        "model": "copilot/claude-opus-5.6",
+        "tier": "frontier",
+        "family": "anthropic",
+        "cost": 5
       },
       {
         "model": "copilot/claude-opus-5.5",

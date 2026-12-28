@@ -9,7 +9,8 @@ Agent options, given to Harbor with `--ak name=value`:
     fusion: `off`, `standard`, `high` or `max`; `off` when not given.
     policy: A Fusion policy file installed as the user's `fusion-policy.json` in the container,
         so a variant of the rules runs without rebuilding crab; the shipped rules when not given.
-    limit_s: Seconds after which crab is killed inside the container; 3600 when not given.
+    limit_s: Seconds after which crab is killed inside the container; 14400 when not given, above
+        every task's own limit, which Harbor enforces.
     handover: Seconds a weaker model's leg may run before the conversation's model goes on
         with it, given to crab as `OMC_FUSION_HANDOVER`; crab's own when not given, and `0`
         never hands a leg over.
@@ -154,7 +155,7 @@ class CrabAgent(BaseAgent):
         logs_dir: Path,
         fusion: str = "off",
         policy: str = "",
-        limit_s: int = 3600,
+        limit_s: int = 14400,
         handover: str = "",
         review: str = "",
         lead: str = "",

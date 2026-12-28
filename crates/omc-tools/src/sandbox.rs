@@ -242,7 +242,7 @@ impl Sandbox {
     /// Returns [`ToolError::OutsidePath`] when the resolved path is inside
     /// neither the root nor the scratch directory.
     pub fn resolve(&self, path: &str) -> Result<PathBuf, ToolError> {
-        let outside = || ToolError::OutsidePath(path.to_string());
+        let outside = || ToolError::OutsidePath(self.outside(path));
         let joined = self.root.join(path);
         let mut folded = PathBuf::new();
         for component in joined.components() {
@@ -268,6 +268,19 @@ impl Sandbox {
         } else {
             Err(outside())
         }
+    }
+
+    /// The refusal of `path`, which lies outside every folder the file tools reach, naming those folders as they really are, so the model need not guess where the scratch directory is, and saying that `bash` handles files elsewhere.
+    fn outside(&self, path: &str) -> String {
+        let mut reached = vec![format!("the working directory {}", self.root.display())];
+        reached.extend(self.extra.iter().map(|folder| folder.display().to_string()));
+        if let Some(scratch) = &self.scratch {
+            reached.push(format!("the scratch directory {}", scratch.display()));
+        }
+        format!(
+            "path {path} is outside the folders the file tools reach: {}. Read and write files elsewhere with `bash`, which refuses file writes only inside those folders.",
+            reached.join(", ")
+        )
     }
 
     /// Where `path` points, for permission rules to match: as [`Sandbox::resolve`] resolves it, or, when it leaves the root, joined to the root with `.` and `..` folded away and symlinks followed as far as they exist, so that a rule about a folder outside still sees it.
