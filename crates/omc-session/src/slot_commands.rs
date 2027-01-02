@@ -311,11 +311,11 @@ mod tests {
         assert_eq!(routine.source, Some(omc_wire::SlotSource::Recommended));
         assert_eq!(
             routine.resolved.as_deref(),
-            Some("claude/claude-sonnet-5-5")
+            Some("claude/claude-sonnet-5-6")
         );
         let review = entry(&slots, slots::REVIEW, "claude");
         assert_eq!(review.source, Some(omc_wire::SlotSource::Recommended));
-        assert_eq!(review.resolved.as_deref(), Some("claude/claude-opus-5-5"));
+        assert_eq!(review.resolved.as_deref(), Some("claude/claude-opus-5-6"));
         let fast = entry(&slots, slots::FAST, "claude");
         assert_eq!(fast.model.as_deref(), Some("claude/claude-haiku-5-5"));
         assert_eq!(fast.source, Some(omc_wire::SlotSource::User));

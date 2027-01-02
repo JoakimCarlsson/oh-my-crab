@@ -1,0 +1,3 @@
+# dataset: terminal-bench/terminal-bench-2-1
+terminal-bench/build-pov-ray  # 200 minutes
+terminal-bench/sam-cell-seg  # 120 minutes

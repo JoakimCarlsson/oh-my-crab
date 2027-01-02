@@ -669,7 +669,6 @@ impl Turn {
                 told.extend(added);
                 told.extend(extended);
                 told.extend(self.shared.goals.reminder());
-                told.push(turn_rules().to_owned());
                 told.push(prompt);
                 let steering: Option<&dyn omc_agent::Steering> = if self
                     .hooks
@@ -895,35 +894,6 @@ pub(crate) async fn connect(
 /// How a conversation started, as `SessionStart` hooks are told it, when it was just compacted.
 const START_COMPACT: &str = "compact";
 
-/// Builds the text of the rules models break most, with `$refusal` as the sentence about changing files through `bash`.
-macro_rules! turn_rules_with {
-    ($refusal:expr) => {
-        concat!(
-            "<system-reminder>\nA question gets an answer only: change nothing. A complaint about your own earlier work, even phrased as \"why did you...?\", is an order to redo it now, not to explain. An order gets done in full in this turn and checked before you stop, unless plan mode is on, and nothing beyond it: no commit, push, install or release unless this message asks for it, and never reset, force-push, rebase or discard work on your own; stop and report instead. ",
-            $refusal,
-            " Every reply re-sends the conversation: send all independent calls in one reply. When the work needs tools, open with a tool call, not text, and write nothing between tool calls: no narration, fragments or notes to yourself. When it needs none, answer directly; never call a tool just to have called one. Final reply after work on files or commands: one paragraph of at most two lines, plain text, saying what was done and how it was checked. When the user asks for text to read (a poem, a draft, an explanation), write that text itself in the chat, in full, not into a file. Leave out which rules or instructions you followed, findings outside the request, a recap of each change and offers.\n</system-reminder>"
-        )
-    };
-}
-
-/// The rules models break most, restated right before every prompt of the reader's, where they weigh most, since the system prompt sits far back in a long conversation; they say `bash` refuses writing files, as it does unless its interception is switched off.
-const TURN_RULES: &str = turn_rules_with!(
-    "`bash` refuses writing a file in every form (`sed -i`, redirects, heredocs, inline scripts), scratch files too: `write` for a new file or rewrite, `edit` for a change."
-);
-
-/// The same rules for a `bash` that interception is switched off for.
-const TURN_RULES_OPEN: &str =
-    turn_rules_with!("Edit files with `edit`, `write` or `ast_edit`, not through `bash`.");
-
-/// The rules to send with a prompt: [`TURN_RULES`] unless interception of `bash` is switched off.
-fn turn_rules() -> &'static str {
-    if omc_context::bash_intercepting() {
-        TURN_RULES
-    } else {
-        TURN_RULES_OPEN
-    }
-}
-
 /// Whether `event` says the main agent's conversation was compacted.
 fn compacted(event: &omc_agent::AgentEvent) -> bool {
     matches!(
@@ -949,24 +919,6 @@ async fn digest(memories: Arc<omc_memory::Memories>, prompt: String) -> String {
 /// Tests for running a turn through the session's tools and modes.
 mod tests {
     use std::sync::Mutex;
-
-    /// What the model is sent for a reader's `prompt` that comes with no notice: the turn rules, then the prompt.
-    fn ruled(prompt: &str) -> String {
-        format!("{}\n\n{prompt}", super::turn_rules())
-    }
-
-    /// Both versions of the turn rules batch calls; only the one for a `bash` that refuses says so about writing files.
-    #[test]
-    fn the_turn_rules_follow_the_interception_switch() {
-        assert!(super::TURN_RULES.contains("`bash` refuses writing a file in every form"));
-        assert!(!super::TURN_RULES_OPEN.contains("refuses"));
-        for rules in [super::TURN_RULES, super::TURN_RULES_OPEN] {
-            assert!(rules.contains("send all independent calls in one reply"));
-            assert!(
-                rules.starts_with("<system-reminder>\n") && rules.ends_with("</system-reminder>")
-            );
-        }
-    }
 
     use async_trait::async_trait;
     use omc_providers::{ProviderError, Reply, Request, Sink, ToolCall};
@@ -1312,7 +1264,7 @@ mod tests {
             prompts[1].contains("Today's date: 2026-11-06.")
                 && prompts[1].contains("Plan mode is now on")
         );
-        assert_eq!(prompts[2], ruled("three"));
+        assert_eq!(prompts[2], "three");
         assert!(
             prompts[3].starts_with("<plan-mode>\nPlan mode is now off")
                 && prompts[3].ends_with("four")
@@ -1377,7 +1329,7 @@ mod tests {
             panic!("turn failed");
         };
         let seen = model.seen.lock().unwrap();
-        assert_eq!(seen[0].prompt.as_deref(), Some(ruled("second").as_str()));
+        assert_eq!(seen[0].prompt.as_deref(), Some("second"));
         let third = seen[1].prompt.as_deref().unwrap();
         assert!(third.starts_with("<environment>") && third.ends_with("third"));
     }
@@ -1738,10 +1690,9 @@ mod tests {
         };
         let prompt = model.seen.lock().unwrap()[0].prompt.clone().unwrap();
         assert!(
-            prompt.contains(&format!(
-                "<user-prompt-submit-hook>\nthe build is red\n</user-prompt-submit-hook>\n\n{}",
-                ruled("hello")
-            )),
+            prompt.contains(
+                "<user-prompt-submit-hook>\nthe build is red\n</user-prompt-submit-hook>\n\nhello"
+            ),
             "{prompt}"
         );
     }
@@ -1830,7 +1781,7 @@ mod tests {
             "{}",
             prompts[0]
         );
-        assert_eq!(prompts[1], ruled("two"));
+        assert_eq!(prompts[1], "two");
         assert!(
             prompts[2].contains("<session-start-hook>\nstarted by compact\n</session-start-hook>")
                 && prompts[2].ends_with("three"),
@@ -2663,13 +2614,13 @@ mod tests {
         } else {
             assert!(names.contains(&"memory_edit"));
         }
-        assert!(seen[0].system.contains("# Memory"));
+        assert!(seen[0].system.contains("- `remember`"));
         let first = seen[0].prompt.as_deref().unwrap();
         assert!(
             first.contains("<memory>") && first.contains("Integration tests need Docker running.")
         );
         assert!(first.ends_with("how do I run the integration tests"));
-        assert_eq!(seen[2].prompt.as_deref(), Some(ruled("next").as_str()));
+        assert_eq!(seen[2].prompt.as_deref(), Some("next"));
         let saved = memories.all().unwrap();
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[1].text, "Release builds need the `ci` feature.");
@@ -2717,7 +2668,7 @@ mod tests {
                 .iter()
                 .any(|name| name.contains("memory") || *name == "remember")
         );
-        assert!(!off.system.contains("# Memory"));
+        assert!(!off.system.contains("`remember`"));
         assert!(!off.prompt.as_deref().unwrap().contains("<memory>"));
         let on = &seen[1];
         assert!(tool_names(on).contains(&"remember"));

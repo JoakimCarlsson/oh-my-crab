@@ -118,24 +118,41 @@ impl Redirection {
     }
 }
 
+/// The first command of `line` that writes a file inside `sandbox` through the shell: how it does, and the `write` call that does the same when there is one. Relative paths are taken from the directory a `cd` on the line moved to; once the line moves somewhere that cannot be told or lies outside, the commands after it are let run.
+fn shell_edit(line: &CommandLine, sandbox: &Sandbox) -> Option<(String, String)> {
+    let mut directory = None;
+    for pipeline in &line.pipelines {
+        if let Some(moved) = moved_to(pipeline) {
+            directory = match (directory, moved) {
+                (None, Some(moved)) => Some(moved),
+                _ => return None,
+            };
+            continue;
+        }
+        let paths = Paths::starting_in(sandbox, directory)?;
+        let found = pipeline
+            .stages
+            .iter()
+            .find_map(|simple| scripted_edit(simple, &paths).map(|how| (how, simple)));
+        if let Some((how, simple)) = found {
+            let named = equivalent(simple, &paths, None)
+                .filter(|redirection| redirection.tool == "write")
+                .map_or_else(String::new, |redirection| {
+                    format!(" {}", redirection.advice)
+                });
+            return Some((how, named));
+        }
+    }
+    None
+}
+
 /// Decides whether `command` runs, runs with a tip, or is turned away in favour of a dedicated tool working inside `sandbox`.
 pub(super) fn check(command: &str, sandbox: &Sandbox) -> Verdict {
     let line = shell::parse(command);
     if let Some(message) = refused_lookups(&line, sandbox) {
         return Verdict::Refuse(message);
     }
-    let paths = Paths::new(sandbox);
-    if let Some((how, simple)) = line
-        .pipelines
-        .iter()
-        .flat_map(|pipeline| &pipeline.stages)
-        .find_map(|simple| scripted_edit(simple, &paths).map(|how| (how, simple)))
-    {
-        let named = equivalent(simple, &paths, None)
-            .filter(|redirection| redirection.tool == "write")
-            .map_or_else(String::new, |redirection| {
-                format!(" {}", redirection.advice)
-            });
+    if let Some((how, named)) = shell_edit(&line, sandbox) {
         return Verdict::Refuse(format!(
             "Not run, nothing on this line ran: it writes a file the file tools manage through the shell ({how}), which skips the snapshot checks and shows no change. Every shell way of writing a file is refused the same way (`sed -i`, `perl -i`, `echo`, `printf`, `cat` or `tee` with `>` or `>>`, here-documents, inline `python`, `node` or `ruby` code that writes), so retrying in another shell form fails too. Call `write` for a new file or a whole rewrite (scratch files included), `edit` for a change to an existing file (read it first for its tag), `ast_edit` for the same change at many sites.{named} A program that generates a file may still write it, such as `cargo run > out.txt`."
         ));
@@ -268,6 +285,21 @@ fn changed_directory(pipeline: &shell::Pipeline) -> Option<&str> {
     };
     (cd.text == "cd" && directory.literal && simple.redirects.is_empty())
         .then_some(directory.text.as_str())
+}
+
+/// Where `pipeline` moves the shell to, when it is nothing but `cd` or `pushd`: the directory when it is one literal word, and nothing inside when it cannot be told, so that the files the rest of the line names are not taken for files of the working directory.
+fn moved_to(pipeline: &shell::Pipeline) -> Option<Option<&str>> {
+    let simple = alone(pipeline)?;
+    let (program, arguments) = simple.words.split_first()?;
+    if !matches!(program.text.as_str(), "cd" | "pushd") {
+        return None;
+    }
+    Some(match arguments {
+        [directory] if program.text == "cd" && directory.literal && simple.redirects.is_empty() => {
+            Some(directory.text.as_str())
+        }
+        _ => None,
+    })
 }
 
 /// Whether `pipeline` is an `echo` of literal words with no redirection, which only marks a place in the output and is let pass between lookups.
@@ -1277,7 +1309,7 @@ fn searched(
                 (false, 'E') => dialect = Dialect::Extended,
                 (false, 'F') => dialect = Dialect::Fixed,
                 (true, 'S') => case = Case::Smart,
-                (_, 'A' | 'B' | 'C') => {
+                (_, 'A'..='C') => {
                     let rest = &word[1 + at + 1..];
                     let count = context_lines(if rest.is_empty() { words.next()? } else { rest })?;
                     match letter {
@@ -1637,6 +1669,23 @@ mod tests {
         }
     }
 
+    /// A file written through the shell after a `cd` out of the working directory, or to a directory that cannot be told, is not taken for a file of the working directory, and the command runs.
+    #[test]
+    fn writes_after_leaving_the_working_directory_run() {
+        let sandbox = sandbox("intercept-moved");
+        for command in [
+            "cd .. && echo hi > notes.txt",
+            "cd \"$HOME\" && echo $HOME > notes.txt",
+            "cd src; cd ..; sed -i s/a/b/ notes.txt",
+            "pushd /; sed -i s/a/b/ notes.txt",
+        ] {
+            assert!(
+                !matches!(check(command, &sandbox), Verdict::Refuse(_)),
+                "`{command}`"
+            );
+        }
+    }
+
     /// Searches, finds and recursive listings run, with a tip naming the tool that does a similar job.
     #[test]
     fn runs_near_equivalents_with_a_tip() {
@@ -1691,6 +1740,7 @@ mod tests {
             ("perl -pi -e 's/a/b/' notes.txt", "`perl -i`"),
             ("echo more >> notes.txt", "`echo` writing"),
             ("echo $HOME > notes.txt", "`echo` writing"),
+            ("cd src && echo $HOME > new.rs", "`echo` writing"),
             ("touch a; cat > new.txt <<'EOF'\nx\nEOF", "`cat` writing"),
             ("cat > new.txt <<EOF\n$HOME\nEOF", "`cat` writing"),
             ("cat > new.txt <<< hello", "`cat` writing"),

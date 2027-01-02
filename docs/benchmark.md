@@ -29,8 +29,10 @@ Everything the benchmark writes goes under the git-ignored `build/bench/`.
 Terminal-Bench 2.1, sampled in proportion to the dataset's difficulties with
 a fixed seed. `bench/tasks-more.txt` lists the 57 other tasks of the dataset
 whose time limit is an hour or less, kept apart so that a table tuned on the
-first list is checked on tasks it was not tuned on; `--list` gives `run.py`
-another list than the first. `python3 bench/pick.py` writes a list again:
+first list is checked on tasks it was not tuned on. `bench/tasks-long.txt`
+lists the two tasks whose limit is longer, so the three lists together are
+the whole dataset; `--list` gives `run.py` other lists than the first, one
+or several of the same dataset. `python3 bench/pick.py` writes a list again:
 `--dataset`, `--count` and `--seed` change what is sampled, `--out` where it
 is written, and `--without` names a list whose tasks are left out.
 Terminal-Bench 2.1 runs on a machine without a GPU, and its tasks are spread
@@ -53,7 +55,7 @@ One call runs the tasks as one Harbor job named `NAME`, kept in
 | `--model`   | The conversation's model, `claude/claude-opus-5-5` by default.                                            |
 | `--handover` | Seconds after which a weaker model's leg is handed to the conversation's model (`OMC_FUSION_HANDOVER`); never, when left out. |
 | `--review`  | A model for the `review` slot, as `provider/model`, asked first as a critic; that provider's login is copied into the container too. |
-| `--list`    | The task list to run, `bench/tasks.txt` by default.                                                       |
+| `--list`    | The task lists to run, of one dataset, `bench/tasks.txt` by default.                                      |
 | `--after`   | Earlier jobs: only the tasks none of them solved are run.                                                 |
 | `--skip`    | Earlier jobs: the tasks they ran to a result, solved or not, are left out.                                |
 | `--tasks`   | Run only the first N tasks left, to try something out.                                                    |
@@ -123,7 +125,90 @@ python3 bench/results.py tuned root
 To ship it, copy its `standard` level into
 `crates/omc-session/src/fusion/policy.json`.
 
-## Results of 2026-12-18: the numbers to go by
+## Results of 2026-12-28: Opus 5.6 and Sonnet 5.6
+
+All 89 tasks of Terminal-Bench 2.1 (the three lists), fusion `off`, one
+attempt per pass and two passes per build, three trials at a time, at list
+prices. The baseline is the build of `main` before these changes; the other
+is the build with them. Time is what the agent ran.
+
+| What ran                       | Pass 1 | Pass 2 | Both             | Cost   | Mean min |
+| ------------------------------ | ------ | ------ | ---------------- | ------ | -------- |
+| Opus 5.6, baseline             | 78     | 81     | 159 / 178 (89%)  | $52.14 | 3.7      |
+| Opus 5.6, this build           | 84     | 83     | 167 / 178 (94%)  | $52.06 | 3.4      |
+| Sonnet 5.6, this build         | 82     |        | 82 / 89 (92%)    | $12.65 | 2.8      |
+
+Sonnet 5.6 with this build solves two tasks fewer than Opus 5.6 in a pass
+for half the cost, $0.14 a task against $0.29. Its baseline pass was cut
+short at 33 tasks when the machine ran out of memory; on those 33 both
+builds solved 31.
+
+By list, pass 1 and 2: `tasks.txt` 28 and 28 for both builds,
+`tasks-more.txt` 48 and 51 for the baseline, 54 and 53 for this build,
+`tasks-long.txt` 2 and 2 for both.
+
+What changed, each from failures read in the baseline's traces, none
+naming a task:
+
+- A model that declines a step no longer hands the rest of the task to the
+  weaker models. The model that answers in its place plays for two minutes,
+  then the conversation's model goes on; when it declines again, the other
+  model plays twice as long. Before, a refusal by Opus 5.6 left the task to
+  Opus 5.5, then Sonnet, then Haiku.
+- The system prompt treats a program the work cannot be done without as part
+  of the order (install it), and a conflict in a merge the request asked for
+  as part of that work (resolve it). The baseline stopped to ask in both
+  cases, with nobody to answer.
+- Background runs die with the conversation, so the `bash` description says
+  to start a server the request wants left running detached.
+- Before ending, the model checks each requirement against what it saw.
+- File tools refused outside their folders name those folders and point to
+  `bash`; the shell's refusal of file writes follows `cd`, so writes outside
+  the working directory run.
+- The 5.6 models come before the 5.5 ones in the recommended pools.
+
+What the passes show:
+
+- Solved in both passes of this build and in neither of the baseline:
+  `fix-git` (the baseline stopped at the merge conflict) and
+  `crack-7z-hash`.
+- Between two passes of one build, 3 to 5 tasks change their result, so the
+  gap of 8 solved trials in 178 points to a gain but does not prove its size.
+- Failed in all four passes: `dna-insert`, `filter-js-from-html`,
+  `qemu-startup`, and `qemu-alpine-ssh`, whose check cannot install its own
+  packages (apt answers 404).
+- Cost and time did not change: the gain is in solved tasks, not price.
+- The changes came from reading failures on all 89 tasks, so
+  `tasks-more.txt` is not a held-out set for them.
+- The agent has the internet. In one baseline trial (`protein-assembly`) the
+  model listed the task's folder in the benchmark's public repository
+  without opening a file. Web searches in `build-pov-ray` and
+  `mteb-leaderboard` returned pages about the tasks themselves, which were
+  not opened. In `break-filter-js-from-html` the model looked for `/tests`,
+  which is not there while the agent runs. A text search of the logs found
+  no trial that opened a published solution or saw a hidden test.
+
+## Results of 2026-12-28, later: a check notice, tried and removed
+
+The same 89 tasks with Sonnet 5.6, fusion `off`, one pass, against the
+Sonnet pass above. The build tested had a notice, sent once when a turn that
+changed code was about to end with nothing run since or with an answer that
+said part of the work was not checked. It also had two fixes for failed calls
+seen in everyday use: `edit` explains an empty `ops` list, and `read` takes a
+line number doubled in front of a range, such as `a.rs:150:174`.
+
+| What ran                   | Solved        | Cost   | Mean min |
+| -------------------------- | ------------- | ------ | -------- |
+| Sonnet 5.6, earlier build  | 82 / 89 (92%) | $12.65 | 2.8      |
+| Sonnet 5.6, with the notice | 83 / 89 (93%) | $14.14 | 3.5      |
+
+One task more is within the noise of a pass, so this shows no gain. Cost rose
+12%; the logs do not show whether the notice was the cause. The notice was
+removed and the two fixes kept; the build without the notice was not
+measured. The pass ran in two jobs (`check-sonnet`, `check-sonnet-2`) after
+the first was stopped at 12 tasks.
+
+## Results of 2026-12-18
 
 All 87 tasks of `bench/tasks.txt` and `bench/tasks-more.txt`, two attempts
 each, 174 trials per row, run on one build, the two arms alternating, two

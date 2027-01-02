@@ -74,7 +74,7 @@ impl Prices {
             .pricing()
             .and_then(|(pricing, retention)| {
                 let write = pricing.cache_write_for(retention);
-                (pricing.cache_read > 0.0 && write > 0.0).then(|| write / pricing.cache_read)
+                (pricing.cache_read > 0.0 && write > 0.0).then_some(write / pricing.cache_read)
             })
             .unwrap_or(FALLBACK_WRITE_RATIO);
         let summary = summarizer

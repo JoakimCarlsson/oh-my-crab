@@ -773,11 +773,6 @@ mod tests {
                 .system
                 .contains("- `lsp` (hidden: `load_tools` it first)")
         );
-        assert!(
-            prefix
-                .system
-                .contains("`load_tools` it first when the tool inventory marks it hidden")
-        );
         let list = offered(&prefix, &tools);
         assert!(!listed(&list).contains(&"lsp") && listed(&list).contains(&"task"));
         assert!(

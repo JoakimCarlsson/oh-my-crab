@@ -1452,11 +1452,11 @@ mod tests {
         assert_eq!(routine.source, Some(SlotSource::Recommended));
         assert_eq!(
             routine.resolved.as_deref(),
-            Some("claude/claude-sonnet-5-5")
+            Some("claude/claude-sonnet-5-6")
         );
         let review = claude(REVIEW);
         assert_eq!(review.source, Some(SlotSource::Recommended));
-        assert_eq!(review.resolved.as_deref(), Some("claude/claude-opus-5-5"));
+        assert_eq!(review.resolved.as_deref(), Some("claude/claude-opus-5-6"));
         let fast = claude(FAST);
         assert_eq!(fast.source, Some(SlotSource::User));
         assert_eq!(fast.resolved.as_deref(), Some("claude/claude-haiku-5-5"));

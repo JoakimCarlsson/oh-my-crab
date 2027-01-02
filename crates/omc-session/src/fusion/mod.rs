@@ -88,6 +88,12 @@ const FALLBACK_NOTE: &str = "fallback after refusal";
 /// What the client is told of a leg the conversation's model goes on with after a weaker model ran past the time [`Memory::handover_after`] gives.
 const HANDOVER_NOTE: &str = "handed over after running long";
 
+/// What a model that declined to answer is told it goes on with, once the model playing in its place has moved the turn past the step it declined.
+const HANDED_BACK: &str = "handed back after the step it declined";
+
+/// How long a model playing a leg in place of one that declined to answer plays before the leg goes back to that one, at first; each time it declines again, the stretch doubles.
+const RESCUE_STRETCH: Duration = Duration::from_secs(120);
+
 /// What a reviewer is shown for the diff of a turn that changed no files.
 const NO_CHANGES: &str = "(no files were changed)";
 
@@ -612,7 +618,7 @@ enum Change<'a> {
     Ends(&'a Ended),
 }
 
-/// Plays again a leg that `ended` with the model of `seat` declining to answer: the turn goes on from where it stood, kept prompt and finished steps included, on each model [`rescuers`] gives in turn, at high effort, until one answers, with `told` told each start and end. Gives how the leg ended at last: as `ended` when it was no refusal or there is no other model, and the refusal when every model declines.
+/// Plays again a leg that `ended` with the model of `seat` declining to answer: the turn goes on from where it stood, kept prompt and finished steps included, on each model [`rescuers`] gives in turn, at high effort, until one answers. That one plays for [`RESCUE_STRETCH`] and then hands the leg back to the model of `seat` at its next step, since a model declines a step, not the whole task, and the conversation's model is the one the reader chose; when that one declines again, the model that answered last goes on for twice as long. `told` is told each start and end. Gives how the leg ended at last: as `ended` when it was no refusal or there is no other model, and the refusal when every model declines.
 async fn rescue(
     turn: &Turn,
     picker: &SessionPicker,
@@ -620,25 +626,49 @@ async fn rescue(
     mut ended: Ended,
     told: &mut (dyn FnMut(Change<'_>) + Send),
 ) -> Ended {
-    if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
-        return ended;
-    }
-    for rescuer in rescuers(picker, seat).await {
+    let rescuers = rescuers(picker, seat).await;
+    let mut first = 0;
+    let mut stretch = RESCUE_STRETCH;
+    loop {
+        if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
+            return ended;
+        }
+        let mut answered = None;
+        for (at, rescuer) in rescuers.iter().enumerate().skip(first) {
+            let Ended::Unanswered(reason, history) = ended else {
+                return ended;
+            };
+            let rescuer = rescuer.clone().thinking(Some(Effort::High), None);
+            told(Change::Starts(&rescuer, &reason));
+            let mut next = turn.clone();
+            next.history = history;
+            let until = Some(Instant::now() + stretch);
+            ended = leg(&next, &rescuer, Job::Resume, rescuer.effort, until).await;
+            note_outcome(picker, &rescuer, &ended);
+            told(Change::Ends(&ended));
+            if !matches!(&ended, Ended::Unanswered(reason, _) if refused(reason)) {
+                answered = Some(at);
+                break;
+            }
+        }
+        let Some(at) = answered else {
+            return ended;
+        };
         let Ended::Unanswered(reason, history) = ended else {
             return ended;
         };
-        if !refused(&reason) {
+        if !reason.contains(OVERTIME) {
             return Ended::Unanswered(reason, history);
         }
-        let rescuer = rescuer.thinking(Some(Effort::High), None);
-        told(Change::Starts(&rescuer, &reason));
+        told(Change::Starts(seat, HANDED_BACK));
         let mut next = turn.clone();
         next.history = history;
-        ended = leg(&next, &rescuer, Job::Resume, rescuer.effort, None).await;
-        note_outcome(picker, &rescuer, &ended);
+        ended = leg(&next, seat, Job::Resume, seat.effort, None).await;
+        note_outcome(picker, seat, &ended);
         told(Change::Ends(&ended));
+        first = at;
+        stretch *= 2;
     }
-    ended
 }
 
 /// The conversation's own model when it is of a higher tier than the model of `seat`, thinking at the conversation's effort: the model a leg of `seat` that runs long is handed to. Nothing when `seat` is that model or one as capable.
@@ -684,9 +714,17 @@ async fn play(
             ended
         }
     };
+    let mut note = FALLBACK_NOTE;
     let mut told = |change: Change<'_>| match change {
-        Change::Starts(rescuer, _) => last = board.add_fallback(last, rescuer, FALLBACK_NOTE),
-        Change::Ends(ended) => board.set(last, settled(ended), Some(FALLBACK_NOTE.to_owned())),
+        Change::Starts(rescuer, reason) => {
+            note = if reason == HANDED_BACK {
+                HANDED_BACK
+            } else {
+                FALLBACK_NOTE
+            };
+            last = board.add_fallback(last, rescuer, note);
+        }
+        Change::Ends(ended) => board.set(last, settled(ended), Some(note.to_owned())),
     };
     rescue(turn, picker, &playing, ended, &mut told).await
 }

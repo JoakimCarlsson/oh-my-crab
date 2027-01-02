@@ -199,7 +199,6 @@ impl Tool for Edit {
                             "tag": { "type": "string", "description": "Snapshot tag from the latest read, grep or edit result for this file: four hex digits, or O and four hex digits for an outline. Leave it out only when every operation of the section is an insert at line 0."},
                             "ops": {
                                 "type": "array",
-                                "minItems": 1,
                                 "description": "Operations anchored to line numbers of the tagged snapshot. They must not overlap.",
                                 "items": {
                                     "type": "object",
@@ -473,6 +472,14 @@ fn prepare(
     section: &Section,
     held: &HashMap<PathBuf, String>,
 ) -> Result<Pending, ToolError> {
+    if section.ops.is_empty() {
+        return Err(ToolError::InvalidArguments(format!(
+            "{0}: `ops` is empty, so nothing was written. An edit never hands out a tag: `read` \
+             the lines you will change, such as {0}:40-80, then send the operations with the tag \
+             that read returns",
+            section.path
+        )));
+    }
     let bytes = match held.get(&path) {
         Some(text) => text.clone().into_bytes(),
         None => {
@@ -1520,6 +1527,19 @@ mod tests {
             matches!(result, Err(ToolError::Failed(m)) if m.contains("has changed since it was read") && m.contains("Nothing was written"))
         );
         assert_eq!(get(&dir, "f.txt"), "a\nchanged\n");
+    }
+
+    /// A section with no operations is refused with the way to get a tag, and the file is untouched.
+    #[tokio::test]
+    async fn empty_ops_point_to_a_read() {
+        let (tool, dir) = tool("edit-empty-ops");
+        put(&dir, "f.txt", "a\n");
+        let result = tool.call(call("f.txt", "0000", json!([]))).await;
+        assert!(
+            matches!(&result, Err(ToolError::InvalidArguments(m)) if m.contains("`ops` is empty") && m.contains("f.txt:40-80")),
+            "{result:?}"
+        );
+        assert_eq!(get(&dir, "f.txt"), "a\n");
     }
 
     /// A missing tag is rejected before anything is written.

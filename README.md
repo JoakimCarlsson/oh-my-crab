@@ -1,27 +1,55 @@
 # oh-my-crab
 
-`crab` is a coding-agent harness: the agent loop, the tools and the model
-providers for one conversation, with no interface of its own. It talks to the
-program that started it with JSON lines on standard input and output, so any
-front end can drive it, and it can send routine work to a cheaper model.
+`crab` is a coding-agent harness built to be driven by other programs: the
+agent loop, the tools and the model providers for one conversation, with no
+interface of its own. It speaks JSON lines on standard input and output, so
+any front end can drive it. It solves 94% of Terminal-Bench 2.1 with Opus 5.6,
+it can run routine work on cheaper models for about a quarter less per solved
+task, and it does not give up when a model refuses.
 
-Inspired by [Pi](https://github.com/earendil-works/pi) and
-[oh-my-pi](https://github.com/can1357/oh-my-pi).
+It is the engine of [pandemonium](https://github.com/JoakimCarlsson/pandemonium),
+which starts one `crab` per agent session and draws the conversation itself.
+`crab exec` runs one prompt from a script or a CI job, and `crab acp` makes it
+an Agent Client Protocol agent for an editor.
 
-It is primarily used by
-[pandemonium](https://github.com/JoakimCarlsson/pandemonium), which starts it
-for each agent session and draws the conversation itself. Any other front end,
-such as a terminal UI, can use the same protocol, and `crab exec` runs one
-prompt from a script or CI job.
+## Why crab
+
+- **It scores, in the open.** On all 89 tasks of
+  [Terminal-Bench 2.1](https://www.tbench.ai/), two passes, Opus 5.6 solved
+  167 of 178 (94%) for $52 and Sonnet 5.6 solved 82 of 89 (92%) for $12.65, at
+  list prices. [The benchmark page](docs/benchmark.md) has every run, what each
+  change was, which tasks still fail and why, and the scripts in `bench/` to
+  run all of it yourself.
+- **It spends less on routine work.** Fusion picks the model prompt by prompt.
+  The economy level costs 27% less than Opus alone and each solved task about
+  a quarter less.
+- **A refusal does not end a turn.** When a model declines to answer, the turn
+  goes on with the provider's other models from where it stood, and the model
+  you chose takes over again two minutes later. This recovered six of the nine
+  tasks Opus 5.5 declined outright.
+- **Any front end can drive it.** One small protocol of a few commands and
+  events carries streamed replies, tool calls, approvals, questions, plans,
+  queued prompts and every decision the harness makes. Nothing is private to
+  one client.
+- **A conversation is a tree.** Go back to any turn and branch; the turns you
+  left stay saved and can be switched back to or forked into a conversation of
+  their own.
+- **It keeps a long conversation cheap and sane.** The prompt prefix stays
+  byte for byte stable so the provider's cache holds, old output is pruned
+  before anything is summarized, and nothing is deleted: the model can `recall`
+  any of it.
+- **It is safe to point at a repository you just cloned.** Hooks,
+  instruction files, skills and plugins that a project brings stay off until
+  you trust the project, and permission rules use Claude Code's syntax.
 
 ## Fusion: spend less on routine work
 
 You pick one model for a conversation. With Fusion on, crab decides prompt
 by prompt which models do the work, and you get one answer back.
 
-Measured on all 87 [Terminal-Bench 2.1](https://www.tbench.ai/) tasks that
-run in an hour or less, two attempts each (174 trials per row), with Opus 5.5
-as the conversation's model (December 2026, list prices):
+Measured on all 87 Terminal-Bench 2.1 tasks that run in an hour or less, two
+attempts each (174 trials per row), with Opus 5.5 as the conversation's model
+(December 2026, list prices):
 
 | What ran                       | Solved          | Cost   | Cost per solved task |
 | ------------------------------ | --------------- | ------ | -------------------- |
@@ -29,14 +57,13 @@ as the conversation's model (December 2026, list prices):
 | Fusion `standard` (economy)    | 146 / 174 (84%) | $40.02 | $0.27                |
 
 `standard` is the economy level: it solves about 6% fewer tasks for 27% less
-money, and each solved task costs about a quarter less. It is not more
-accurate than Opus alone, and no mix of Claude models we measured was;
-`high` and `max`, which keep your own model and add a review, were within
-the noise of Opus alone in earlier runs. How it works:
+money. It is not more accurate than Opus alone, and no mix of Claude models we
+measured was; `high` and `max`, which keep your own model and add a review,
+were within the noise of Opus alone. How it works:
 
-- **A planner rates each prompt** on reasoning, code generation, debugging
-  and tool use, and a policy table turns the rating into a plan. The table is
-  a plain JSON file you can replace per user or per project.
+- **A planner rates each prompt** on how hard it is, and a policy table turns
+  the rating into a plan. The table is a plain JSON file you can replace per
+  user or per project.
 - **`standard` gives most work to a mid model**, keeps your own model for the
   hardest reasoning and debugging, and sends the trivial to a small one.
 - **`high` and `max` keep your model and add review.** One critic, or two,
@@ -49,33 +76,39 @@ the noise of Opus alone in earlier runs. How it works:
 - **You see every decision.** Each turn reports the rule that fired, the
   models that played each role and how each leg ended.
 
-With or without Fusion, a refusal is not the end of a turn: when a model
-declines to answer, the turn goes on with the provider's other models from
-where it stood. Opus declined 9 of the 87 tasks outright, and this recovered
-six of them.
-
 Set Fusion per conversation with the `fusion` setting: `off` (the default),
 `standard`, `high` or `max`. [Models and slots](docs/models-and-slots.md#fusion)
-describes it in full, and [Benchmark](docs/benchmark.md) has every
-measurement, what they do not show, and the scripts in `bench/` to run them
-again yourself.
+describes it in full.
+
+## What the numbers do not show
+
+The 94% is the build of 28 December, and its changes were made after reading
+the failures of an earlier build on the same 89 tasks, so no part of the set
+is held out. Between two passes of one build, 3 to 5 tasks change their
+result. A later build with a rewritten, much shorter system prompt solved 81
+(Sonnet) and 80 (Opus) in one pass each: no better, and inside that noise. The
+leaderboard does not take community submissions, so these results are our
+own, from the scripts in this repository. The agent has the internet; the
+benchmark page records what a search of the logs found about it.
 
 ## What else it does
 
 - **Tools:** reading, editing and searching code with outlines and
-  syntax-aware search, `bash`, web pages, web search, GitHub pull requests and
-  issues, a debugger over the Debug Adapter Protocol, and JavaScript scripts
-  that call the other tools in a sandbox.
+  syntax-aware search, `bash` with background runs you can watch for a pattern,
+  web pages, web search, GitHub pull requests and issues, a debugger over the
+  Debug Adapter Protocol, and JavaScript scripts that call the other tools in
+  a sandbox.
+- **Plans and goals:** a plan mode that only looks, with a second model
+  reviewing the plan before you see it, and `/goal` to keep working toward an
+  objective within a token budget.
 - **Subagents:** parallel subagents, each optionally in a git worktree of its
-  own, handing back typed results.
-- **Long conversations:** pruning, compaction and recall, with a prompt cache
-  that stays stable across turns.
+  own, handing back results checked against a schema.
 - **Memory** that lasts across conversations and is shared by every worktree
   of a repository.
-- **Hooks** in Claude Code's format, and **project trust**, so a cloned
-  repository cannot steer the agent until you trust it.
-- **Providers:** Claude, Codex, Copilot, Kimi Code, OpenRouter, a dozen hosted
-  APIs, local servers, and any Chat Completions endpoint you add.
+- **Hooks** in Claude Code's format, skills, agent definitions and MCP tool
+  servers.
+- **Providers:** Claude, Codex, Kimi Code, OpenRouter, a dozen hosted APIs,
+  local servers, and any Chat Completions endpoint you add.
 
 ## Install
 

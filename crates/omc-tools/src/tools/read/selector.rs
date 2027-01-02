@@ -170,12 +170,29 @@ fn number(text: &str) -> Option<usize> {
 
 /// Splits `raw` into a path and the selector after its last `:`, when that
 /// suffix parses as one and the path before it is not empty.
+///
+/// A line number doubled in front of the selector, as in `a.rs:150:174` or
+/// `a.rs:384:384-424`, is taken off the path: a lone number after it ends the
+/// range the first one starts, and any other selector stands as it is.
 pub(super) fn split(raw: &str) -> Option<(&str, Selector)> {
     let (path, suffix) = raw.rsplit_once(':')?;
     if path.is_empty() {
         return None;
     }
-    Some((path, Selector::parse(suffix)?))
+    let mut selector = Selector::parse(suffix)?;
+    let Some((inner, first)) = path
+        .rsplit_once(':')
+        .filter(|(inner, _)| !inner.is_empty())
+        .and_then(|(inner, first)| Some((inner, number(first)?)))
+    else {
+        return Some((path, selector));
+    };
+    if let [Span::From(last)] = selector.spans.as_slice()
+        && *last >= first
+    {
+        selector.spans = vec![Span::Between(first, *last)];
+    }
+    Some((inner, selector))
 }
 
 /// Splits a URL into the address and its selector.
@@ -255,6 +272,16 @@ mod tests {
         assert_eq!(split(":50"), None);
         let (path, _) = split("odd:name.txt:7").unwrap();
         assert_eq!(path, "odd:name.txt");
+        let (path, selector) = split("src/a.rs:150:174").unwrap();
+        assert_eq!(
+            (path, selector.spans),
+            ("src/a.rs", vec![Span::Between(150, 174)])
+        );
+        let (path, selector) = split("src/a.rs:384:384-424").unwrap();
+        assert_eq!(
+            (path, selector.spans),
+            ("src/a.rs", vec![Span::Between(384, 424)])
+        );
     }
 
     /// Ports are not selectors; suffixes after the path are.

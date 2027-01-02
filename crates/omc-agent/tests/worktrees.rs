@@ -310,7 +310,7 @@ async fn an_isolated_subagent_hands_its_edits_back_to_a_linked_worktree() {
         .collect();
     assert!(outputs[0].contains("untracked words"));
     assert!(!outputs[1].contains("ignored.log"));
-    assert!(outputs[4].contains("outside the working directory"));
+    assert!(outputs[4].contains("outside the folders the file tools reach"));
     assert!(!bench.linked.parent().unwrap().join("escape.txt").exists());
     assert!(!path.exists());
     assert!(!listed(&bench.main).contains(LOCK_REASON));
